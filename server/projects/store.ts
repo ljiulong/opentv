@@ -303,58 +303,8 @@ export interface SaveAssetBufferOptions {
   durationSec?: number;
 }
 
-export const CANVAS_REVISION_PATTERN = /^[a-f0-9]{64}$/;
-
-function canonicalizeValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeValue);
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) {
-        out[key] = canonicalizeValue(v);
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-export function computeCanvasRevision(
-  canvas: Pick<CanvasDocument, 'id' | 'projectId' | 'name' | 'nodes' | 'edges' | 'consistencyLock'>,
-): string {
-  const payload = canonicalizeValue({
-    id: canvas.id,
-    projectId: canvas.projectId,
-    name: canvas.name,
-    nodes: canvas.nodes,
-    edges: canvas.edges,
-    consistencyLock: canvas.consistencyLock ?? null,
-  });
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
-}
-
-export class CanvasRevisionConflictError extends Error {
-  readonly code = 'CANVAS_REVISION_CONFLICT';
-  readonly expectedRevision: string;
-  readonly currentRevision: string;
-
-  constructor(expectedRevision: string, currentRevision: string) {
-    super(
-      `Canvas revision conflict: expected ${expectedRevision}, but current canvas revision is ${currentRevision}. Re-read the canvas before writing.`,
-    );
-    this.name = 'CanvasRevisionConflictError';
-    this.expectedRevision = expectedRevision;
-    this.currentRevision = currentRevision;
-  }
-}
-
-export interface CanvasWriteOptions {
-  expectedRevision?: string;
-  preserveLipsyncConflicts?: boolean;
-}
+import { CANVAS_REVISION_PATTERN, CanvasRevisionConflictError, computeCanvasRevision, type CanvasWriteOptions } from './canvas-revision.ts';
+export { CANVAS_REVISION_PATTERN, CanvasRevisionConflictError, computeCanvasRevision, type CanvasWriteOptions };
 
 // Hash the same relative references on read, save and optimistic revision checks.
 function attachCanvasRevision(doc: CanvasDocument): CanvasDocument {

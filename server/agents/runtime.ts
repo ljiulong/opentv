@@ -12,7 +12,6 @@ import { agentModelRequest, agentProviderModelId } from '../../shared/agent-mode
 import { SessionCanvasMismatchError, AgentImportError, importTurnFiles, requestedVideoVersions, requiresConfirmation, turnAuthorization, workflowPreflight } from './turn-policy.ts';
 import { actionBlockMessage, generationLabel, mayUseCredits } from '../../shared/agent-action.ts';
 import { assertValidMediaInputs } from '../media/validate-media.ts';
-import type { OpenTvAgentTool } from './pi-contract.ts';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readdir, readFile, rmdir, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -115,7 +114,7 @@ import {
   agentInvocation, discoverLocalAgents, getBuiltinAgentDef, resolveAgentIdAlias, resolveDiscoveredAgentBinary,
 } from './discovery.ts';
 import { AgentSettingsConflict, compactDecisions, resolveTurnDecisions } from './turn-decisions.ts';
-import { canvasWrites, computeStructuralCanvasRevision, TurnGuard } from './turn-guard.ts';
+import { canvasWrites, computeStructuralCanvasRevision, isConflictBlockedTool, TurnGuard } from './turn-guard.ts';
 import { portraitChecks, summarizeNode } from './model-context.ts';
 import { buildTurnContext, TURN_GUIDANCE } from './turn-context.ts';
 import { dshFailure } from './dsh-errors.ts';
@@ -2027,7 +2026,9 @@ ${choiceHint}
         if (!changed || original.revision !== guard.binding.revision ||
             !current.canvas.revision || canvas.revision !== current.canvas.revision ||
             computeCanvasRevision(withOriginalSettings(current.canvas, original, snapshot)) !== original.revision) {
-          throw new CanvasRevisionConflictError(guard.binding.revision, current.canvas.revision ?? '');
+          const currentRevision = current.canvas.revision ?? '';
+          guard.markRevisionConflict(currentRevision);
+          throw new CanvasRevisionConflictError(guard.binding.revision, currentRevision, { turnLocked: true });
         }
         guard.binding.revision = current.canvas.revision;
       }
@@ -3615,6 +3616,7 @@ ${choiceHint}
           let ok = true;
           let finishedFileOps = classified.files;
           let finishedNodeId = classified.nodeId;
+          let stopAfterConflict = false;
 
           try {
             if (!normName) {
@@ -3629,6 +3631,10 @@ ${choiceHint}
             }
 
             const name = 'opentv_' + normName;
+            if (guard.revisionConflict && isConflictBlockedTool(normName)) {
+              stopAfterConflict = true;
+              throw new CanvasRevisionConflictError(guard.binding.revision, guard.conflictCurrentRevision, { turnLocked: true });
+            }
             if (normName === 'run_workflow') {
               const issue = workflowPreflight(guard, content, parsedArgs);
               if (typeof issue === 'object') throw new Error(issue.retry);
@@ -3714,6 +3720,7 @@ ${choiceHint}
             toolResult = {
               error: diagnosticMessage(err, true),
               ...(err instanceof NodeValidationError ? { code: 'node_validation_error', reason: err.code } : {}),
+              ...(err instanceof CanvasRevisionConflictError ? { code: err.code } : {}),
             };
           }
           abortSignal.throwIfAborted();
@@ -3746,6 +3753,11 @@ ${choiceHint}
           );
           if (guard.blockReason) {
             await callbacks.onMessageComplete(finalMsgId, '', 'final_answer');
+            return;
+          }
+          if (stopAfterConflict) {
+            const text = await progress.fallback(projectDir);
+            await callbacks.onMessageComplete(finalMsgId, text, 'final_answer');
             return;
           }
 
@@ -5075,9 +5087,7 @@ ${choiceHint}
         if (stopChecks?.size) await Promise.all(stopChecks);
         abortController.signal.throwIfAborted();
         const { runPiTurn } = await import('./pi-embedded.ts');
-        const { canvasScriptPath, resultSanitizer, serializeWrite } = await import('./pi-tools.ts');
-        const approvedScripts = new Map<string, string>();
-        const sanitize = await resultSanitizer(projectDir);
+        const { createPiExtraTools } = await import('./pi-tools.ts');
         const key = runKey(projectId, sessionId);
         abortController.signal.throwIfAborted();
         const { canvas } = context;
@@ -5087,49 +5097,12 @@ ${choiceHint}
         const turnScope = chargeScope(await this.providers.getAccountStatus());
         const authorize = turnAuthorization(input.content, input.selectedNodeIds ?? [], canvas.nodes, canvas.id, context.guard.binding.executionScope);
         const signal = abortController.signal;
-        const extraTools: OpenTvAgentTool[] = [];
-        for (const { function: spec } of NATIVE_AGENT_TOOLS) {
-          if (!['update_plan', 'get_project_snapshot', 'create_canvas_node', 'update_canvas_node',
-            'create_story_entity', 'read_canvas_file', 'write_canvas_file', 'list_project_files'].includes(spec.name)) continue;
-          const readOnly = ['get_project_snapshot', 'read_canvas_file', 'list_project_files'].includes(spec.name);
-          extraTools.push({
-            name: 'opentv_' + spec.name, parameters: spec.parameters, description: spec.description,
-            readOnly, needsConfirm: false,
-            prepare: spec.name !== 'write_canvas_file' ? undefined : async (args, ctx, callId) => {
-              const rel = String(args.relativePath || '');
-              const file = await canvasScriptPath(projectDir, rel);
-              const exists = await stat(file).then(() => true, error => {
-                if (error.code !== 'ENOENT') throw error;
-                return false;
-              });
-              if (!exists && !ctx.askBeforeExecution) return true;
-              const toolName = 'opentv_write_canvas_file';
-              if (!ctx.authorized?.(toolName, args) && !await ctx.confirm({
-                toolName, title: 'Write canvas script', detail: rel,
-              })) return false;
-              if (exists) approvedScripts.set(callId, rel);
-              return true;
-            },
-            execute: async (raw, ctx) => {
-              const args = raw as Record<string, unknown>;
-              const id = ctx.callId ?? '';
-              const overwrite = approvedScripts.has(id) && approvedScripts.get(id) === args.relativePath;
-              approvedScripts.delete(id);
-              const execute = async () => {
-                signal.throwIfAborted();
-                let out: NativeToolOutput | undefined;
-                const value = await this.executeNativeTool(turn, spec.name, args, context.guard, result => { out = result; }, overwrite);
-                if (out?.plan) await callbacks.onPlanUpdate(out.plan);
-                for (const file of out?.fileOps ?? []) turnChangedFilesMap.set(file.path, file);
-                ctx.recordResult?.(spec.name, value);
-                const visible = context.guard.progress.onToolResult(spec.name, value, id);
-                const text = sanitize(JSON.stringify(visible)).slice(0, 24000);
-                return { content: [{ type: 'text' as const, text }] };
-              };
-              return readOnly ? execute() : serializeWrite(projectId, execute);
-            },
-          });
-        }
+        const extraTools = await createPiExtraTools({
+          specs: NATIVE_AGENT_TOOLS, projectId, projectDir, signal, guard: context.guard,
+          executeNative: (name, args, onOut, overwrite) => this.executeNativeTool(turn, name, args, context.guard, onOut, overwrite),
+          onPlanUpdate: plan => callbacks.onPlanUpdate(plan),
+          onFileOp: file => { turnChangedFilesMap.set(file.path, file); },
+        });
         await runPiTurn({
           authorizeText: context.authorizeText,
           selection: context.selection, session: turn, cwd: projectDir, systemPrompt, language: context.language, callbacks,

@@ -25,6 +25,7 @@ import { requiresConfirmation } from './turn-policy.ts';
 import type { ProviderAdapterCallbacks } from './adapters.ts';
 import { classifyAgentTool, normalizeOpenTvToolName } from '../../shared/agent-utils.ts';
 import { createOpenTvAgentTools } from './pi-tools.ts';
+import { isConflictBlockedTool } from './turn-guard.ts';
 
 interface PiTurn {
   authorizeText: (route: import('./text-target.ts').TextRoute) => Promise<void>;
@@ -68,7 +69,12 @@ function modeAllows(mode: OpenTvToolContext['mode'], name: string, input?: Recor
 }
 
 // A closed resource set. Never ask the default loader to scan the user's home or the project.
-function resources(prompt: string, tools: OpenTvAgentTool[], ctx: OpenTvToolContext): ResourceLoader {
+function resources(
+  prompt: string,
+  tools: OpenTvAgentTool[],
+  ctx: OpenTvToolContext,
+  turn?: McpDeps['turn'],
+): ResourceLoader {
   const path = '<inline:opentv>';
   let declined = false;
   const deny = (reason = ctx.blockMessage?.()) => {
@@ -82,6 +88,9 @@ function resources(prompt: string, tools: OpenTvAgentTool[], ctx: OpenTvToolCont
     const tool = tools.find((item) => item.name === toolName);
     if (!tool || !modeAllows(ctx.mode, toolName, input) || ctx.signal?.aborted) {
       return { block: true, reason: 'Unavailable tool' };
+    }
+    if (!tool.readOnly && isConflictBlockedTool(toolName) && turn?.revisionConflict) {
+      return deny('Canvas revision conflict: the canvas changed outside this turn, so writes are closed for this turn. Stop and ask the user to send a new message.');
     }
     if (toolName === 'opentv_run_workflow') {
       const issue = ctx.workflowIssue?.(input);
@@ -311,7 +320,7 @@ async function executeTurn(turn: PiTurn): Promise<void> {
         signal.throwIfAborted();
         return context.confirm(request);
       },
-    }),
+    }, deps.turn),
     settingsManager: SettingsManager.inMemory({
       retry: { enabled: false, provider: { maxRetries: 0 } }, compaction: { enabled: false },
     }),

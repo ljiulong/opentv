@@ -824,7 +824,7 @@ export function SkillsView() {
                         />
                         <DropdownContent
                           container={detailDialogRef}
-                          placement="bottom-end"
+                          placement="bottom-end" positionMethod="fixed"
                           positionerClassName="otv-od-positioner"
                         >
                           <DropdownItem
@@ -911,9 +911,9 @@ export function SkillsView() {
             <div className="otv-skills-field">
               <span className="otv-skills-field-label">{isZh ? '分类' : 'Category'}</span>
               <SelectDropdown
-                value={importCategory}
-                options={categoryOptions}
+                value={importCategory} options={categoryOptions}
                 ariaLabel={isZh ? '分类' : 'Category'}
+                menuStyle={{ minWidth: 'var(--anchor-width)', maxWidth: 'var(--anchor-width)' }}
                 onValueChange={(v) => setImportCategory(v as SkillCategory)}
               />
             </div>

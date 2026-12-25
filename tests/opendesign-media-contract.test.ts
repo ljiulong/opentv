@@ -18,7 +18,9 @@ import {
   dedupeOpenDesignVideoReferenceImages,
   deriveOpenDesignUploadKeys,
   normalizeOpenDesignRow,
+  OpenDesignMediaError,
 } from '../server/providers/opendesign.ts';
+import { detectBufferMimeType, knownMimeTypeFromPath } from '../server/providers/media-mime.ts';
 import {
   WorkflowExecutor,
   type ProviderGatewayLike,
@@ -765,5 +767,18 @@ describe('OpenDesign AMR media model contracts & wire parameter mapping', () => 
     );
     assert.deepEqual(payload.videos, [{ asset_id: 'vid-block-1', role: 'reference' }]);
     assert.deepEqual(payload.images, [{ asset_id: 'img-style-1', role: 'reference' }]);
+  });
+
+  it('sanitizes plain-text Envoy 502/503/504 errors and sniffs magic-byte media MIME types', () => {
+    assert.equal(new OpenDesignMediaError('video', 503, 'upstream connect error or disconnect/reset before headers. reset reason: connection termination').message, 'OpenDesign video submit HTTP 503: service_busy');
+    assert.equal(new OpenDesignMediaError('image', 503, 'no healthy upstream').message, 'OpenDesign image submit HTTP 503: service_busy');
+    assert.equal(new OpenDesignMediaError('video', 504, 'upstream request timeout').message, 'OpenDesign video submit HTTP 504: service_busy');
+    assert.equal(knownMimeTypeFromPath('/tmp/noext'), undefined);
+    assert.equal(knownMimeTypeFromPath('/tmp/clip.MOV'), 'video/quicktime');
+    assert.equal(detectBufferMimeType(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]), 'image'), 'image/jpeg');
+    assert.equal(detectBufferMimeType(Buffer.from('RIFF\x00\x00\x00\x00WAVE', 'latin1'), 'audio'), 'audio/wav');
+    assert.equal(detectBufferMimeType(Buffer.from('OggS\x00\x00\x00\x00\x00\x00\x00\x00', 'latin1'), 'video'), 'video/ogg');
+    assert.equal(detectBufferMimeType(Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]), Buffer.from('matroska')]), 'video'), 'video/x-matroska');
+    assert.equal(detectBufferMimeType(Buffer.from('\x00\x00\x00\x18ftypisom\x00\x00\x00\x00', 'latin1'), 'video'), 'video/mp4');
   });
 });

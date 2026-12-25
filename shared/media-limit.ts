@@ -23,7 +23,18 @@ export function mediaLimitMessage(code: string | undefined, zh: boolean) {
   }
 }
 
-const CANVAS_REVISION_CONFLICT_RE = /\bCanvas revision conflict\b/i;
+export const CANVAS_REVISION_CONFLICT_RE = /\b(?:CANVAS_REVISION_CONFLICT|Canvas revision conflict)\b/i;
+
+// Raw Envoy / gateway proxy diagnostics must never reach the UI verbatim.
+export const UPSTREAM_PROXY_RESET_RE =
+  /upstream\s+connect\s+error|disconnect\/reset\s+before\s+headers|reset\s+reason\s*:|connection\s+termination|delayed_connect_error|no\s+healthy\s+upstream|upstream\s+request\s+timeout/i;
+
+export function isTechnicalTransportDetail(text: string | undefined): boolean {
+  return Boolean(text) && (
+    UPSTREAM_PROXY_RESET_RE.test(text!) ||
+    /\b(?:ECONN\w+|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR_\w+)\b|https?:\/\/|^\s*at\s+/m.test(text!)
+  );
+}
 
 // Older canvases contain a machine-specific directory and developer script.
 export function localH3WeightMessage(message: string, zh: boolean) {

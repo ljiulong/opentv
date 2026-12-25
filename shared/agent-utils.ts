@@ -11,7 +11,7 @@ import type {
   AgentToolEvent,
 } from './agent-types.ts';
 import type { AgentMessage, LocalAgentInfo } from './types.ts';
-import { mediaLimitMessage, requiredCreditsLabel } from './media-limit.ts';
+import { CANVAS_REVISION_CONFLICT_RE, mediaLimitMessage, requiredCreditsLabel } from './media-limit.ts';
 import { isOpenDesignVideoDownloadError, videoDownloadAuthExpiredMessage, videoDownloadFailureMessage } from './video-download-error.ts';
 export {
   isSessionSnapshotStale,
@@ -1451,7 +1451,7 @@ function humanizeRawAgentError(raw: string, isZh: boolean): string | undefined {
   if (trimmed === mediaLimitMessage('insufficient_balance', false) ||
       /\binsufficient_balance\b|\bHTTP\s*402\b/i.test(trimmed) || requiredCreditsLabel.test(trimmed))
     return mediaLimitMessage('insufficient_balance', isZh);
-  if (/\bCANVAS_REVISION_CONFLICT\b/i.test(trimmed)) {
+  if (CANVAS_REVISION_CONFLICT_RE.test(trimmed)) {
     return mediaLimitMessage('CANVAS_REVISION_CONFLICT', isZh);
   }
   if (/\brequest_state_unknown\b|\bHTTP\s*409\b/i.test(trimmed)) {

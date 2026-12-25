@@ -3,8 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { createPiExtraTools } from '../server/agents/pi-tools.ts';
+import { computeStructuralCanvasRevision, TurnGuard } from '../server/agents/turn-guard.ts';
+import { diagnosticMessage, toolFailure } from '../server/mcp/tool-failure.ts';
 import { CanvasRevisionConflictError, ProjectStore } from '../server/projects/store.ts';
 import { WorkflowExecutor, type ProviderGatewayLike } from '../server/workflows/executor.ts';
+import { formatAgentToolSummary, formatConsumerAgentError } from '../shared/agent-utils.ts';
 import { sanitizeUserErrorMessage } from '../shared/media-limit.ts';
 import { VALID_PNG_BUFFER } from './fixtures/media.ts';
 
@@ -131,4 +135,120 @@ test('sanitizeUserErrorMessage replaces raw Canvas revision conflict SHA copy wi
   assert.ok(en && !/[0-9a-f]{16,}/i.test(en) && !en.includes('57f5d3'));
   assert.equal(sanitizeUserErrorMessage('Network timeout', false), 'Network timeout');
   assert.equal(sanitizeUserErrorMessage(undefined, true), undefined);
+
+  const timelineZh = formatAgentToolSummary({ tool: 'opentv_update_canvas_node', summary: raw }, true);
+  const timelineEn = formatAgentToolSummary({ tool: 'opentv_update_canvas_node', summary: raw }, false);
+  const consumerZh = formatConsumerAgentError(raw, true);
+  assert.ok(timelineZh && !/[0-9a-f]{16,}/i.test(timelineZh) && !timelineZh.includes('Canvas revision conflict'));
+  assert.ok(timelineEn && !/[0-9a-f]{16,}/i.test(timelineEn) && !timelineEn.includes('57f5d3'));
+  assert.ok(!/[0-9a-f]{16,}/i.test(consumerZh.summary) && !consumerZh.summary.includes('Canvas revision conflict'));
+  assert.equal(formatAgentToolSummary({ tool: 'opentv_update_canvas_node', summary: 'Plain error' }, true), 'Plain error');
+});
+
+test('TurnGuard tolerates layout-only drift, serializes concurrent graph edits, and locks turn on asset/prompt edits', async t => {
+  const { ids, store } = await setupTwoShotCanvas(t);
+  const initial = await store.getCanvas(...ids);
+  const guard = new TurnGuard(
+    {
+      projectId: ids[0], canvasId: ids[1], revision: initial.revision!,
+      structuralRevision: computeStructuralCanvasRevision(initial),
+      mode: 'auto', selectedNodeIds: [], initialNodeIds: ['shot-1', 'shot-2'], requiredProviderIds: {},
+    },
+    'update shot',
+  );
+
+  // Moving/resizing a node changes canvas.revision, not graph structure or outputs.
+  const moved = await store.updateNode(...ids, 'shot-2', {
+    position: { x: 420, y: 260 }, width: 360, height: 220, data: { status: 'completed' },
+  });
+  assert.notEqual(moved.canvas.revision, initial.revision);
+
+  const updated = await guard.invoke(store, 'update_node', { nodeId: 'shot-1', expectedRevision: initial.revision }, async () => {
+    const res = await store.updateNode(
+      ...ids, 'shot-1', { data: { prompt: 'updated after drag' } }, { expectedRevision: guard.binding.revision },
+    );
+    return { node: res.node, canvasRevision: res.canvas.revision, canvas: res.canvas };
+  });
+  assert.equal(updated.node.data.prompt, 'updated after drag');
+  assert.deepEqual((await store.getCanvas(...ids)).nodes.find((n) => n.id === 'shot-2')?.position, { x: 420, y: 260 });
+  // After a structural commit clears transient drift aliases, a sequential stale pre-drift revision is rejected.
+  await assert.rejects(
+    guard.invoke(store, 'delete_node', { nodeId: 'shot-2', expectedRevision: initial.revision }, async () => ({ ok: true })),
+    CanvasRevisionConflictError,
+  );
+
+  // Concurrent graph edits sharing the same base serialize; a later sequential call with that stale revision is rejected.
+  const batchBase = guard.binding.revision;
+  await Promise.all([
+    guard.invoke(store, 'update_node', { nodeId: 'shot-1', expectedRevision: batchBase }, async () => {
+      const res = await store.updateNode(...ids, 'shot-1', { data: { label: 'S1' } }, { expectedRevision: guard.binding.revision });
+      return { node: res.node, canvasRevision: res.canvas.revision, canvas: res.canvas };
+    }),
+    guard.invoke(store, 'update_node', { nodeId: 'shot-2', expectedRevision: batchBase }, async () => {
+      const res = await store.updateNode(...ids, 'shot-2', { data: { label: 'S2' } }, { expectedRevision: guard.binding.revision });
+      return { node: res.node, canvasRevision: res.canvas.revision, canvas: res.canvas };
+    }),
+  ]);
+  const afterBatch = await store.getCanvas(...ids);
+  assert.equal(afterBatch.nodes.find((n) => n.id === 'shot-1')?.data.label, 'S1');
+  assert.equal(afterBatch.nodes.find((n) => n.id === 'shot-2')?.data.label, 'S2');
+  await assert.rejects(
+    guard.invoke(store, 'delete_node', { nodeId: 'shot-2', expectedRevision: batchBase }, async () => ({ ok: true })),
+    CanvasRevisionConflictError,
+  );
+
+  // Manual take/output switch must NOT be treated as benign drift; it locks the turn without a retry-loop hint.
+  await store.updateNode(...ids, 'shot-2', { data: { activeTakeIndex: 1 } });
+  let caught: unknown;
+  try {
+    await guard.invoke(store, 'update_node', { nodeId: 'shot-1' }, async () => ({ ok: true }));
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof CanvasRevisionConflictError);
+  assert.equal(caught.turnLocked, true);
+  assert.equal(guard.revisionConflict, true);
+  assert.equal(guard.writesClosed, true);
+  const failed = toolFailure(caught, diagnosticMessage(caught, true), {});
+  const text = failed.content.map((p) => p.text).join('\n');
+  assert.match(text, /CANVAS_REVISION_CONFLICT/);
+  assert.doesNotMatch(text, /opentv_get_canvas|Re-read the canvas before writing/);
+  const unbound = toolFailure(new CanvasRevisionConflictError(initial.revision!, moved.canvas.revision!), 'conflict', {});
+  assert.match(unbound.content.map((p) => p.text).join('\n'), /opentv_get_canvas/);
+
+  // Store-layer race conflict inside run() also locks a fresh guard.
+  const raceCanvas = await store.getCanvas(...ids);
+  const raceGuard = new TurnGuard(
+    {
+      projectId: ids[0], canvasId: ids[1], revision: raceCanvas.revision!,
+      structuralRevision: computeStructuralCanvasRevision(raceCanvas),
+      mode: 'auto', selectedNodeIds: [], initialNodeIds: ['shot-1', 'shot-2'], requiredProviderIds: {},
+    },
+    'race check',
+  );
+  let raceErr: unknown;
+  try {
+    await raceGuard.invoke(store, 'update_node', { nodeId: 'shot-1' }, async () => {
+      await store.updateNode(...ids, 'shot-2', { data: { prompt: 'concurrent outside edit' } });
+      await store.updateNode(...ids, 'shot-1', { data: { label: 'L' } }, { expectedRevision: raceGuard.binding.revision });
+      return {};
+    });
+  } catch (err) {
+    raceErr = err;
+  }
+  assert.ok(raceErr instanceof CanvasRevisionConflictError && raceErr.turnLocked);
+  assert.equal(raceGuard.revisionConflict, true);
+
+  const [updateCanvasTool] = await createPiExtraTools({
+    specs: [{ function: { name: 'update_canvas_node', description: 'update', parameters: { type: 'object', properties: {} } } }],
+    projectId: ids[0], projectDir: (await store.getProject(ids[0])).rootDir,
+    signal: new AbortController().signal, guard,
+    executeNative: async () => { throw caught; },
+    onPlanUpdate: () => {}, onFileOp: () => {},
+  });
+  const extraRes = await updateCanvasTool.execute({ nodeId: 'shot-1' }, {
+    projectId: ids[0], canvasId: ids[1], mode: 'auto', confirm: async () => false,
+  });
+  assert.equal(extraRes.isError, true);
+  assert.match(extraRes.content[0].type === 'text' ? extraRes.content[0].text : '', /CANVAS_REVISION_CONFLICT/);
 });

@@ -1,4 +1,4 @@
-import { Fragment, use, useMemo, useRef, useState, type ReactElement } from 'react';
+import { Fragment, use, useCallback, useMemo, useRef, useState, type ReactElement } from 'react';
 import { Combobox } from '@base-ui/react/combobox';
 import RiArrowLeftSLine from 'open-design-ui/icons/arrow-left-s-line';
 import RiArrowRightSLine from 'open-design-ui/icons/arrow-right-s-line';
@@ -36,6 +36,12 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const t = useI18n().home;
   const portal = use(PortalContainer);
+  const [dialogHost, setDialogHost] = useState<HTMLDialogElement | null>(null);
+  const bindTriggerRef = useCallback((el: HTMLElement | null) => {
+    const dlg = el?.closest('dialog') ?? null;
+    setDialogHost((prev) => (prev === dlg ? prev : dlg));
+  }, []);
+  const portalContainer = dialogHost ?? portal;
   const input = useRef<HTMLInputElement>(null);
   const [recent, setRecent] = useState<string[]>(() => portal
     ? hostedHistory.get(portal)?.get(historyKey) ?? []
@@ -113,9 +119,10 @@ export function ModelPicker({
       itemToStringValue={item => item.value}
       onValueChange={select}
     >
-      <Combobox.Trigger render={trigger} />
-      <Combobox.Portal container={portal}>
+      <Combobox.Trigger ref={bindTriggerRef} render={trigger} />
+      <Combobox.Portal container={portalContainer}>
         <Combobox.Positioner
+          positionMethod={dialogHost ? 'fixed' : undefined}
           className="otv-od-positioner" sideOffset={6} collisionPadding={8}
           align={placement === 'bottom-end' ? 'end' : 'start'}
         >

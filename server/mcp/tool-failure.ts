@@ -36,7 +36,11 @@ export function mutationMessage(error: unknown, action: McpRetryAction, importin
   if (action === 'cancelled') return importing ? 'Import stopped. Check project assets before importing again.' : cancelled;
   if (rejectedInputImage(error)) return inputImageMessage;
   if (action === 'fix_input') return 'Invalid arguments. Check the tool input schema.';
-  if (action === 'refresh_canvas') return 'Canvas revision conflict. Refresh the canvas before making changes.';
+  if (action === 'refresh_canvas') {
+    return error instanceof CanvasRevisionConflictError && error.turnLocked
+      ? 'Canvas revision conflict: the canvas changed outside this turn, so writes are closed for this turn. Stop and ask the user to send a new message.'
+      : 'Canvas revision conflict. Refresh the canvas before making changes.';
+  }
   if (action === 'retry_later') return 'Project busy. No operation started. Try again later.';
   const raw = error instanceof Error ? error.message : '';
   if (error instanceof MissingProviderCredentialsError) {
@@ -98,7 +102,9 @@ export function toolFailure(error: unknown, message: string, retry: Record<strin
       code: error.code,
       ...(CANVAS_REVISION_PATTERN.test(error.expectedRevision) ? { expectedRevision: error.expectedRevision } : {}),
       ...(CANVAS_REVISION_PATTERN.test(error.currentRevision) ? { currentRevision: error.currentRevision } : {}),
-      hint: 'Re-read the canvas with opentv_get_canvas to obtain the latest canvasRevision before retrying.',
+      hint: error.turnLocked
+        ? 'The canvas changed outside this turn, so writes are closed for this turn. Do not re-read the canvas or retry writes; stop immediately and ask the user to send a new message.'
+        : 'Re-read the canvas with opentv_get_canvas to obtain the latest canvasRevision before retrying.',
     };
     return {
       isError: true,

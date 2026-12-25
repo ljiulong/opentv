@@ -1,5 +1,5 @@
 import { PortalContainer } from '../../productRoot';
-import { use, type CSSProperties, type ReactNode } from 'react';
+import { use, useCallback, useState, type CSSProperties, type ReactNode } from 'react';
 import RiArrowDownSLine from 'open-design-ui/icons/arrow-down-s-line';
 import RiCheckLine from 'open-design-ui/icons/check-line';
 import { Button, type ButtonSize } from 'open-design-ui/button';
@@ -60,6 +60,14 @@ export function SelectDropdown(props: SelectDropdownProps) {
   } = props;
   const selected = options.find((opt) => opt.value === value);
   const displayLabel = selected?.label ?? placeholder ?? (value || '—');
+  const defaultPortal = use(PortalContainer);
+  const [dialogHost, setDialogHost] = useState<HTMLDialogElement | null>(null);
+  const bindTriggerRef = useCallback((el: HTMLElement | null) => {
+    const dlg = el?.closest('dialog') ?? null;
+    setDialogHost((prev) => (prev === dlg ? prev : dlg));
+  }, []);
+  const portalContainer = dialogHost ?? defaultPortal;
+  const inNativeDialog = dialogHost !== null;
 
   const trigger = (
     <Button
@@ -84,9 +92,10 @@ export function SelectDropdown(props: SelectDropdownProps) {
 
   return (
     <Dropdown onOpenChange={open => { if (open) props.onOpen?.(); }}>
-      <DropdownTrigger render={trigger} />
+      <DropdownTrigger ref={bindTriggerRef} render={trigger} />
       <DropdownContent
-        container={use(PortalContainer)}
+        container={portalContainer}
+        positionMethod={inNativeDialog ? 'fixed' : undefined}
         placement={placement}
         sideOffset={4}
         positionerClassName="otv-od-positioner"
