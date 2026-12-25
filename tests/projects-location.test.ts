@@ -556,9 +556,13 @@ for (const command of ['image', 'project use']) {
 test('CLI keeps HTTP transport for older servers without projectsDir', async t => {
   const { env, home } = await fixture(t);
   const origin = 'https://legacy.example.invalid';
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }));
-  const server = await detectLiveRuntime({ serverUrl: origin, env });
-  assert.equal(server?.origin, origin);
-  assert.equal(server?.localProjectsDir, undefined);
+  for (const response of [Response.json({ ok: true }), new Response('ok')]) {
+    const mock = t.mock.method(globalThis, 'fetch', async () => response.clone());
+    const server = await detectLiveRuntime({ serverUrl: origin, env });
+    assert.equal(server?.origin, origin);
+    assert.equal(server?.localProjectsDir, undefined);
+    assert.equal(await detectLiveRuntime({ serverUrl: origin, env, projectsRoot: home }), null);
+    mock.mock.restore();
+  }
   assert.equal(existsSync(path.join(home, 'OpenTVProjects')), false);
 });

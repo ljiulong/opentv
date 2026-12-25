@@ -51,7 +51,11 @@ async function readOriginHealth(origin: string, timeoutMs = 1_500, projectsRoot?
       signal: AbortSignal.timeout(timeoutMs), redirect: 'error',
     });
     if (!res.ok || res.headers.get('X-OpenTV-Auth') === 'required') return null;
-    const health = await res.json() as { projectsDir?: string } | null;
+    // Older servers can return plain text "ok". A requested root still needs a positive match.
+    const health = await res.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }) as { projectsDir?: string } | null;
     const dir = health?.projectsDir;
     if (projectsRoot && !sameProjectRoot(dir, projectsRoot)) return null;
     return { projectsDir: typeof dir === 'string' && path.isAbsolute(dir) ? dir : undefined };
