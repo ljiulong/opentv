@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { isLibraryPath, LibraryWriter } from '../server/projects/library-lock.ts';
+import { identifyLibrary, isLibraryPath, LibraryWriter } from '../server/projects/library-lock.ts';
 import { requireProjectsLocation } from '../server/projects/location.ts';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -12,8 +12,10 @@ import {
   getStringFlag,
   parseArgv,
   type CliExitCode,
+  type ParsedArgv,
 } from './args.ts';
 import { CliClient, formatExitError } from './client.ts';
+import { findProjectBindingFile } from './context.ts';
 import { dispatchCommand, renderMainHelp } from './commands.ts';
 
 export interface RunCliOptions {
@@ -47,6 +49,22 @@ function formatHumanSummary(payload: Record<string, unknown>): string {
     return JSON.stringify(payload, null, 2);
   }
   return lines.join('\n');
+}
+
+// Only register commands that write a local output after a tool call.
+// Schema inspection and generation previews never need a writable library.
+function localWriteTarget(parsed: ParsedArgv, cwd: string) {
+  if (getBoolFlag(parsed, 'schema', false)) return;
+  const [cmd, sub] = parsed.positionals;
+  if (['image', 'video', 'audio'].includes(cmd)) {
+    if (getBoolFlag(parsed, 'dry-run', false)) return;
+    const output = getStringFlag(parsed, 'out', 'output');
+    return output && path.resolve(cwd, output);
+  }
+  if (cmd === 'project' && sub === 'unuse') return findProjectBindingFile(cwd);
+  if (cmd === 'project' && sub === 'use') return cwd;
+  if (getBoolFlag(parsed, 'use', false) &&
+      ['project create', 'project import', 'canvas create', 'template use'].includes(cmd + ' ' + sub)) return cwd;
 }
 
 export async function runCli(
@@ -102,15 +120,19 @@ export async function runCli(
         stdinReader: options.stdinReader,
         writeStderr: chunk => writeAll(process.stderr, chunk),
       });
-      // Bind before awaiting generation or a remote call. The CLI itself
-      // writes --out and .opentv.json after the MCP registration ends.
-      const [cmd, sub] = parsed.positionals;
-      const output = ['image', 'audio', 'video'].includes(cmd) && getStringFlag(parsed, 'out', 'output');
-      const binding = (cmd === 'project' && (sub === 'use' || sub === 'unuse')) || getBoolFlag(parsed, 'use', false);
-      const target = output ? path.resolve(cwd, output) : binding ? cwd : undefined;
-      const location = target && requireProjectsLocation(env, { projectsRoot: projectsRoot ?? client.runtime?.projectsDir });
-      const data = target && location && isLibraryPath(location.dir, target)
-        ? await new LibraryWriter(location).run(dispatch) : await dispatch();
+      const target = localWriteTarget(parsed, cwd);
+      let writer: LibraryWriter | undefined;
+      if (target) {
+        const serverDir = client.localProjectsDir;
+        const reported = serverDir && isLibraryPath(serverDir, target);
+        const location = requireProjectsLocation(env, { projectsRoot: reported ? serverDir : projectsRoot });
+        if (reported || isLibraryPath(location.dir, target)) {
+          writer = new LibraryWriter(location);
+          // A listening server already opened this library. Never initialize it again.
+          if (reported) identifyLibrary(location.dir);
+        }
+      }
+      const data = writer ? await writer.run(dispatch) : await dispatch();
       const envelope = { ok: true, data };
       const out = quiet
         ? ''

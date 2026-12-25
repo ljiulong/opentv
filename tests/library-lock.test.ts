@@ -14,11 +14,11 @@ import { requireProjectsLocation } from '../server/projects/location.ts';
 import { callOpenTvMcpTool, createDefaultMcpDeps } from '../server/mcp/tools.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
 import { ProjectStore } from '../server/projects/store.ts';
-import { createServer } from './fixtures/server.ts';
+import { cleanupServerHome, createServer } from './fixtures/server.ts';
 
 async function fixture(t: TestContext) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'library locks '));
-  t.after(() => fs.rm(home, { recursive: true, force: true, maxRetries: 5 }));
+  const beforeRemove = cleanupServerHome(t, home, 5);
   t.mock.method(os, 'homedir', () => home);
   const env = { HOME: home, USERPROFILE: home, OPENTV_HOME: path.join(home, '.opentv') };
   const current = requireProjectsLocation(env);
@@ -43,7 +43,7 @@ async function fixture(t: TestContext) {
     },
     async restore() { events.push('restore'); },
   };
-  return { home, env, current, source, target, options, writer, events };
+  return { home, env, current, source, target, options, writer, events, beforeRemove };
 }
 
 test('a live writer in another profile drains under both gates and a crash releases OS locks', async t => {
@@ -130,9 +130,9 @@ test('failure before rename preserves the active preference and restores the ser
 });
 
 test('maintenance rejects HTTP writes and cancellation restores admission to the listening server', async t => {
-  const { current, source, target } = await fixture(t);
+  const { current, source, target, beforeRemove } = await fixture(t);
   const server = await createServer({ projectsDir: current.dir, enableWatcher: false, writeRuntimeState: false });
-  t.after(() => server.close());
+  beforeRemove(() => server.close());
   await server.listen(0);
   const controller = new AbortController();
   const waiting = withLibraryMaintenance([target, source], { signal: controller.signal }, async () => assert.fail());
@@ -202,7 +202,7 @@ test('admission closes before draining saves and an unavailable child never auth
 
 for (const [saved, method] of [[false, 'PATCH'], [true, 'PATCH'], [false, 'POST']] as const) {
   test('admitted HTTP ' + method + ' rejects a replacement after a partial body: ' + (saved ? 'saved' : 'default'), async t => {
-    const { env, current, target, options } = await fixture(t);
+    const { env, current, target, options, beforeRemove } = await fixture(t);
     if (saved) await commitProjectsLocation(current, target, options);
     const dir = saved ? target.path : current.dir;
     const child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
@@ -218,7 +218,7 @@ for (const [saved, method] of [[false, 'PATCH'], [true, 'PATCH'], [false, 'POST'
     `], { env: { ...env, SystemRoot: rawProcessEnv().SystemRoot, OPENTV_TELEMETRY: '0', OPENTV_PRISM_ENV: 'off' },
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
     const exit = once(child, 'exit');
-    t.after(async () => { if (child.connected) child.disconnect(); await exit; });
+    beforeRemove(async () => { if (child.connected) child.disconnect(); await exit; });
     const [url] = await Promise.race([once(child, 'message'), exit]);
     assert.equal(typeof url, 'string');
     const replacement = dir + '.next';
@@ -229,7 +229,7 @@ for (const [saved, method] of [[false, 'PATCH'], [true, 'PATCH'], [false, 'POST'
     const admitted = once(child, 'message');
     const endpoint = method === 'POST' ? '/api/projects' : '/api/projects/same';
     const req = request(url + endpoint, { method, headers: { 'Content-Type': 'application/json' } });
-    t.after(() => req.destroy());
+    beforeRemove(() => { req.destroy(); });
     const response = once(req, 'response');
     req.write('{"name":"changed');
     assert.equal((await Promise.race([admitted, exit]))[0], 'admitted');
@@ -246,9 +246,9 @@ for (const [saved, method] of [[false, 'PATCH'], [true, 'PATCH'], [false, 'POST'
 }
 
 test('watcher refresh and listing never recreate an opened default', async t => {
-  const { current } = await fixture(t);
+  const { current, beforeRemove } = await fixture(t);
   const server = await createServer({ writeRuntimeState: false });
-  t.after(() => server.close());
+  beforeRemove(() => server.close());
   await server.listen(0, '127.0.0.1');
   await server.store.createProject({ name: 'original' });
   const refresh = Promise.withResolvers<void>();
@@ -275,9 +275,9 @@ test('an asset index mutation rechecks the library after waiting in the lock', a
 });
 
 test('a waiting metadata save never acquires a file lock in the replacement', async t => {
-  const { current } = await fixture(t);
+  const { current, beforeRemove } = await fixture(t);
   const server = await createServer({ enableWatcher: false, writeRuntimeState: false });
-  t.after(() => server.close());
+  beforeRemove(() => server.close());
   const { project } = await server.store.createProject({ name: 'original' });
   const replacement = current.dir + '.next';
   await fs.cp(current.dir, replacement, { recursive: true });

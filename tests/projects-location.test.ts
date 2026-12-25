@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,11 +19,12 @@ import { identifyLibrary } from '../server/projects/library-lock.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
 import { directorySafe, pruneCache } from '../server/storage-maintenance.ts';
-import { createServer } from './fixtures/server.ts';
+import { cleanupServerHome, createServer } from './fixtures/server.ts';
+import { VALID_PNG_BUFFER } from './fixtures/media.ts';
 
 async function fixture(t: TestContext) {
   const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'projects location ')));
-  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 3 }));
+  const beforeRemove = cleanupServerHome(t, home, 3);
   const profile = path.join(home, '.opentv');
   await mkdir(profile);
   const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
@@ -34,7 +35,7 @@ async function fixture(t: TestContext) {
   const old = path.join(home, 'previous');
   const config = { schemaVersion: 1, revision: 12, active: { path: active, id: 'current', volumeId: 'volume' },
     knownRoots: [{ path: old, id: 'old', label: 'Previous' }], lastStatus: { ok: true } };
-  return { home, profile, env, file, active, old, config };
+  return { home, profile, env, file, active, old, config, beforeRemove };
 }
 
 function useEnvironment(t: TestContext, env: NodeJS.ProcessEnv) {
@@ -153,7 +154,7 @@ test('invalid preferences stop startup before creating the legacy directory whil
 });
 
 test('server, standalone MCP, CLI, managed installations and DSH use the same saved library', async t => {
-  const { env, home, profile, file, active, old, config } = await fixture(t);
+  const { env, home, profile, file, active, old, config, beforeRemove } = await fixture(t);
   await mkdir(active);
   config.active = identifyLibrary(active);
   await writeFile(file, JSON.stringify(config));
@@ -183,7 +184,7 @@ test('server, standalone MCP, CLI, managed installations and DSH use the same sa
   assert.equal(installed.projectsDirMode, 'explicit');
   useEnvironment(t, env);
   const server = await createServer({ configPath, enableWatcher: false, writeRuntimeState: false });
-  t.after(() => server.close());
+  beforeRemove(() => server.close());
   assert.equal(server.store.projectsRoot, active);
   const { url, port } = await server.listen(0, '127.0.0.1');
   const runtime = { port, origin: url, mcpUrl: url + '/mcp', projectsDir: old };
@@ -330,10 +331,10 @@ test('headless open does not link to a runtime serving another requested library
 });
 
 test('DSH open only links to the running server for the requested library', async t => {
-  const { home, env, profile, active, old } = await fixture(t);
+  const { home, env, profile, active, old, beforeRemove } = await fixture(t);
   useEnvironment(t, { ...env, OPENTV_PROJECTS_DIR: old });
   const server = await createServer({ configPath: env.OPENTV_CONFIG_PATH, enableWatcher: false, writeRuntimeState: false });
-  t.after(() => server.close());
+  beforeRemove(() => server.close());
   assert.equal(server.store.projectsRoot, old);
   const { url, port } = await server.listen(0, '127.0.0.1');
   const runtime = { port, origin: url, mcpUrl: url + '/mcp', projectsDir: old };
@@ -356,7 +357,7 @@ test('DSH open only links to the running server for the requested library', asyn
 });
 
 test('refresh retires unmarked install-time paths and server setup keeps a forwarded preference dynamic', async t => {
-  const { env, profile, file, active, config, old } = await fixture(t);
+  const { env, profile, file, active, config, old, beforeRemove } = await fixture(t);
   await mkdir(active);
   config.active = identifyLibrary(active);
   await writeFile(file, JSON.stringify(config));
@@ -377,7 +378,7 @@ test('refresh retires unmarked install-time paths and server setup keeps a forwa
 
   useEnvironment(t, { ...env, OPENTV_PROJECTS_DIR: active, OPENTV_PROJECTS_DIR_SOURCE: 'config' });
   const server = await createServer({ configPath: env.OPENTV_CONFIG_PATH, enableWatcher: false, writeRuntimeState: false });
-  t.after(() => server.close());
+  beforeRemove(() => server.close());
   const result = await server.app.request('/api/mcp/setup', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ host: 'cursor', launcherOnly: true, installSkills: false, verify: false }),
@@ -387,10 +388,10 @@ test('refresh retires unmarked install-time paths and server setup keeps a forwa
 });
 
 test('headless open verifies a standalone PORT even without runtime.json', async t => {
-  const { home, env, active, old } = await fixture(t);
+  const { home, env, active, old, beforeRemove } = await fixture(t);
   useEnvironment(t, env);
   const server = await createServer({ projectsDir: old, configPath: env.OPENTV_CONFIG_PATH, enableWatcher: false, writeRuntimeState: false });
-  t.after(() => server.close());
+  beforeRemove(() => server.close());
   const { url, port } = await server.listen(0, '127.0.0.1');
   const open = async (dir: string) => {
     const result = await runCli(['open', '--no-launch', '--projects-dir', dir], {
@@ -464,4 +465,100 @@ test('a surviving previous preference requires recovery and never resets to revi
   assert.equal(existsSync(path.join(home, 'OpenTVProjects')), false);
   const location = resolveProjectsLocation(env);
   assert.ok(!location.ok && location.errorCode === 'recovery_required');
+});
+
+for (const state of ['first run', 'disconnected']) {
+  test('CLI previews leave the library untouched: ' + state, async t => {
+    const { env, home, file, config, old } = await fixture(t);
+    useEnvironment(t, env);
+    const dir = path.join(home, 'OpenTVProjects');
+    if (state === 'disconnected') {
+      await mkdir(dir);
+      config.active = identifyLibrary(dir);
+      await writeFile(file, JSON.stringify(config));
+      await rename(dir, old);
+    }
+    for (const args of [
+      ['image', 'test', '--dry-run', '--out', path.join(dir, 'final.png')],
+      ['project', 'use', 'example', '--schema'],
+      ['tool', 'list', '--use'],
+    ]) {
+      const result = await runCli([...args, '--local'], { env, cwd: dir });
+      assert.equal(result.exitCode, 0, result.stdout);
+      assert.equal(existsSync(dir), false);
+    }
+  });
+}
+
+for (const command of ['image', 'project use']) {
+  for (const state of ['missing', 'replaced', 'healthy', 'outside', 'remote']) {
+    test('CLI --server-url without runtime.json protects ' + command + ' (' + state + ')', async t => {
+      const { home, env, profile, active, old, beforeRemove } = await fixture(t);
+      useEnvironment(t, env);
+      const server = await createServer({
+        projectsDir: active, configPath: env.OPENTV_CONFIG_PATH, enableWatcher: false, writeRuntimeState: false,
+      });
+      beforeRemove(() => server.close());
+      const { url } = await server.listen(0, '127.0.0.1');
+      assert.equal(existsSync(path.join(profile, 'runtime.json')), false);
+      const { project, canvas } = await server.store.linkFolder(path.join(home, 'external'));
+      const relativePath = 'assets/images/output.png';
+      await writeFile(path.join(project.rootDir, relativePath), VALID_PNG_BUFFER);
+      t.mock.method(server.executor, 'runNode', async (_p: string, _c: string, id: string) => ({
+        node: { id, type: 'image', data: { status: 'completed', outputAssets: [{ kind: 'image', relativePath }] } },
+        canvas, job: { id: 'offline', status: 'completed' },
+      }));
+      const binding = command === 'project use';
+      const cwd = state === 'outside' ? home : active;
+      const dest = path.join(cwd, binding ? '.opentv.json' : 'final.png');
+      const args = binding ? ['project', 'use', project.id]
+        : ['image', 'test', '--project', project.id, '--canvas', canvas.id, '--out', dest];
+      // Swap synchronously after the server finishes the last successful response,
+      // before the CLI can consume it. The source asset stays available outside the library.
+      let finished = false;
+      server.server.prependListener('request', (req, res) => {
+        res.once('finish', () => {
+          if (res.statusCode !== 200 || (binding ? req.method !== 'POST' || !req.headers['mcp-session-id']
+            : req.url !== '/api/projects/' + project.id)) return;
+          finished = true;
+          if (state === 'healthy') return;
+          renameSync(active, old);
+          if (state === 'replaced' || state === 'remote') {
+            mkdirSync(active);
+            writeFileSync(dest, 'replacement');
+          }
+        });
+      });
+      const origin = state === 'remote' ? 'https://studio.example.invalid' : url;
+      if (state === 'remote') {
+        // Route an off-machine URL to the fixture. Its advertised path happens
+        // to equal a local output directory, but must not bind that directory.
+        const send = fetch;
+        t.mock.method(globalThis, 'fetch', (input: string, init: RequestInit) =>
+          send(input.replace(origin, url), init));
+      }
+      const result = await runCli([...args, '--server-url', origin], { env, cwd });
+      assert.ok(finished, result.stdout);
+      if (state === 'missing' || state === 'replaced') {
+        assert.equal(result.exitCode, 1, result.stdout);
+        assert.equal(JSON.parse(result.stdout).error.code, 'library_' + state);
+        if (state === 'missing') assert.equal(existsSync(active), false);
+        else assert.equal(await readFile(dest, 'utf8'), 'replacement');
+      } else {
+        assert.equal(result.exitCode, 0, result.stdout);
+        if (binding) assert.equal(JSON.parse(await readFile(dest, 'utf8')).projectId, project.id);
+        else assert.deepEqual(await readFile(dest), VALID_PNG_BUFFER);
+      }
+    });
+  }
+}
+
+test('CLI keeps HTTP transport for older servers without projectsDir', async t => {
+  const { env, home } = await fixture(t);
+  const origin = 'https://legacy.example.invalid';
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }));
+  const server = await detectLiveRuntime({ serverUrl: origin, env });
+  assert.equal(server?.origin, origin);
+  assert.equal(server?.localProjectsDir, undefined);
+  assert.equal(existsSync(path.join(home, 'OpenTVProjects')), false);
 });

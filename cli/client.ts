@@ -1,6 +1,6 @@
 import { LibraryError } from '../server/projects/library-lock.ts';
 import { BRAND } from '../shared/brand.ts';
-import { liveRuntimeSession } from '../server/mcp/session.ts';
+import { isStudioEndpoint, liveRuntimeSession } from '../server/mcp/session.ts';
 import { loopbackFetch } from '../server/loopback-fetch.ts';
 import { standaloneApiPrefix } from '../shared/api-prefix.ts';
 import { readFile } from 'node:fs/promises';
@@ -41,21 +41,27 @@ export interface HealthProbeResult {
   alive: boolean;
   origin: string;
   runtime: OpenTvRuntimeState | null;
+  localProjectsDir?: string;
 }
 
-export async function probeOriginHealth(origin: string, timeoutMs = 1_500, projectsRoot?: string): Promise<boolean> {
+async function readOriginHealth(origin: string, timeoutMs = 1_500, projectsRoot?: string) {
   try {
     const send = /^http:\/\/127\.0\.0\.1:\d+$/.test(origin) ? loopbackFetch : fetch;
     const res = await send(`${origin.replace(/\/+$/, '')}/api/health`, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs), redirect: 'error',
     });
-    if (!res.ok || res.headers.get('X-OpenTV-Auth') === 'required') return false;
-    if (!projectsRoot) return true;
-    const { projectsDir } = await res.json() as { projectsDir?: string };
-    return sameProjectRoot(projectsDir, projectsRoot);
+    if (!res.ok || res.headers.get('X-OpenTV-Auth') === 'required') return null;
+    const health = await res.json() as { projectsDir?: string } | null;
+    const dir = health?.projectsDir;
+    if (projectsRoot && !sameProjectRoot(dir, projectsRoot)) return null;
+    return { projectsDir: typeof dir === 'string' && path.isAbsolute(dir) ? dir : undefined };
   } catch {
-    return false;
+    return null;
   }
+}
+
+export async function probeOriginHealth(origin: string, timeoutMs = 1_500, projectsRoot?: string): Promise<boolean> {
+  return !!await readOriginHealth(origin, timeoutMs, projectsRoot);
 }
 
 export async function detectLiveRuntime(
@@ -72,15 +78,24 @@ export async function detectLiveRuntime(
   // With no preference, keep discovering servers started with their own workspace.
   const expected = location?.source === 'default' ? undefined : location?.dir;
   if (expected && matching && !sameProjectRoot(matching.projectsDir, expected)) return null;
-  const alive = matching?.apiToken || matching?.mcpToken
-    ? await liveRuntimeSession(matching) : await probeOriginHealth(origin, undefined, expected);
-  return alive ? { alive: true, origin, runtime: matching } : null;
+  let projectsDir = matching?.projectsDir;
+  if (matching?.apiToken || matching?.mcpToken) {
+    if (!await liveRuntimeSession(matching)) return null;
+  } else {
+    const health = await readOriginHealth(origin, undefined, expected);
+    if (!health) return null;
+    projectsDir = health.projectsDir ?? projectsDir;
+  }
+  // A remote server's filesystem is not the CLI's local filesystem.
+  const localProjectsDir = isStudioEndpoint(origin + '/mcp') ? projectsDir : undefined;
+  return { alive: true, origin, runtime: matching, localProjectsDir };
 }
 
 export class CliClient {
   readonly mode: CliTransportMode;
   readonly origin: string | null;
   readonly runtime: OpenTvRuntimeState | null;
+  readonly localProjectsDir?: string;
 
   private readonly options: CliClientOptions;
   private localDeps: McpDeps | null = null;
@@ -93,7 +108,9 @@ export class CliClient {
     origin: string | null,
     runtime: OpenTvRuntimeState | null,
     options: CliClientOptions,
+    localProjectsDir?: string,
   ) {
+    this.localProjectsDir = localProjectsDir;
     this.mode = mode;
     this.origin = origin;
     this.runtime = runtime;
@@ -104,7 +121,7 @@ export class CliClient {
     if (!options.forceLocal) {
       const live = await detectLiveRuntime(options);
       if (live) {
-        return new CliClient('http', live.origin, live.runtime, options);
+        return new CliClient('http', live.origin, live.runtime, options, live.localProjectsDir);
       }
     }
     return new CliClient('local', null, null, options);
