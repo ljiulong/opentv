@@ -8,6 +8,7 @@ import {
   Position,
   ReactFlow,
   ReactFlowProvider,
+  SelectionMode,
   ViewportPortal,
   applyEdgeChanges,
   applyNodeChanges,
@@ -15,6 +16,7 @@ import {
   useNodesInitialized,
   useReactFlow,
   useStore,
+  useStoreApi,
   useViewport,
   type Connection,
   type Edge,
@@ -87,9 +89,10 @@ import { spawnLocalFilesToCanvas } from '@/utils/importFilesToCanvas';
 import { LIBTV_NODE_MENU } from '../drawers/AddNodeDrawer';
 import { requestAssetDrawerTab } from '../drawers/AssetLibraryDrawer';
 import {
+  attachCanvasWheelEngine,
   createWheelClassifier,
   detectClientPlatform,
-  normalizeWheelDeltas,
+  isBlankPaneDoubleClickTarget,
 } from '@/utils/canvasInput';
 import { editRecoveryId } from './editRecovery';
 import { workflowTargets } from '@/store/workflowTargets';
@@ -259,7 +262,6 @@ const CanvasInner: React.FC = () => {
   const clipboard = useAppStore((s) => s.clipboard);
   const minimapVisible = useAppStore((s) => s.minimapVisible);
   const canvasToolMode = useAppStore((s) => s.canvasToolMode);
-  const canvasInputMode = useAppStore((s) => s.canvasInputMode);
   const canvasScrollbarMode = useAppStore((s) => s.canvasScrollbarMode);
   const setNodes = useAppStore((s) => s.setNodes);
   const setEdges = useAppStore((s) => s.setEdges);
@@ -294,6 +296,7 @@ const CanvasInner: React.FC = () => {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const reactFlow = useReactFlow();
+  const rfStore = useStoreApi();
   const nodesInitialized = useNodesInitialized();
   const viewport = useViewport();
   const stageRef = useRef<HTMLDivElement>(null);
@@ -304,7 +307,7 @@ const CanvasInner: React.FC = () => {
   const spawnSearchInputRef = useRef<HTMLInputElement>(null);
   const spawnUploadInputRef = useRef<HTMLInputElement>(null);
   const pendingUploadOriginRef = useRef<{ x: number; y: number } | null>(null);
-  const lastPaneClickRef = useRef<number>(0);
+  const lastPaneDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const measuredRef = useRef<Record<string, { width?: number; height?: number }>>({});
   const dragOriginRef = useRef<{
     snapshot: { nodes: CanvasNode[]; edges: CanvasEdge[] };
@@ -317,6 +320,18 @@ const CanvasInner: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false);
   const [spacePanning, setSpacePanning] = useState(false);
   const activeTool = spacePanning ? 'pan' : canvasToolMode;
+
+  useEffect(() => {
+    // React Flow mounts .react-flow__nodesselection-rect even when a marquee hits one node,
+    // blocking hover actions and inner controls (xyflow/xyflow#3578).
+    const clearSingleNodesSelection = () => {
+      if (useAppStore.getState().selectedNodeIds.length <= 1 && rfStore.getState().nodesSelectionActive) {
+        rfStore.setState({ nodesSelectionActive: false });
+      }
+    };
+    clearSingleNodesSelection();
+    return rfStore.subscribe(clearSingleNodesSelection);
+  }, [selectedNodeIds.length, rfStore]);
   const [dimsTick, setDimsTick] = useState(0);
   const [stageSize, setStageSize] = useState({ w: 0, h: 0, barTop: 0 });
   const [activeConnect, setActiveConnect] = useState<ActiveConnectState | null>(null);
@@ -1625,94 +1640,21 @@ const CanvasInner: React.FC = () => {
     return () => window.removeEventListener('opentv:voice-canvas', onVoiceCanvas);
   }, [reactFlow]);
 
-  // Unified non-passive Mac/Windows wheel, trackpad two-finger pan & pinch zoom engine
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    let lastGestureScale = 1;
-
-    const onWheel = (e: WheelEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('.nowheel')) return;
-
-      e.preventDefault();
-      e.stopPropagation();
-      dismissCanvasMenus();
-
-      const vp = reactFlow.getViewport();
-      const action = classifyWheel(e, canvasInputMode, clientPlatform);
-      const { dx, dy } = normalizeWheelDeltas(e);
-
-      if (action === 'pan') {
-        void reactFlow.setViewport({
-          x: vp.x - dx,
-          y: vp.y - dy,
-          zoom: vp.zoom,
-        });
-        return;
-      }
-
-      if (action === 'horizontal-pan') {
-        const horiz = Math.abs(dx) > Math.abs(dy) ? dx : dy;
-        void reactFlow.setViewport({
-          x: vp.x - horiz,
-          y: vp.y,
-          zoom: vp.zoom,
-        });
-        return;
-      }
-
-      const rect = el.getBoundingClientRect();
-      const cursorX = e.clientX - rect.left;
-      const cursorY = e.clientY - rect.top;
-      const sensitivity = e.ctrlKey || e.metaKey ? 0.01 : 0.0022;
-      const nextZoom = Math.min(3.0, Math.max(0.08, vp.zoom * Math.exp(-dy * sensitivity)));
-      const scaleRatio = nextZoom / vp.zoom;
-      const nextX = cursorX - (cursorX - vp.x) * scaleRatio;
-      const nextY = cursorY - (cursorY - vp.y) * scaleRatio;
-      void reactFlow.setViewport({ x: nextX, y: nextY, zoom: nextZoom });
-    };
-
-    const onGestureStart = (e: Event) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('.nowheel')) return;
-      e.preventDefault();
-      dismissCanvasMenus();
-      lastGestureScale = (e as unknown as { scale?: number }).scale ?? 1;
-    };
-
-    const onGestureChange = (e: Event) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('.nowheel')) return;
-      e.preventDefault();
-      const ge = e as unknown as { scale?: number; clientX?: number; clientY?: number };
-      const scale = ge.scale ?? 1;
-      const factor = lastGestureScale > 0 ? scale / lastGestureScale : 1;
-      lastGestureScale = scale;
-      if (!Number.isFinite(factor) || factor === 1) return;
-
-      const vp = reactFlow.getViewport();
-      const rect = el.getBoundingClientRect();
-      const cursorX = (ge.clientX ?? rect.left + rect.width / 2) - rect.left;
-      const cursorY = (ge.clientY ?? rect.top + rect.height / 2) - rect.top;
-      const nextZoom = Math.min(3.0, Math.max(0.08, vp.zoom * factor));
-      const ratio = nextZoom / vp.zoom;
-      void reactFlow.setViewport({
-        x: cursorX - (cursorX - vp.x) * ratio,
-        y: cursorY - (cursorY - vp.y) * ratio,
-        zoom: nextZoom,
-      });
-    };
-
-    el.addEventListener('wheel', onWheel, { passive: false, capture: true });
-    el.addEventListener('gesturestart', onGestureStart, { passive: false });
-    el.addEventListener('gesturechange', onGestureChange, { passive: false });
-    return () => {
-      el.removeEventListener('wheel', onWheel, { capture: true });
-      el.removeEventListener('gesturestart', onGestureStart);
-      el.removeEventListener('gesturechange', onGestureChange);
-    };
-  }, [reactFlow, canvasInputMode, clientPlatform, classifyWheel, dismissCanvasMenus]);
+    return attachCanvasWheelEngine({
+      el,
+      getViewport: () => reactFlow.getViewport(),
+      setViewport: (vp) => {
+        void reactFlow.setViewport(vp);
+      },
+      getInputMode: () => useAppStore.getState().canvasInputMode,
+      clientPlatform,
+      classifyWheel,
+      onInteract: dismissCanvasMenus,
+    });
+  }, [reactFlow, clientPlatform, classifyWheel, dismissCanvasMenus]);
 
   const openSpawnPickerAt = (clientX: number, clientY: number) => {
     if (!stageRef.current) return;
@@ -2023,20 +1965,21 @@ const CanvasInner: React.FC = () => {
         data-connect-channel={activeConnect?.channel ?? undefined}
         data-connecting={activeConnect ? 'true' : undefined}
         data-draft-connecting={quickConnect?.origin === 'drag-blank' ? 'true' : undefined}
+        onPointerDownCapture={(e) => {
+          if (e.button === 0 && isBlankPaneDoubleClickTarget(e.target, e.clientX, e.clientY, null)) {
+            lastPaneDownRef.current = { x: e.clientX, y: e.clientY, time: Date.now() };
+          } else {
+            lastPaneDownRef.current = null;
+          }
+        }}
         onDragEnter={handleCanvasDragEnter}
         onDragOver={handleCanvasDragOver}
         onDragLeave={handleCanvasDragLeave}
         onDrop={handleCanvasDrop}
         onDoubleClick={(e) => {
-          const el = e.target as HTMLElement;
-          if (
-            el.closest('.react-flow__node, .react-flow__nodesselection-rect, .otv-param-dock-wrap') ||
-            el.closest('.otv-dock-popover') ||
-            el.closest('.otv-canvas-bottom-bar') ||
-            el.closest('.otv-multiselect-bar') ||
-            el.closest('.otv-quick-connect-menu') ||
-            el.closest('.otv-ctx-menu')
-          ) {
+          const down = lastPaneDownRef.current;
+          lastPaneDownRef.current = null;
+          if (e.button !== 0 || activeConnect || !isBlankPaneDoubleClickTarget(e.target, e.clientX, e.clientY, down)) {
             return;
           }
           openSpawnPickerAt(e.clientX, e.clientY);
@@ -2097,16 +2040,9 @@ const CanvasInner: React.FC = () => {
           deleteKeyCode={checkingDraft ? null : ['Backspace', 'Delete']}
           // Keep listening for keyup when Enter opens the editor so the next canvas shortcut works.
           onBeforeDelete={async () => canDeleteCanvasSelection(stageRef.current, useAppStore.getState(), productRoot)}
-          onPaneClick={(e) => {
+          onPaneClick={() => {
             dismissCanvasMenus();
             selectNode(null);
-            const now = Date.now();
-            if (now - lastPaneClickRef.current < 320) {
-              openSpawnPickerAt(e.clientX, e.clientY);
-              lastPaneClickRef.current = 0;
-            } else {
-              lastPaneClickRef.current = now;
-            }
           }}
           onPaneContextMenu={(e) => {
             e.preventDefault();
@@ -2169,6 +2105,8 @@ const CanvasInner: React.FC = () => {
           }}
           panOnDrag={isPanMode ? true : [1]}
           selectionOnDrag={activeTool === 'select'}
+          selectionMode={SelectionMode.Partial}
+          multiSelectionKeyCode={['Meta', 'Control', 'Shift']}
           nodesDraggable={!isPanMode}
           nodesConnectable={!isPanMode}
           elementsSelectable={!isPanMode}

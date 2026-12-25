@@ -246,7 +246,13 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
       : 'right'
     : undefined;
 
+  const nodesConnectable = useStore((s) => s.nodesConnectable);
+
   const updateMagneticHandle = (side: 'left' | 'right', clientX: number, clientY: number) => {
+    if (!nodesConnectable) {
+      resetMagneticHandle(side);
+      return;
+    }
     if (handleDownRef.current || activeConnect) return;
     const nodeEl = nodeRootRef.current;
     const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
@@ -295,8 +301,6 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
     }
     resetMagneticHandle(side);
   };
-
-  const nodesConnectable = useStore((s) => s.nodesConnectable);
 
   const handlePortMouseDown = (e: React.MouseEvent, side: 'left' | 'right') => {
     if (!nodesConnectable || e.button !== 0) return;
@@ -422,14 +426,16 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
 
       {hasInput && (
         <>
-          <div
-            ref={leftZoneRef}
-            className="otv-handle-zone otv-handle-zone-left nodrag"
-            aria-hidden="true"
-            onMouseMove={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
-            onMouseDown={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
-            onMouseLeave={(e) => handleMagneticLeave('left', e.relatedTarget)}
-          />
+          {nodesConnectable && (
+            <div
+              ref={leftZoneRef}
+              className="otv-handle-zone otv-handle-zone-left nodrag"
+              aria-hidden="true"
+              onMouseMove={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
+              onMouseDown={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
+              onMouseLeave={(e) => handleMagneticLeave('left', e.relatedTarget)}
+            />
+          )}
           <Handle
             ref={leftHandleRef}
             type="target"
@@ -616,14 +622,16 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
 
       {hasOutput && primaryOutput && (
         <>
-          <div
-            ref={rightZoneRef}
-            className="otv-handle-zone otv-handle-zone-right nodrag"
-            aria-hidden="true"
-            onMouseMove={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
-            onMouseDown={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
-            onMouseLeave={(e) => handleMagneticLeave('right', e.relatedTarget)}
-          />
+          {nodesConnectable && (
+            <div
+              ref={rightZoneRef}
+              className="otv-handle-zone otv-handle-zone-right nodrag"
+              aria-hidden="true"
+              onMouseMove={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
+              onMouseDown={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
+              onMouseLeave={(e) => handleMagneticLeave('right', e.relatedTarget)}
+            />
+          )}
           <Handle
             ref={rightHandleRef}
             type="source"
