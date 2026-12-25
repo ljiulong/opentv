@@ -56,7 +56,7 @@ export function createWheelClassifier() {
 
     if (withinBurst && lastKind) {
       if (lastKind === 'mouse') {
-        if (isPixelMode && (absX >= 2 || (absX > 0 && absY > 0))) {
+        if (isPixelMode && (absX >= 2 || (absX > 0 && absY > 0) || (absY > 0 && !Number.isInteger(e.deltaY)))) {
           lastKind = 'trackpad';
           lastTimestamp = now;
           return 'pan';
@@ -166,21 +166,26 @@ export function shouldYieldWheelToTarget(
   if (!target) return false;
   const nowheelEl = target.closest('.nowheel');
   const nodeEl = target.closest('.react-flow__node');
-  if (nowheelEl && !nodeEl) return true;
-  if (e.ctrlKey || e.metaKey) return false;
+  if (e.ctrlKey || e.metaKey) return Boolean(nowheelEl && !nodeEl);
+  if (nowheelEl) return true;
   if (nodeEl) {
+    const wantsY = !e.shiftKey && Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) >= Math.abs(e.deltaX);
+    const wantsX = Math.abs(e.deltaX) > 0 || (e.shiftKey && Math.abs(e.deltaY) > 0);
     let cur: HTMLElement | null = target;
     while (cur && cur !== stageEl) {
       const canScrollY = cur.scrollHeight > cur.clientHeight + 1;
       const canScrollX = cur.scrollWidth > cur.clientWidth + 1;
       if (canScrollY || canScrollX) {
-        if (cur.tagName === 'TEXTAREA') return true;
-        const style = window.getComputedStyle(cur);
-        const scrollYAllowed =
-          canScrollY && (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay');
-        const scrollXAllowed =
-          canScrollX && (style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'overlay');
-        if (scrollYAllowed || scrollXAllowed) return true;
+        if (cur.tagName === 'TEXTAREA') {
+          if ((wantsY && canScrollY) || (wantsX && canScrollX)) return true;
+        } else {
+          const style = window.getComputedStyle(cur);
+          const scrollYAllowed =
+            wantsY && canScrollY && (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay');
+          const scrollXAllowed =
+            wantsX && canScrollX && (style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'overlay');
+          if (scrollYAllowed || scrollXAllowed) return true;
+        }
       }
       if (cur === nodeEl) break;
       cur = cur.parentElement;

@@ -5,7 +5,7 @@ import { LoginButton } from '../../common/LoginButton';
 import { mediaLimitMessage, sanitizeUserErrorMessage } from '@shared/media-limit';
 import { displayNodeLabel } from '@/utils/nodeVisuals';
 import { animateSpinner } from '@/utils/animateSpinner';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Handle, Position, useStore, useUpdateNodeInternals } from '@xyflow/react';
 import RiArrowRightUpLine from 'open-design-ui/icons/arrow-right-up-line';
 import RiErrorWarningLine from 'open-design-ui/icons/error-warning-line';
@@ -248,6 +248,22 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
 
   const nodesConnectable = useStore((s) => s.nodesConnectable);
 
+  const resetMagneticHandle = useCallback((side: 'left' | 'right') => {
+    const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
+    if (!handleEl) return;
+    delete handleEl.dataset.magnetic;
+    handleEl.style.setProperty('--otv-mag-x', '0px');
+    handleEl.style.setProperty('--otv-mag-y', '0px');
+  }, []);
+
+  // Unmounting the magnetic zones skips mouseleave; clear any active handle offset explicitly.
+  useEffect(() => {
+    if (!nodesConnectable) {
+      resetMagneticHandle('left');
+      resetMagneticHandle('right');
+    }
+  }, [nodesConnectable, resetMagneticHandle]);
+
   const updateMagneticHandle = (side: 'left' | 'right', clientX: number, clientY: number) => {
     if (!nodesConnectable) {
       resetMagneticHandle(side);
@@ -281,14 +297,6 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
     handleEl.style.setProperty('--otv-mag-x', `${dx.toFixed(1)}px`);
     handleEl.style.setProperty('--otv-mag-y', `${dy.toFixed(1)}px`);
     handleEl.dataset.magnetic = 'true';
-  };
-
-  const resetMagneticHandle = (side: 'left' | 'right') => {
-    const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
-    if (!handleEl) return;
-    delete handleEl.dataset.magnetic;
-    handleEl.style.setProperty('--otv-mag-x', '0px');
-    handleEl.style.setProperty('--otv-mag-y', '0px');
   };
 
   const handleMagneticLeave = (side: 'left' | 'right', relatedTarget: EventTarget | null) => {
