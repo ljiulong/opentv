@@ -1,4 +1,5 @@
 import { rm, readFile, stat } from './projects/project-files.ts';
+import { projectListResponse } from './projects/listing.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BRAND } from '../shared/brand.ts';
 import { withTraceSampling } from './providers/amr-request.ts';
@@ -560,7 +561,7 @@ export async function createServer(
       version: healthVersion(),
       ...(desktopApp ? { pid: process.pid } : {}),
       ...(store.mediaBatches && { mediaBatches: true }),
-      projectsDir: store.projectsRoot,
+      ...(!options.canAccessProject && { projectsDir: store.projectsRoot }),
       ...media,
     });
   });
@@ -685,11 +686,7 @@ export async function createServer(
     ? Promise.race([providers.getCanvasDraftScope(), delay(400, undefined, { ref: false })]).catch(() => undefined)
     : undefined;
 
-  api.get('/projects', async (c) => {
-    const warnings = new Set<string>();
-    const projects = await store.listProjects((message) => warnings.add(message));
-    return c.json({ projects: projects.map(clientProject), warnings: warnings.size ? [...warnings] : undefined });
-  });
+  api.get('/projects', c => projectListResponse(c, store, clientProject));
 
   api.post('/projects', c => store.withProjectCreation(async () => {
     const body = (await c.req.json().catch(() => ({}))) as {

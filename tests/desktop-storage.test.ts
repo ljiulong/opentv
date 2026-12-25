@@ -623,3 +623,40 @@ test('concurrent storage IPC requests prompt once and cancellation permits a new
   assert.equal(prompts, 2);
   await assert.rejects(readFile(archive), { code: 'ENOENT' });
 });
+
+test('the projects folder still opens when one project is unreadable', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async t => {
+  const { paths } = await fixture(t);
+  const blocked = path.join(paths.projects, 'blocked');
+  await mkdir(blocked, { recursive: true });
+  const opened: string[] = [];
+  const reveal = () => manageStorage(initializeStorage(paths), 'reveal', 'projects', {
+    trusted: () => true,
+    loadFailed: () => assert.fail(),
+    currentLocale: () => 'en-US',
+    openPath: async dir => { opened.push(dir); return ''; },
+    showMessageBox: async () => assert.fail(),
+  });
+  await chmod(blocked, 0);
+  try {
+    await reveal();
+  } finally {
+    await chmod(blocked, 0o700);
+  }
+  assert.deepEqual(opened, [paths.projects]);
+  await rm(paths.projects, { recursive: true });
+  await assert.rejects(reveal(), /Folder unavailable/);
+  assert.deepEqual(opened, [paths.projects]);
+});
+
+test('projects reveal uses the effective custom root and never falls back when disconnected', async t => {
+  const { paths } = await fixture(t);
+  const projects = path.join(paths.home, 'custom library');
+  await mkdir(projects);
+  const inventory = createInventory({ ...paths, projects });
+  assert.equal(await inventory.folder('projects'), projects);
+  await rm(projects, { recursive: true });
+  assert.equal(await inventory.folder('projects'), undefined);
+  await assert.rejects(lstat(projects), { code: 'ENOENT' });
+});
