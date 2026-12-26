@@ -138,6 +138,8 @@ const adaptDraftPayloadSchema = z.object({
   videoModelMode: z.enum(['auto', 'fixed']).optional(),
   imageProviderId: label.optional(),
   imageModel: model,
+  imageChoiceUpdatedAt: z.number().int().positive().optional(),
+  imageChoicePendingSync: z.boolean().optional(),
   runId,
   revision: z.number().int().positive().optional(),
   createdAt: label.optional(),

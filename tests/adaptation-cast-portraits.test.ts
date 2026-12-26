@@ -10,7 +10,8 @@ import {
   type PortraitQueueScope,
 } from '../web/src/components/remake/cast-portraits.ts';
 import {
-  applyStageSettingsUpdate, buildWorkflowRequest, mergeStageSettingsToWorkflow, pendingDraftImageChoice,
+  applyCastingImageChoice, applyStageSettingsUpdate, buildWorkflowRequest, createStageSettingsVersionTracker,
+  hasPendingImageModelChange, mergeStageSettingsToWorkflow, nextImageChoiceTimestamp, pendingDraftImageChoice,
   pendingImageSyncKey, reconcileStageSettings, resolveDisplayedStageSettings,
   resolveSessionPreferences, saveStageProductionSettings, syncDraftAfterBuild,
   syncPendingImageChoiceToCanvas,
@@ -323,7 +324,7 @@ test('model recast detects provider or model drift and session helpers keep imag
   const sample: AdaptDraft = {
     analysisId: 'a1', runId: 'r1', adaptedTitle: '夜电', logline: 'L', genreTag: '悬疑', visualStyle: '真人',
     recommendedKind: 'short-drama', recommendedVideoModel: 'v', aspectRatio: '9:16', modelUsed: 'm',
-    imageProviderId: 'prov-b', imageModel: 'img-1',
+    imageProviderId: 'prov-b', imageModel: 'img-1', imageChoicePendingSync: true, imageChoiceUpdatedAt: 2000,
     characters: [
       { id: 'c1', name: '甲', role: '主角', description: '', visualPrompt: '', voiceStyle: '低沉', photoUrl: '/p1.png', portraitProviderId: 'prov-a', portraitModel: 'img-1' },
       { id: 'c2', name: '乙', role: '配角', description: '', visualPrompt: '', voiceStyle: '冷峻', photoUrl: '/p2.png', portraitProviderId: 'prov-a', portraitModel: 'img-1' },
@@ -364,6 +365,7 @@ test('model recast detects provider or model drift and session helpers keep imag
   const synced = syncDraftAfterBuild(sample, wf);
   assert.equal(synced.runId, 'r2');
   assert.equal(synced.imageProviderId, 'prov-a');
+  assert.equal(synced.imageChoicePendingSync, undefined);
   const merged = mergeStageSettingsToWorkflow(wf, { ...prefs!, imageProviderId: 'prov-c', imageModel: 'img-2' });
   assert.equal(merged.imageProviderId, 'prov-c');
   assert.equal(merged.imageModel, 'img-2');
@@ -629,11 +631,15 @@ test('pending casting image model survives Step 3 init during production and app
     edges: [{ id: 'e1', source: 'adapt-shot-1-img', target: 'adapt-shot-1-vid' }],
   } as unknown as CanvasDocument);
 
-  const draft = makeDraft('a1', 'r1', { imageProviderId: 'prov-new', imageModel: 'img-new' });
+  const draft = applyCastingImageChoice(
+    makeDraft('a1', 'r1', { imageProviderId: 'prov-old', imageModel: 'img-old', imageChoiceUpdatedAt: 1000 }),
+    { imageProviderId: 'prov-new', imageModel: 'img-new', imageChoiceUpdatedAt: 2000 },
+    true,
+  );
   const wf: AdaptWorkflowResult = {
     projectId: 'p1', canvasId: 'cv1', workspacePath: '/p1', storyboardPath: '/s1', runId: 'r1',
     adaptedTitle: draft.adaptedTitle, logline: draft.logline, modelUsed: 'm', nodeCount: 5, edgeCount: 1, lockedCastCount: 1,
-    imageProviderId: 'prov-old', imageModel: 'img-old', videoModel: videoModel.id, audioModel: 'opendesign:byteplus-tts-2',
+    imageProviderId: 'prov-old', imageModel: 'img-old', imageChoiceUpdatedAt: 1000, videoModel: videoModel.id, audioModel: 'opendesign:byteplus-tts-2',
     audioSyncMode: 'native', burnSubtitles: true, characters: draft.characters, scenes: draft.scenes, shots: draft.shots, agentBrief: '',
   };
 
@@ -641,6 +647,9 @@ test('pending casting image model survives Step 3 init during production and app
   let prefs = resolveSessionPreferences(draft, wf)!;
   assert.equal(prefs.imageProviderId, 'prov-new');
   assert.equal(prefs.imageModel, 'img-new');
+  assert.deepEqual(pendingDraftImageChoice(draft, wf), {
+    imageProviderId: 'prov-new', imageModel: 'img-new', imageChoiceUpdatedAt: 2000,
+  });
 
   // Entering Step 3 while production is running: canvas 'init' MUST preserve pending ('prov-new', 'img-new').
   const canvasBusy = makeCanvas('running');
@@ -696,19 +705,22 @@ test('pending casting image model survives Step 3 init during production and app
   assert.equal(idleRes.canvas.nodes[2].data.providerId, 'prov-new');
   assert.equal(idleRes.canvas.nodes[2].data.model, 'img-new');
 
-  // 'sync' updates preferences and workflow without mutating draft unnecessarily.
+  // 'sync' updates preferences and workflow and clears draft.imageChoicePendingSync once synced.
+  let liveDraft: AdaptDraft = draft;
   applyStageSettingsUpdate({
-    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft: draft,
+    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft,
     next: idleRes.production, source: 'sync',
-    currentSaved: () => draft,
+    currentSaved: () => liveDraft,
     enqueueBackground: () => { throw new Error('unexpected background save'); },
     setPreferences: (p) => { prefs = typeof p === 'function' ? (p(prefs) ?? prefs) : p; },
     updateWorkflow: (u) => { liveWf = u(liveWf); },
-    mutateDraft: () => { draftMutated = true; },
+    mutateDraft: (u) => { draftMutated = true; liveDraft = u(liveDraft); },
   });
   assert.equal(liveWf?.imageProviderId, 'prov-new');
   assert.equal(liveWf?.imageModel, 'img-new');
-  assert.equal(draftMutated, false);
+  assert.equal(draftMutated, true);
+  assert.equal(liveDraft.imageChoicePendingSync, undefined);
+  assert.equal(liveDraft.imageChoiceUpdatedAt, idleRes.production.imageChoiceUpdatedAt);
 
   // Older session with no draft.imageModel still accepts canvas 'init' model cleanly.
   const legacyInit: AdaptProductionConfig = readProduction(canvasBusy.nodes);
@@ -766,6 +778,7 @@ function makeStageCanvas(opts: {
   id?: string;
   imageProviderId?: string;
   imageModel?: string;
+  imageChoiceUpdatedAt?: number;
   burnSubtitles?: boolean;
   imgStatus?: 'running' | 'idle';
   includeCharNode?: boolean;
@@ -809,7 +822,9 @@ function makeStageCanvas(opts: {
         data: {
           label: 'ed', nodeType: 'editor', status: 'idle',
           adaptProduction: {
-            imageProviderId, imageModel, videoModel: STAGE_VIDEO_MODEL.id,
+            imageProviderId, imageModel,
+            ...(opts.imageChoiceUpdatedAt !== undefined ? { imageChoiceUpdatedAt: opts.imageChoiceUpdatedAt } : {}),
+            videoModel: STAGE_VIDEO_MODEL.id,
             audioModel: 'opendesign:byteplus-tts-2', audioSyncMode: 'native', burnSubtitles,
           },
         },
@@ -1054,85 +1069,342 @@ test('delayed unmounted Step 3 subtitle or image saves preserve newer Step 2 vid
   const draft = makeDraft('a1', 'r1', { imageProviderId: 'prov-old', imageModel: 'img-old' });
   const wf = makeStageWorkflow(draft, baseProd);
 
+  const runUnmountedSave = async (opts: {
+    start: AdaptProductionConfig;
+    step3Next: AdaptProductionConfig;
+    step2Steps?: AdaptProductionConfig[];
+    initialWf?: AdaptWorkflowResult;
+    allowDraftMutation?: boolean;
+  }) => {
+    const tracker = createStageSettingsVersionTracker();
+    const queue = createDraftSaveQueue<AdaptDraft>({ debounceMs: 5, save: async (_aid, d) => d });
+    queue.adopt(draft);
+    const gate = Promise.withResolvers<CanvasDocument>();
+    const pending = saveStageProductionSettings({
+      next: opts.step3Next, displayed: opts.start, workflow: wf,
+      videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+      getImageVersion: () => queue.imageVersion('a1::r1'),
+      getSettingsVersions: () => tracker.snapshot('a1::r1'),
+      getCanvas: async () => makeStageCanvas({ id: 'cv-s3', ...opts.start }),
+      saveCanvas: () => gate.promise,
+    });
+    await Promise.resolve();
+    let prefs: AdaptProductionConfig | null = opts.start;
+    for (const nextStep2 of opts.step2Steps ?? []) {
+      tracker.markEdited('a1::r1', prefs, nextStep2);
+      prefs = nextStep2;
+    }
+    let liveDraft = draft;
+    let liveWf: AdaptWorkflowResult | null = opts.initialWf ?? wf;
+    let draftMutated = false;
+    gate.resolve(makeStageCanvas({ id: 'cv-s3', ...opts.step3Next }));
+    const res = await pending;
+    assert.ok(res);
+    applyStageSettingsUpdate({
+      stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft,
+      next: res.applied, source: 'user', meta: { ...res.meta, mounted: false },
+      currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+      currentSettingsVersions: (scope) => tracker.snapshot(scope),
+      enqueueBackground: () => { throw new Error('unexpected background save'); },
+      setPreferences: (next) => { prefs = typeof next === 'function' ? next(prefs) : next; },
+      updateWorkflow: (u) => { liveWf = u(liveWf); },
+      mutateDraft: (u) => {
+        if (!opts.allowDraftMutation) throw new Error('unexpected draft mutation');
+        draftMutated = true;
+        liveDraft = u(liveDraft);
+      },
+    });
+    queue.dispose();
+    return { prefs: prefs!, liveWf, liveDraft, draftMutated };
+  };
+
   for (const trial of [
     { label: 'videoModel', patch: { videoModel: 'opendesign:kling-3' } },
     { label: 'audioModel', patch: { audioModel: 'opendesign:minimax-tts-2' } },
     { label: 'autoRetake', patch: { autoRetake: false } },
   ] as const) {
-    const queue = createDraftSaveQueue<AdaptDraft>({ debounceMs: 5, save: async (_aid, d) => d });
-    queue.adopt(draft);
-    const saveGate = Promise.withResolvers<CanvasDocument>();
-    const pendingSubSave = saveStageProductionSettings({
-      next: { ...baseProd, burnSubtitles: true }, displayed: baseProd, workflow: wf,
-      videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
-      getImageVersion: () => queue.imageVersion('a1::r1'),
-      getCanvas: async () => makeStageCanvas({ id: 'cv-s3', ...baseProd }),
-      saveCanvas: () => saveGate.promise,
+    // Delayed Step 3 subtitle save preserves newer Step 2 edits AND keeps unsuperseded burnSubtitles: true.
+    const sub = await runUnmountedSave({
+      start: baseProd,
+      step3Next: { ...baseProd, burnSubtitles: true },
+      step2Steps: [{ ...baseProd, ...trial.patch }],
     });
-    await Promise.resolve();
+    assert.equal(sub.draftMutated, false, trial.label);
+    assert.equal(sub.liveWf?.autoRetake, true, trial.label);
+    const subReq = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft, production: sub.prefs });
+    assert.equal(subReq.burnSubtitles, true, trial.label);
+    assert.equal(sub.liveWf?.burnSubtitles, true, trial.label);
+    if (trial.label === 'videoModel') assert.equal(subReq.videoModel, 'opendesign:kling-3');
+    if (trial.label === 'audioModel') assert.equal(subReq.audioModel, 'opendesign:minimax-tts-2');
+    if (trial.label === 'autoRetake') assert.equal(subReq.autoRetake, false);
 
-    // Creator leaves Step 3 (unmounts AdaptProductionStage) and updates production settings in Step 2.
-    let prefs: AdaptProductionConfig | null = { ...baseProd, ...trial.patch };
-    let liveWf: AdaptWorkflowResult | null = wf;
-    let draftMutated = false;
+    // Unsuperseded unmounted Step 3 non-image edits persist into preferences & workflow.
+    const direct = await runUnmountedSave({ start: baseProd, step3Next: { ...baseProd, ...trial.patch } });
+    const req = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft, production: direct.prefs });
+    if (trial.label === 'videoModel') { assert.equal(req.videoModel, 'opendesign:kling-3'); assert.equal(direct.liveWf?.videoModel, 'opendesign:kling-3'); }
+    if (trial.label === 'audioModel') { assert.equal(req.audioModel, 'opendesign:minimax-tts-2'); assert.equal(direct.liveWf?.audioModel, 'opendesign:minimax-tts-2'); }
+    if (trial.label === 'autoRetake') { assert.equal(req.autoRetake, false); assert.equal(direct.liveWf?.autoRetake, false); }
+  }
 
-    saveGate.resolve(makeStageCanvas({ id: 'cv-s3', ...baseProd, burnSubtitles: true }));
-    const res = await pendingSubSave;
-    assert.ok(res, trial.label);
-    applyStageSettingsUpdate({
-      stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft: draft,
-      next: res.applied, source: 'user', meta: { ...res.meta, mounted: false },
-      currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
-      enqueueBackground: () => { throw new Error('unexpected background save'); },
-      setPreferences: (next) => { prefs = typeof next === 'function' ? next(prefs) : next; },
-      updateWorkflow: (u) => { liveWf = u(liveWf); },
-      mutateDraft: () => { draftMutated = true; },
+  // Step 2 toggling burnSubtitles (false -> true -> false) supersedes a delayed unmounted Step 3 burnSubtitles: true save.
+  const toggled = await runUnmountedSave({
+    start: baseProd,
+    step3Next: { ...baseProd, burnSubtitles: true },
+    step2Steps: [{ ...baseProd, burnSubtitles: true }, { ...baseProd, burnSubtitles: false }],
+  });
+  assert.equal(toggled.prefs.burnSubtitles, false);
+  assert.equal(toggled.liveWf?.burnSubtitles, false);
+
+  // Coupled review control: starting from off, Step 3 chooses review+retake (delayed),
+  // Step 2 switches to review-only -> delayed Step 3 save must NOT re-enable autoRetake.
+  const reviewOff: AdaptProductionConfig = { ...baseProd, autoFilmReview: false, autoRetake: false };
+  const reviewRes = await runUnmountedSave({
+    start: reviewOff,
+    step3Next: { ...reviewOff, autoFilmReview: true, autoRetake: true },
+    step2Steps: [{ ...reviewOff, autoFilmReview: true, autoRetake: false }],
+    initialWf: { ...wf, autoFilmReview: true, autoRetake: false },
+  });
+  assert.equal(reviewRes.prefs.autoFilmReview, true);
+  assert.equal(reviewRes.prefs.autoRetake, false);
+  assert.equal(reviewRes.liveWf?.autoRetake, false);
+
+  // Symmetric video-pipeline coupling: Step 2 changing audioSyncMode or directVideo blocks a delayed Step 3
+  // videoModel change so incompatible combinations (e.g. silent videoModel + native audio) cannot be merged.
+  for (const step2Patch of [{ audioSyncMode: 'native' as const }, { directVideo: true }]) {
+    const startProd: AdaptProductionConfig = { ...baseProd, videoModelMode: 'fixed', audioSyncMode: 'tts', directVideo: false };
+    const coupled = await runUnmountedSave({
+      start: startProd,
+      step3Next: { ...startProd, videoModel: 'opendesign:silent-frames-only', burnSubtitles: true },
+      step2Steps: [{ ...startProd, ...step2Patch }],
+      initialWf: { ...wf, ...step2Patch },
     });
-
-    assert.equal(draftMutated, false, trial.label);
-    assert.equal(liveWf?.autoRetake, true, trial.label);
-    const req = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft, production: prefs! });
-    if (trial.label === 'videoModel') assert.equal(req.videoModel, 'opendesign:kling-3');
-    if (trial.label === 'audioModel') assert.equal(req.audioModel, 'opendesign:minimax-tts-2');
-    if (trial.label === 'autoRetake') assert.equal(req.autoRetake, false);
-    queue.dispose();
+    assert.equal(coupled.prefs.videoModel, STAGE_VIDEO_MODEL.id);
+    assert.equal(coupled.liveWf?.videoModel, STAGE_VIDEO_MODEL.id);
+    assert.equal(coupled.prefs.burnSubtitles, true);
   }
 
   // An unsuperseded unmounted Step 3 image-model save still syncs imageModel/imageProviderId without reverting Step 2 video/audio/autoRetake.
-  const queue = createDraftSaveQueue<AdaptDraft>({ debounceMs: 5, save: async (_aid, d) => d });
-  queue.adopt(draft);
-  const imgGate = Promise.withResolvers<CanvasDocument>();
-  const pendingImgSave = saveStageProductionSettings({
-    next: { ...baseProd, imageProviderId: 'prov-s3', imageModel: 'img-s3' }, displayed: baseProd, workflow: wf,
-    videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
-    getImageVersion: () => queue.imageVersion('a1::r1'),
-    getCanvas: async () => makeStageCanvas({ id: 'cv-s3', ...baseProd }),
-    saveCanvas: () => imgGate.promise,
+  const imgRes = await runUnmountedSave({
+    start: baseProd,
+    step3Next: { ...baseProd, imageProviderId: 'prov-s3', imageModel: 'img-s3' },
+    step2Steps: [{ ...baseProd, videoModel: 'opendesign:kling-3', audioModel: 'opendesign:minimax-tts-2', autoRetake: false }],
+    allowDraftMutation: true,
   });
-  await Promise.resolve();
-  let prefs: AdaptProductionConfig | null = {
-    ...baseProd, videoModel: 'opendesign:kling-3', audioModel: 'opendesign:minimax-tts-2', autoRetake: false,
-  };
-  let liveDraft = draft;
-  let liveWf: AdaptWorkflowResult | null = wf;
-  imgGate.resolve(makeStageCanvas({ id: 'cv-s3', ...baseProd, imageProviderId: 'prov-s3', imageModel: 'img-s3' }));
-  const imgRes = await pendingImgSave;
-  assert.ok(imgRes);
-  applyStageSettingsUpdate({
-    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft,
-    next: imgRes.applied, source: 'user', meta: { ...imgRes.meta, mounted: false },
-    currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
-    enqueueBackground: () => { throw new Error('unexpected background save'); },
-    setPreferences: (next) => { prefs = typeof next === 'function' ? next(prefs) : next; },
-    updateWorkflow: (u) => { liveWf = u(liveWf); },
-    mutateDraft: (u) => { liveDraft = u(liveDraft); },
-  });
-  const req = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft: liveDraft, production: prefs! });
+  const req = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft: imgRes.liveDraft, production: imgRes.prefs });
   assert.equal(req.imageProviderId, 'prov-s3');
   assert.equal(req.imageModel, 'img-s3');
   assert.equal(req.videoModel, 'opendesign:kling-3');
   assert.equal(req.audioModel, 'opendesign:minimax-tts-2');
   assert.equal(req.autoRetake, false);
-  assert.equal(liveWf?.imageModel, 'img-s3');
-  queue.dispose();
+  assert.equal(imgRes.liveWf?.imageModel, 'img-s3');
+});
+
+test('reopening after a Step 3 model or provider-only canvas save preserves canvas when draft PATCH fails, surfaces retryable error, and guards double failures', async () => {
+  const cases = [
+    {
+      label: 'image model change',
+      oldProvider: 'prov-old', oldModel: 'img-old',
+      newProvider: 'prov-new', newModel: 'img-new',
+    },
+    {
+      label: 'provider-only change',
+      oldProvider: 'prov-a', oldModel: 'flux-pro',
+      newProvider: 'prov-b', newModel: 'flux-pro',
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const t1 = 1_700_000_000_000;
+    const serverDraft = makeDraft('a1', 'r1', {
+      imageProviderId: tc.oldProvider, imageModel: tc.oldModel, imageChoiceUpdatedAt: t1,
+    });
+    let serverCanvas = makeStageCanvas({
+      id: 'cv-reopen', imageProviderId: tc.oldProvider, imageModel: tc.oldModel,
+      imageChoiceUpdatedAt: t1, includeCharNode: true,
+    });
+    const serverWf = makeStageWorkflow(serverDraft, {
+      canvasId: 'cv-reopen', imageProviderId: tc.oldProvider, imageModel: tc.oldModel, imageChoiceUpdatedAt: t1,
+    });
+
+    let failDraftPatch = true;
+    const patchErrors: unknown[] = [];
+    const savedSnapshots: AdaptDraft[] = [];
+    const queue = createDraftSaveQueue<AdaptDraft>({
+      debounceMs: 5,
+      save: async (_aid, payload) => {
+        if (failDraftPatch) throw new ApiError('Internal draft store error', 500, { code: 'INTERNAL' });
+        savedSnapshots.push(payload);
+        return payload;
+      },
+      onError: (err) => { patchErrors.push(err); },
+    });
+    queue.adopt(serverDraft);
+
+    const displayed = readProduction(serverCanvas.nodes);
+    const saveRes = await saveStageProductionSettings({
+      next: { ...displayed, imageProviderId: tc.newProvider, imageModel: tc.newModel },
+      displayed, workflow: serverWf, videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+      getImageVersion: () => queue.imageVersion('a1::r1'),
+      getCanvas: async () => serverCanvas,
+      saveCanvas: async (doc) => { serverCanvas = doc; return doc; },
+    });
+    assert.ok(saveRes, tc.label);
+    const savedProd = readProduction(serverCanvas.nodes);
+    assert.equal(savedProd.imageProviderId, tc.newProvider, tc.label);
+    assert.equal(savedProd.imageModel, tc.newModel, tc.label);
+    assert.ok((savedProd.imageChoiceUpdatedAt ?? 0) > t1, tc.label);
+    assert.equal(serverCanvas.nodes.find((n) => n.id === 'adapt-shot-1-img')?.data.providerId, tc.newProvider, tc.label);
+    assert.equal(serverCanvas.nodes.find((n) => n.id === 'adapt-shot-1-img')?.data.model, tc.newModel, tc.label);
+    assert.equal(serverCanvas.nodes.find((n) => n.id === 'adapt-char-1')?.data.providerId, tc.oldProvider, tc.label);
+
+    let liveDraft: AdaptDraft = serverDraft;
+    let prefs: AdaptProductionConfig | null = displayed;
+    let liveWf: AdaptWorkflowResult | null = serverWf;
+    applyStageSettingsUpdate({
+      stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: serverDraft, liveDraft,
+      next: saveRes.applied, source: 'user', meta: saveRes.meta,
+      currentSaved: (s) => queue.current(s), currentImageVersion: (s) => queue.imageVersion(s),
+      enqueueBackground: () => { throw new Error('unexpected background save'); },
+      setPreferences: (p) => { prefs = typeof p === 'function' ? p(prefs) : p; },
+      updateWorkflow: (u) => { liveWf = u(liveWf); },
+      mutateDraft: (u) => {
+        liveDraft = u(liveDraft);
+        queue.enqueueDraftSave(liveDraft, { immediate: true });
+      },
+    });
+    await assert.rejects(() => queue.flushDraftSave({ scope: 'a1::r1' }), /Internal draft store error/);
+    assert.equal(patchErrors.length, 1, tc.label);
+    assert.equal(queue.isDirty('a1::r1'), true, tc.label);
+    assert.equal(liveDraft.imageChoicePendingSync, undefined, tc.label);
+
+    // Reopen WITHOUT retrying: disk still has stale serverDraft + saved serverCanvas.
+    const reopenedPending = pendingDraftImageChoice(serverDraft, savedProd);
+    assert.equal(reopenedPending, null, tc.label);
+    let reopenSaveCalls = 0;
+    const reopenSync = await syncPendingImageChoiceToCanvas(
+      reopenedPending, serverWf, [STAGE_VIDEO_MODEL], '配音',
+      {
+        getCanvas: async () => serverCanvas,
+        listJobs: async () => [],
+        saveCanvas: async (doc) => { reopenSaveCalls += 1; return doc; },
+      },
+    );
+    assert.equal(reopenSync.status, 'skipped', tc.label);
+    assert.equal(reopenSaveCalls, 0, tc.label);
+
+    let reopenPrefs = resolveSessionPreferences(serverDraft, serverWf);
+    let reopenWf: AdaptWorkflowResult | null = serverWf;
+    let reopenDraftMutated = false;
+    applyStageSettingsUpdate({
+      stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: serverDraft, liveDraft: serverDraft,
+      next: readProduction(serverCanvas.nodes), source: 'init',
+      currentSaved: () => serverDraft,
+      enqueueBackground: () => { throw new Error('unexpected background save'); },
+      setPreferences: (p) => { reopenPrefs = typeof p === 'function' ? p(reopenPrefs) : p; },
+      updateWorkflow: (u) => { reopenWf = u(reopenWf); },
+      mutateDraft: () => { reopenDraftMutated = true; },
+    });
+    assert.equal(reopenDraftMutated, false, tc.label);
+    assert.equal(reopenPrefs?.imageProviderId, tc.newProvider, tc.label);
+    assert.equal(reopenPrefs?.imageModel, tc.newModel, tc.label);
+    assert.equal(reopenWf?.imageProviderId, tc.newProvider, tc.label);
+    assert.equal(reopenWf?.imageModel, tc.newModel, tc.label);
+    assert.equal(serverCanvas.nodes.find((n) => n.id === 'adapt-shot-1-img')?.data.providerId, tc.newProvider, tc.label);
+    assert.equal(serverCanvas.nodes.find((n) => n.id === 'adapt-shot-1-img')?.data.model, tc.newModel, tc.label);
+
+    // After reopen, intentionally choosing a new model (even switching back to old) in Step 2 DOES sync to canvas.
+    const intentionalTs = nextImageChoiceTimestamp(serverDraft.imageChoiceUpdatedAt, savedProd.imageChoiceUpdatedAt);
+    const intentionalDraft = applyCastingImageChoice(
+      serverDraft,
+      { imageProviderId: tc.oldProvider, imageModel: tc.oldModel, imageChoiceUpdatedAt: intentionalTs },
+      true,
+    );
+    assert.equal(intentionalDraft.imageChoicePendingSync, true, tc.label);
+    const intentionalPending = pendingDraftImageChoice(intentionalDraft, savedProd);
+    assert.ok(intentionalPending, tc.label);
+    let intentionalWrites = 0;
+    const intentionalSync = await syncPendingImageChoiceToCanvas(
+      intentionalPending, reopenWf!, [STAGE_VIDEO_MODEL], '配音',
+      {
+        getCanvas: async () => serverCanvas,
+        listJobs: async () => [],
+        saveCanvas: async (doc) => { intentionalWrites += 1; return doc; },
+      },
+    );
+    assert.equal(intentionalSync.status, 'synced', tc.label);
+    assert.equal(intentionalWrites, 1, tc.label);
+    assert.equal(readProduction(intentionalSync.canvas.nodes).imageProviderId, tc.oldProvider, tc.label);
+    assert.equal(readProduction(intentionalSync.canvas.nodes).imageModel, tc.oldModel, tc.label);
+
+    // Explicit retry on the original failed draft queue succeeds once the server recovers (and works for 4xx too).
+    failDraftPatch = false;
+    const retried = await queue.flushDraftSave({ scope: 'a1::r1', retry: true });
+    assert.equal(retried, true, tc.label);
+    assert.equal(queue.isDirty('a1::r1'), false, tc.label);
+    assert.equal(savedSnapshots.at(-1)?.imageProviderId, tc.newProvider, tc.label);
+    assert.equal(savedSnapshots.at(-1)?.imageModel, tc.newModel, tc.label);
+    queue.dispose();
+  }
+
+  // Double-failure guard: even if draft still has imageChoicePendingSync: true at T1,
+  // a newer Step 3 canvas save at T2 > T1 wins on reopen and triggers zero canvas writes.
+  const tOld = 1_700_000_000_000;
+  const tNewer = tOld + 500;
+  const stalePendingDraft = makeDraft('a1', 'r1', {
+    imageProviderId: 'prov-cast', imageModel: 'img-cast',
+    imageChoicePendingSync: true, imageChoiceUpdatedAt: tOld,
+  });
+  const newerCanvas = makeStageCanvas({
+    id: 'cv-double', imageProviderId: 'prov-step3', imageModel: 'img-step3', imageChoiceUpdatedAt: tNewer,
+  });
+  const newerProd = readProduction(newerCanvas.nodes);
+  assert.equal(pendingDraftImageChoice(stalePendingDraft, newerProd), null);
+  assert.equal(hasPendingImageModelChange(newerProd, {
+    imageProviderId: stalePendingDraft.imageProviderId,
+    imageModel: stalePendingDraft.imageModel,
+    imageChoiceUpdatedAt: stalePendingDraft.imageChoiceUpdatedAt,
+  }), false);
+  let doubleWrites = 0;
+  const doubleSync = await syncPendingImageChoiceToCanvas(
+    pendingDraftImageChoice(stalePendingDraft),
+    makeStageWorkflow(stalePendingDraft, { canvasId: 'cv-double' }),
+    [STAGE_VIDEO_MODEL], '配音',
+    {
+      getCanvas: async () => newerCanvas,
+      listJobs: async () => [],
+      saveCanvas: async (doc) => { doubleWrites += 1; return doc; },
+    },
+  );
+  assert.equal(doubleSync.status, 'unchanged');
+  assert.equal(doubleWrites, 0);
+  assert.equal(reconcileStageSettings(newerProd, 'init', stalePendingDraft).imageModel, 'img-step3');
+
+  // After double failure, intentionally re-selecting the stale pending model/provider in Step 2 bumps the timestamp
+  // instead of short-circuiting, so Step 3 syncs the intentional return back to that model/provider.
+  const tExplicitReturn = nextImageChoiceTimestamp(stalePendingDraft.imageChoiceUpdatedAt, newerProd.imageChoiceUpdatedAt);
+  const returnedDraft = applyCastingImageChoice(
+    stalePendingDraft,
+    { imageProviderId: 'prov-cast', imageModel: 'img-cast', imageChoiceUpdatedAt: tExplicitReturn },
+    true,
+  );
+  assert.notEqual(returnedDraft, stalePendingDraft);
+  assert.equal(returnedDraft.imageChoicePendingSync, true);
+  assert.equal(returnedDraft.imageChoiceUpdatedAt, tExplicitReturn);
+  const returnedPending = pendingDraftImageChoice(returnedDraft, newerProd);
+  assert.ok(returnedPending);
+  let returnWrites = 0;
+  const returnSync = await syncPendingImageChoiceToCanvas(
+    returnedPending,
+    makeStageWorkflow(returnedDraft, { canvasId: 'cv-double' }),
+    [STAGE_VIDEO_MODEL], '配音',
+    {
+      getCanvas: async () => newerCanvas,
+      listJobs: async () => [],
+      saveCanvas: async (doc) => { returnWrites += 1; return doc; },
+    },
+  );
+  assert.equal(returnSync.status, 'synced');
+  assert.equal(returnWrites, 1);
+  assert.equal(readProduction(returnSync.canvas.nodes).imageProviderId, 'prov-cast');
+  assert.equal(readProduction(returnSync.canvas.nodes).imageModel, 'img-cast');
 });

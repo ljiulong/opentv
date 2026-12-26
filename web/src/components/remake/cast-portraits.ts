@@ -199,6 +199,8 @@ export interface DraftIdentifiable {
   runId?: string;
   imageModel?: string;
   imageProviderId?: string;
+  imageChoiceUpdatedAt?: number;
+  imageChoicePendingSync?: boolean;
 }
 
 export interface DraftSaveQueueOptions<TDraft extends DraftIdentifiable> {
@@ -243,6 +245,7 @@ export interface FlushDraftSaveOptions {
   runId?: string;
   scope?: string | null;
   ignoreValidationErrors?: boolean;
+  retry?: boolean;
 }
 
 // Serializes draft saves per (analysisId, runId), coalescing concurrent updates,
@@ -257,7 +260,10 @@ export function createDraftSaveQueue<TDraft extends DraftIdentifiable>(
   let disposed = false;
 
   const sameImageChoice = (a: TDraft | null, b: TDraft | null) =>
-    a?.imageModel === b?.imageModel && a?.imageProviderId === b?.imageProviderId;
+    a?.imageModel === b?.imageModel &&
+    a?.imageProviderId === b?.imageProviderId &&
+    a?.imageChoicePendingSync === b?.imageChoicePendingSync &&
+    a?.imageChoiceUpdatedAt === b?.imageChoiceUpdatedAt;
 
   const getBucket = (scope: string): ScopeBucket<TDraft> => {
     let bucket = buckets.get(scope);
@@ -325,19 +331,33 @@ export function createDraftSaveQueue<TDraft extends DraftIdentifiable>(
     return tracked;
   };
 
-  const flushBucket = async (bucket: ScopeBucket<TDraft>, ignoreValidationErrors: boolean): Promise<boolean> => {
+  const flushBucket = async (
+    bucket: ScopeBucket<TDraft>,
+    ignoreValidationErrors: boolean,
+    retry = false,
+  ): Promise<boolean> => {
     clearBucketTimer(bucket);
     const targetGen = bucket.generation;
+    if (retry && bucket.latest === bucket.rejectedSnapshot) {
+      bucket.rejectedSnapshot = null;
+      bucket.rejectedError = undefined;
+    }
     let wrote = false;
     if (bucket.drain) {
       const priorGen = bucket.drainGen;
       const res = await bucket.drain;
       if (priorGen === targetGen) {
         if (!res.ok) {
-          if (ignoreValidationErrors && isDraftValidationError(res.error)) return false;
-          throw res.error;
+          if (retry && bucket.latest === bucket.rejectedSnapshot) {
+            bucket.rejectedSnapshot = null;
+            bucket.rejectedError = undefined;
+          } else if (!retry) {
+            if (ignoreValidationErrors && isDraftValidationError(res.error)) return false;
+            throw res.error;
+          }
+        } else {
+          wrote = res.wrote;
         }
-        wrote = res.wrote;
       }
     }
     if (!bucket.latest || bucket.generation !== targetGen || bucket.latest === bucket.saved) return wrote;
@@ -433,6 +453,7 @@ export function createDraftSaveQueue<TDraft extends DraftIdentifiable>(
         : null);
       const targetAnalysis = explicitScope ? undefined : opts?.analysisId;
       const ignoreValidationErrors = Boolean(opts?.ignoreValidationErrors);
+      const retry = Boolean(opts?.retry);
       const matchesTarget = (b: ScopeBucket<TDraft>) => Boolean(
         (explicitScope && b.scope === explicitScope) ||
         (targetAnalysis && b.scope.startsWith(`${targetAnalysis}::`)),
@@ -454,7 +475,7 @@ export function createDraftSaveQueue<TDraft extends DraftIdentifiable>(
         }
       }
       if (!awaited.length) return false;
-      const results = await Promise.allSettled(awaited.map((b) => flushBucket(b, ignoreValidationErrors)));
+      const results = await Promise.allSettled(awaited.map((b) => flushBucket(b, ignoreValidationErrors, retry)));
       let wrote = false;
       let firstError: unknown;
       let failed = false;

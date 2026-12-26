@@ -35,6 +35,7 @@ export function usePendingStageImageSync({
   const [failedKey, setFailedKey] = useState<string | null>(null);
   const pendingModel = pendingImageChoice?.imageModel;
   const pendingProvider = pendingImageChoice?.imageProviderId;
+  const pendingUpdatedAt = pendingImageChoice?.imageChoiceUpdatedAt;
   const syncKey = pendingImageSyncKey(workflow, pendingImageChoice);
   const hasPending = Boolean(canvas && hasPendingImageModelChange(settings, pendingImageChoice));
 
@@ -65,7 +66,7 @@ export function usePendingStageImageSync({
       }
       setFailedKey(null);
       onCanvasUpdated(res.canvas);
-      if (res.status === 'synced') onSynced(res.production);
+      if (res.status === 'synced' || res.status === 'unchanged') onSynced(res.production);
     } catch (err) {
       if (isStillCurrent()) {
         setFailedKey(key);
@@ -81,8 +82,16 @@ export function usePendingStageImageSync({
     if (attemptedKeyRef.current === syncKey) return;
     attemptedKeyRef.current = syncKey;
     const gen = generationRef.current;
-    void applyPending({ imageModel: pendingModel, imageProviderId: pendingProvider }, syncKey, gen);
-  }, [canvas, busy, cancelling, hasPending, pendingModel, pendingProvider, syncKey]);
+    void applyPending(
+      {
+        imageModel: pendingModel,
+        imageProviderId: pendingProvider,
+        ...(pendingUpdatedAt !== undefined ? { imageChoiceUpdatedAt: pendingUpdatedAt } : {}),
+      },
+      syncKey,
+      gen,
+    );
+  }, [canvas, busy, cancelling, hasPending, pendingModel, pendingProvider, pendingUpdatedAt, syncKey]);
 
   return resolveDisplayedStageSettings({
     canvasSettings: settings,

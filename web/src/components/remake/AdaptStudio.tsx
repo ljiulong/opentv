@@ -74,12 +74,14 @@ import { trackUiClick } from '../../tracking/tracert';
 import { SelectDropdown } from '../common/SelectDropdown';
 import { AdaptProductionStage } from './AdaptProductionStage';
 import {
-  abortPortraitQueue, createDraftSaveQueue, draftScopeKey, modelRecastTargets,
+  abortPortraitQueue, draftScopeKey, modelRecastTargets,
   portraitError, runPortraitQueue, runScopedDraftAction, type PortraitQueueScope,
 } from './cast-portraits';
+import { useAdaptDraftSync } from './useAdaptDraftSync';
 import {
-  applyStageSettingsUpdate, buildWorkflowRequest, mergeStageSettingsToWorkflow,
-  pendingDraftImageChoice, resolveSessionPreferences, syncDraftAfterBuild, syncPendingImageChoiceToCanvas,
+  applyCastingImageChoice, applyStageSettingsUpdate, buildWorkflowRequest, clearSyncedPendingImageChoice,
+  mergeStageSettingsToWorkflow, nextImageChoiceTimestamp, pendingDraftImageChoice, resolveSessionPreferences,
+  syncDraftAfterBuild, syncPendingImageChoiceToCanvas,
 } from './stage-settings-sync';
 import { ElapsedTime, sourceClock } from './ElapsedTime';
 import { directVideoNotice, reviewNotice } from './film-review';
@@ -904,11 +906,12 @@ export function AdaptStudio() {
   const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
 
   const draftRef = useRef<AdaptDraft | null>(null);
-  const saveQueueRef = useRef<ReturnType<typeof createDraftSaveQueue<AdaptDraft>> | null>(null);
-  saveQueueRef.current ??= createDraftSaveQueue<AdaptDraft>({
-    save: (aid, payload) => remakeApi.saveAdaptDraft(aid, payload),
-    onSaved: () => setBuildError(null),
+  const draftSync = useAdaptDraftSync({
+    draftRef, setDraft, openFailedText: t.openFailed, draftSyncFailedText: t.draftSyncFailed,
+    draftSaveFailedText: t.draftSaveFailed, draftSyncRetriedText: t.draftSyncRetried,
+    onSavedSuccess: () => setBuildError(null), pushToast,
   });
+  const { mutateDraft, flushPendingSave } = draftSync;
   const analysisIdRef = useRef<string | null>(null);
   const workflowRef = useRef<AdaptWorkflowResult | null>(null);
   analysisIdRef.current = analysis?.id ?? null;
@@ -927,7 +930,7 @@ export function AdaptStudio() {
     getEpoch: () => sessionRequestRef.current,
     getAnalysisId: () => analysisIdRef.current,
     getDraft: () => draftRef.current,
-    flushScope: async (scope: string) => { await saveQueueRef.current!.flushDraftSave({ scope }); },
+    flushScope: async (scope: string) => { await draftSync.queue.flushDraftSave({ scope }); },
   };
   const showFlushError = (err: unknown) => {
     const msg = remakeErrorMessage(err, t.openFailed);
@@ -944,25 +947,10 @@ export function AdaptStudio() {
     setUploadingCharIds({});
     setConfirmRecastAll(false);
     setPortraitErrors(new Map());
-    const adopted = saveQueueRef.current!.adopt(next, opts);
+    const adopted = draftSync.adopt(next, opts);
     draftRef.current = adopted.draft;
     setDraft(adopted.draft);
     return adopted;
-  };
-
-  const mutateDraft = (updater: (prev: AdaptDraft) => AdaptDraft, opts?: { immediate?: boolean }) => {
-    const current = draftRef.current;
-    if (!current) return;
-    const next = updater(current);
-    if (next === current) return;
-    draftRef.current = next;
-    setDraft(next);
-    saveQueueRef.current!.enqueueDraftSave(next, opts);
-  };
-
-  const flushPendingSave = async (): Promise<boolean> => {
-    try { return await saveQueueRef.current!.flushDraftSave(); }
-    catch (err) { pushToast(remakeErrorMessage(err, t.openFailed), 'error'); return false; }
   };
 
   const syncSessionUrl = (id: string | null, runId: string | null) => {
@@ -1046,7 +1034,7 @@ export function AdaptStudio() {
     setDraftError(null);
     setBuildError(null);
     try {
-      await saveQueueRef.current!.flushDraftSave({ analysisId: id, runId: opts.runId, ignoreValidationErrors: true });
+      await draftSync.queue.flushDraftSave({ analysisId: id, runId: opts.runId, ignoreValidationErrors: true });
       const state = await remakeApi.getAdaptSession(id, opts.runId);
       if (request !== sessionRequestRef.current) return 'superseded';
       applySession(state, opts.landing);
@@ -1069,7 +1057,7 @@ export function AdaptStudio() {
   const openRun = async (run: AdaptRunSummary) => {
     if (!analysis || loadingRunId) return;
     if (run.runId === activeRunId && draft) {
-      if (workflow && !saveQueueRef.current!.getRejected(draftScopeKey(draft))) void handleOpenProductionStage();
+      if (workflow && !draftSync.queue.getRejected(draftScopeKey(draft))) void handleOpenProductionStage();
       else setActiveStep(2);
       return;
     }
@@ -1470,8 +1458,10 @@ export function AdaptStudio() {
   };
 
   const selectImageModel = (imageModel: string, imageProviderId?: string) => {
-    setPreferences({ ...chosen, imageModel, imageProviderId });
-    mutateDraft((prev) => (prev.imageModel === imageModel && prev.imageProviderId === imageProviderId ? prev : { ...prev, imageModel, imageProviderId }));
+    if (imageModel === production.imageModel && imageProviderId === production.imageProviderId) return;
+    const ts = nextImageChoiceTimestamp(draftRef.current?.imageChoiceUpdatedAt, production.imageChoiceUpdatedAt, workflowRef.current?.imageChoiceUpdatedAt);
+    setPreferences({ ...chosen, imageModel, imageProviderId, imageChoiceUpdatedAt: ts });
+    mutateDraft((prev) => applyCastingImageChoice(prev, { imageModel, imageProviderId, imageChoiceUpdatedAt: ts }, Boolean(workflowRef.current)));
     setBuildError(null);
   };
 
@@ -1608,7 +1598,11 @@ export function AdaptStudio() {
       if (outcome.status !== 'completed' || !outcome.value || outcome.value.status === 'stale') return;
       const syncRes = outcome.value;
       if (syncRes.status === 'busy') pushToast(t.stageBusyModelSync, 'info');
-      else if (syncRes.status === 'synced') setWorkflow(w => (w ? mergeStageSettingsToWorkflow(w, syncRes.production) : w));
+      else if (syncRes.status === 'synced') {
+        setWorkflow(w => (w ? mergeStageSettingsToWorkflow(w, syncRes.production) : w));
+        setPreferences(p => (p ? { ...p, ...syncRes.production } : syncRes.production));
+        mutateDraft(prev => clearSyncedPendingImageChoice(prev, syncRes.production), { immediate: true, fromStage: true });
+      }
       setActiveStep(3);
     } finally {
       if (actionEpochRef.current === actionId) setSyncingStage(false);
@@ -2546,7 +2540,7 @@ export function AdaptStudio() {
             <div className="adp-dock-actions">
               {draft && (
                 <Button type="button" variant="ghost" size="lg"
-                  onClick={() => (workflow && !saveQueueRef.current!.getRejected(draftScopeKey(draft)) ? void handleOpenProductionStage() : setActiveStep(2))}>
+                  onClick={() => (workflow && !draftSync.queue.getRejected(draftScopeKey(draft)) ? void handleOpenProductionStage() : setActiveStep(2))}>
                   {workflow ? '回到当前改编版' : '继续选角'}
                   <ArrowRight size={14} aria-hidden="true" />
                 </Button>
@@ -2843,10 +2837,11 @@ export function AdaptStudio() {
               sourceLocked={lockedCastCount > 0} sceneDurations={sceneDurations} busy={castBusy}
               onChange={next => {
                 setBuildError(null);
-                setPreferences({ ...next, directVideo: next.directVideo === production.directVideo ? chosen.directVideo : next.directVideo });
-                if (next.imageModel !== production.imageModel || next.imageProviderId !== production.imageProviderId) {
-                  mutateDraft((prev) => ({ ...prev, imageModel: next.imageModel, imageProviderId: next.imageProviderId }));
-                }
+                const imgChanged = next.imageModel !== production.imageModel || next.imageProviderId !== production.imageProviderId;
+                const ts = imgChanged ? nextImageChoiceTimestamp(draftRef.current?.imageChoiceUpdatedAt, production.imageChoiceUpdatedAt, workflowRef.current?.imageChoiceUpdatedAt) : chosen.imageChoiceUpdatedAt;
+                draftSync.markSettingsEdited(draftScopeKey(draftRef.current), production, next);
+                setPreferences({ ...next, directVideo: next.directVideo === production.directVideo ? chosen.directVideo : next.directVideo, ...(ts !== undefined ? { imageChoiceUpdatedAt: ts } : {}) });
+                if (imgChanged) mutateDraft((prev) => applyCastingImageChoice(prev, { imageModel: next.imageModel, imageProviderId: next.imageProviderId, imageChoiceUpdatedAt: ts }, Boolean(workflowRef.current)));
               }} />
             <div className="adp-dock-actions">
               {workflow && (
@@ -2877,18 +2872,16 @@ export function AdaptStudio() {
           <div className="adp-stage">
             <AdaptProductionStage
               key={workflow.projectId} analysisId={analysis?.id} workflow={workflow} liveCast={liveCast}
-              pendingImageChoice={pendingDraftImageChoice(draft)} getImageVersion={() => saveQueueRef.current!.imageVersion(stageScope)}
+              pendingImageChoice={pendingDraftImageChoice(draft)} getImageVersion={() => draftSync.queue.imageVersion(stageScope)}
+              getSettingsVersions={() => draftSync.getSettingsVersions(stageScope)}
+              draftSyncError={draftSync.draftSyncError} retryingDraftSync={draftSync.retryingDraftSync} onRetryDraftSync={() => void draftSync.retryDraftSync()}
               onSettings={(next, source, meta) => applyStageSettingsUpdate({
-                stageScope,
-                liveScope: analysisIdRef.current
-                  ? draftScopeKey({ analysisId: analysisIdRef.current, runId: workflowRef.current?.runId ?? draftRef.current?.runId })
-                  : null,
+                stageScope, liveScope: analysisIdRef.current ? draftScopeKey({ analysisId: analysisIdRef.current, runId: workflowRef.current?.runId ?? draftRef.current?.runId }) : null,
                 stageDraft, liveDraft: draftRef.current, next, source, meta,
-                currentSaved: (scope) => saveQueueRef.current!.current(scope),
-                currentImageVersion: (scope) => saveQueueRef.current!.imageVersion(scope),
-                enqueueBackground: (d) => saveQueueRef.current!.enqueueDraftSave(d, { immediate: true, background: true }),
-                setPreferences, updateWorkflow: setWorkflow,
-                mutateDraft: (updater) => mutateDraft(updater, { immediate: true }),
+                currentSaved: (scope) => draftSync.queue.current(scope), currentImageVersion: (scope) => draftSync.queue.imageVersion(scope),
+                currentSettingsVersions: (scope) => draftSync.getSettingsVersions(scope),
+                enqueueBackground: (d) => draftSync.enqueue(d, { immediate: true, background: true }),
+                setPreferences, updateWorkflow: setWorkflow, mutateDraft: (updater) => mutateDraft(updater, { immediate: true, fromStage: true }),
               })}
               onOpenDraft={draft ? () => setActiveStep(2) : undefined} copiedBrief={copiedBrief}
               onOpenCanvas={() => navigate(workflow.workspacePath)}

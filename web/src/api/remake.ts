@@ -10,6 +10,11 @@ import type {
   RemakeLibraryItem,
   RemakeLibraryKind,
 } from '@shared/remake-types';
+import {
+  stripImageMetaFields,
+  stripImageSyncMetaFields,
+  withLegacyDraftFallback,
+} from '../../../shared/adapt-production.ts';
 import { ApiError, apiRequest } from './client';
 import { detectClientSurface, getTrackingRequestHeaders, shouldSuppressServerTracking } from '../tracking/tracert';
 
@@ -203,20 +208,6 @@ function isStrictInputError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 400 && remakeErrorCode(err) === 'INVALID_INPUT';
 }
 
-function hasImageMetaFields(draft?: AdaptDraft): boolean {
-  if (!draft) return false;
-  return draft.imageProviderId !== undefined || draft.imageModel !== undefined ||
-    draft.characters.some((c) => c.portraitProviderId !== undefined || c.portraitModel !== undefined);
-}
-
-function stripImageMetaFields(draft: AdaptDraft): AdaptDraft {
-  const { imageProviderId: _provider, imageModel: _model, ...rest } = draft;
-  return {
-    ...rest,
-    characters: draft.characters.map(({ portraitProviderId: _cp, portraitModel: _cm, ...c }) => c),
-  };
-}
-
 const adaptBase = '/api/remake/adapt';
 
 export const remakeApi = {
@@ -278,16 +269,13 @@ export const remakeApi = {
 
   async saveAdaptDraft(analysisId: string, draft: AdaptDraft): Promise<AdaptDraft> {
     const url = `/api/remake/adapt/${encodeURIComponent(analysisId)}/draft`;
-    try {
-      const data = await postJson<{ draft: AdaptDraft }>(url, draft as unknown as Record<string, unknown>, 'PATCH');
-      return data.draft;
-    } catch (err) {
-      if (!hasImageMetaFields(draft) || !isStrictInputError(err)) throw err;
-      const data = await postJson<{ draft: AdaptDraft }>(
-        url, stripImageMetaFields(draft) as unknown as Record<string, unknown>, 'PATCH',
-      );
-      return data.draft;
-    }
+    const data = await withLegacyDraftFallback(draft, isStrictInputError, (mode) => {
+      const payload = mode === 'full' ? draft
+        : mode === 'without-sync-meta' ? stripImageSyncMetaFields(draft)
+        : stripImageMetaFields(draft);
+      return postJson<{ draft: AdaptDraft }>(url, payload as unknown as Record<string, unknown>, 'PATCH');
+    });
+    return data.draft;
   },
 
   async duplicateAdaptRun(analysisId: string, runId: string): Promise<AdaptDraft> {
@@ -345,16 +333,13 @@ export const remakeApi = {
   },
 
   async replanAdaptDraft(input: { analysisId: string; runId: string; videoModel: string; draft: AdaptDraft }) {
-    try {
-      const data = await postJson<{ draft: AdaptDraft }>('/api/remake/adapt/replan', input);
-      return data.draft;
-    } catch (err) {
-      if (!hasImageMetaFields(input.draft) || !isStrictInputError(err)) throw err;
-      const data = await postJson<{ draft: AdaptDraft }>('/api/remake/adapt/replan', {
-        ...input, draft: stripImageMetaFields(input.draft),
-      });
-      return data.draft;
-    }
+    const data = await withLegacyDraftFallback(input.draft, isStrictInputError, (mode) => {
+      const draft = mode === 'full' ? input.draft
+        : mode === 'without-sync-meta' ? stripImageSyncMetaFields(input.draft)
+        : stripImageMetaFields(input.draft);
+      return postJson<{ draft: AdaptDraft }>('/api/remake/adapt/replan', { ...input, draft });
+    });
+    return data.draft;
   },
 
   async uploadAdaptCastImage(analysisId: string, file: File): Promise<{ photoUrl: string }> {
@@ -374,21 +359,34 @@ export const remakeApi = {
   },
 
   async buildAdaptWorkflow(input: BuildAdaptWorkflowRequest): Promise<AdaptWorkflowResult> {
-    try {
-      const data = await postJson<{ workflow: AdaptWorkflowResult }>(
-        '/api/remake/adapt/build-workflow',
-        compact(input as unknown as Record<string, unknown>),
-      );
-      return data.workflow;
-    } catch (err) {
-      if ((input.imageProviderId === undefined && !hasImageMetaFields(input.draft)) || !isStrictInputError(err)) throw err;
-      const { imageProviderId: _provider, draft, ...rest } = input;
-      const data = await postJson<{ workflow: AdaptWorkflowResult }>(
-        '/api/remake/adapt/build-workflow',
-        compact({ ...rest, ...(draft ? { draft: stripImageMetaFields(draft) } : {}) } as unknown as Record<string, unknown>),
-      );
-      return data.workflow;
-    }
+    const data = await withLegacyDraftFallback(
+      input.draft,
+      isStrictInputError,
+      (mode) => {
+        if (mode === 'full') {
+          return postJson<{ workflow: AdaptWorkflowResult }>(
+            '/api/remake/adapt/build-workflow',
+            compact(input as unknown as Record<string, unknown>),
+          );
+        }
+        if (mode === 'without-sync-meta') {
+          return postJson<{ workflow: AdaptWorkflowResult }>(
+            '/api/remake/adapt/build-workflow',
+            compact({
+              ...input,
+              ...(input.draft ? { draft: stripImageSyncMetaFields(input.draft) } : {}),
+            } as unknown as Record<string, unknown>),
+          );
+        }
+        const { imageProviderId: _provider, draft, ...rest } = input;
+        return postJson<{ workflow: AdaptWorkflowResult }>(
+          '/api/remake/adapt/build-workflow',
+          compact({ ...rest, ...(draft ? { draft: stripImageMetaFields(draft) } : {}) } as unknown as Record<string, unknown>),
+        );
+      },
+      input.imageProviderId !== undefined,
+    );
+    return data.workflow;
   },
 };
 

@@ -692,7 +692,8 @@ export class AdaptService {
     const analysis = await this.getAnalysis(analysisId);
     const draft = await optionalJson<AdaptDraft>(path.join(this.runDir(analysis.id, runId), 'draft.json'));
     if (!draft) throw new RemakeError(404, 'NOT_FOUND', 'Adaptation run not found.');
-    return this.persistDraft(analysis, newRunId(), draft);
+    const { imageChoicePendingSync: _pending, ...copy } = draft;
+    return this.persistDraft(analysis, newRunId(), copy);
   }
 
   private async summary(id: string): Promise<AdaptSessionSummary> {
@@ -1023,7 +1024,8 @@ export class AdaptService {
     });
     if (reviewed) next.initialReview = reviewed.status;
     if (reviewed?.status === 'unavailable') next.initialReviewReason = reviewed.reason;
-    return this.persistDraft(analysis, newRunId(), next);
+    const { imageChoicePendingSync: _pending, ...replanned } = next;
+    return this.persistDraft(analysis, newRunId(), replanned);
   }
 
   async draftScript(input: DraftAdaptScriptInput): Promise<AdaptDraft> {
@@ -1402,11 +1404,13 @@ export class AdaptService {
     ]);
 
     const projectKind = draft.recommendedKind === 'comic-drama' ? 'comic-drama' : 'short-drama';
-    const { imageProviderId: _prevImageProviderId, ...draftBase } = draft;
+    const imageChoiceUpdatedAt = Math.max(Date.now(), (draft.imageChoiceUpdatedAt ?? 0) + 1);
+    const { imageProviderId: _prevImageProviderId, imageChoicePendingSync: _prevPendingSync, ...draftBase } = draft;
     const saved = await this.persistDraft(analysis, runId, {
       ...draftBase, adaptedTitle, aspectRatio,
       ...(imageModel ? { imageModel } : {}),
       ...(imageProviderId ? { imageProviderId } : {}),
+      imageChoiceUpdatedAt,
       ...(videoModelMode && { videoModelMode, recommendedVideoModel: videoModel }),
       suggestionId: draft.suggestionId ?? chosenSuggestion?.id,
     });
@@ -1650,7 +1654,7 @@ export class AdaptService {
     });
 
     configureProduction({ nodes, edges }, { characters, shots, scenes }, {
-      ...(imageProviderId ? { imageProviderId } : {}), imageModel, videoModel, ...(videoModelMode && { videoModelMode }),
+      ...(imageProviderId ? { imageProviderId } : {}), imageModel, imageChoiceUpdatedAt, videoModel, ...(videoModelMode && { videoModelMode }),
       audioModel, audioSyncMode, burnSubtitles: input.burnSubtitles ?? true,
       autoFilmReview: input.autoFilmReview ?? true,
       autoRetake: input.autoFilmReview !== false && input.autoRetake === true,
@@ -1675,7 +1679,7 @@ export class AdaptService {
       ...(directVideo && { directVideo }),
       runId,
       ...(imageProviderId ? { imageProviderId } : {}),
-      imageModel, videoModel, ...(videoModelMode && { videoModelMode }), audioModel, audioSyncMode, burnSubtitles: input.burnSubtitles ?? true,
+      imageModel, imageChoiceUpdatedAt, videoModel, ...(videoModelMode && { videoModelMode }), audioModel, audioSyncMode, burnSubtitles: input.burnSubtitles ?? true,
       projectId: project.id,
       canvasId: canvas.id,
       workspacePath: `/projects/${encodeURIComponent(project.id)}/canvas/${encodeURIComponent(canvas.id)}`,

@@ -38,7 +38,7 @@ import { inputImageNotice } from '../../i18n/content-policy';
 import { imagineArtFailure, formatUserError, adaptationMediaError, isContentSafetyError } from '../../utils/errorDisplay';
 import { videoOrders } from '../../i18n/video-orders';
 import { ProductionSettings, useProductionModels } from './ProductionSettings';
-import { isActiveCanvasJob, saveStageProductionSettings, type ImageModelChoice, type StageSettingsUpdateMeta } from './stage-settings-sync';
+import { isActiveCanvasJob, saveStageProductionSettings, type ImageModelChoice, type StageFieldVersions, type StageSettingsUpdateMeta } from './stage-settings-sync';
 import { usePendingStageImageSync } from './usePendingStageImageSync';
 import { isNodeDone, nodePrimaryAssetUrl, ShotOrderChoice, shotRecoveries, switchedOrderError, switchedShotOrder, type ShotRecovery } from './ShotOrderChoice';
 
@@ -48,6 +48,8 @@ interface AdaptProductionStageProps {
   liveCast?: boolean;
   pendingImageChoice?: ImageModelChoice | null;
   getImageVersion?: () => number;
+  getSettingsVersions?: () => StageFieldVersions;
+  draftSyncError?: string | null; retryingDraftSync?: boolean; onRetryDraftSync?: () => void;
   onSettings: (next: AdaptProductionConfig, source?: 'init' | 'user' | 'sync', meta?: StageSettingsUpdateMeta) => void;
   copiedBrief: boolean;
   onOpenCanvas: () => void;
@@ -113,8 +115,8 @@ function submissionError(err: unknown) {
 }
 
 export function AdaptProductionStage({
-  analysisId, workflow, liveCast = false, pendingImageChoice, getImageVersion,
-  onSettings, copiedBrief,
+  analysisId, workflow, liveCast = false, pendingImageChoice, getImageVersion, getSettingsVersions,
+  draftSyncError, retryingDraftSync, onRetryDraftSync, onSettings, copiedBrief,
   onOpenCanvas, onOpenStoryboard, onOpenDraft, onCopyBrief, onAdaptAgain,
 }: AdaptProductionStageProps) {
   const locale = useAppStore(s => s.locale);
@@ -157,10 +159,8 @@ export function AdaptProductionStage({
     proposal?: { summary: string; action: string; prompt: string }; error?: string;
   }>();
   const mountedRef = useRef(true);
-  const onSettingsRef = useRef(onSettings);
-  const getImageVersionRef = useRef(getImageVersion);
-  onSettingsRef.current = onSettings;
-  getImageVersionRef.current = getImageVersion;
+  const callbacksRef = useRef({ onSettings, getImageVersion, getSettingsVersions });
+  callbacksRef.current = { onSettings, getImageVersion, getSettingsVersions };
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const refreshCanvas = useCallback(async () => {
@@ -207,7 +207,7 @@ export function AdaptProductionStage({
     setReviewing(undefined);
     setBusyNodeId(null);
     void refreshCanvas().then((res) => {
-      if (mountedRef.current && res?.canvas) onSettingsRef.current(readProduction(res.canvas.nodes), 'init');
+      if (mountedRef.current && res?.canvas) callbacksRef.current.onSettings(readProduction(res.canvas.nodes), 'init');
     });
   }, [workflow.projectId, workflow.canvasId, refreshCanvas]);
 
@@ -281,7 +281,7 @@ export function AdaptProductionStage({
     canvas, settings, busy, cancelling, workflow, pendingImageChoice,
     videoModels: catalog.videoModel, voiceoverLabel: shotNames[locale].voiceover, mountedRef,
     onSyncStart: () => setSavingSettings(true), onSyncEnd: () => { if (mountedRef.current) setSavingSettings(false); },
-    onCanvasUpdated: (doc) => setCanvas(doc), onSynced: (prod) => onSettingsRef.current(prod, 'sync'),
+    onCanvasUpdated: (doc) => setCanvas(doc), onSynced: (prod) => callbacksRef.current.onSettings(prod, 'sync'),
     onBusyDetected: () => { void refreshCanvas(); },
     onError: (err) => pushToast(remakeErrorMessage(err, t.openFailed), 'error'),
   });
@@ -333,12 +333,13 @@ export function AdaptProductionStage({
     try {
       const res = await saveStageProductionSettings({
         next, displayed: displaySettings, workflow, videoModels: catalog.videoModel, voiceoverLabel: shotNames[locale].voiceover,
-        getImageVersion: () => getImageVersionRef.current?.(),
+        getImageVersion: () => callbacksRef.current.getImageVersion?.(),
+        getSettingsVersions: () => callbacksRef.current.getSettingsVersions?.(),
         getCanvas: () => api.getCanvas(workflow.projectId, workflow.canvasId),
         saveCanvas: (doc) => api.saveCanvas(workflow.projectId, doc),
       });
       if (!res) return;
-      onSettingsRef.current(res.applied, 'user', { ...res.meta, mounted: mountedRef.current });
+      callbacksRef.current.onSettings(res.applied, 'user', { ...res.meta, mounted: mountedRef.current });
       if (mountedRef.current) { setStageError(null); setCanvas(res.saved); }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '保存设置失败，请重试。', 'error');
@@ -966,6 +967,10 @@ export function AdaptProductionStage({
         {portraitRisk && !stageError && <Alert variant="neutral" description={autoRisk ? t.editedPortraitAuto : t.editedPortraitFixed} />}
         {stageError && !(pendingCheck && stageError.includes('首帧待确认')) && (
           <Alert variant="error" description={stageError} />
+        )}
+        {draftSyncError && (
+          <Alert variant="error" data-testid="adapt-draft-sync-error" description={draftSyncError}
+            action={onRetryDraftSync && <Button type="button" variant="secondary" size="sm" loading={retryingDraftSync} data-testid="adapt-retry-draft-sync" onClick={onRetryDraftSync}>{t.retryDraftSync}</Button>} />
         )}
 
         {stats.failedNodes.length > 0 && !pendingCheck && !busy && !recovery && (

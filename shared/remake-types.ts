@@ -188,6 +188,8 @@ export interface AdaptDraft {
   videoModelMode?: 'auto' | 'fixed';
   imageProviderId?: string;
   imageModel?: string;
+  imageChoiceUpdatedAt?: number;
+  imageChoicePendingSync?: boolean;
   analysisId: string;
   runId?: string;
   revision?: number;
@@ -219,6 +221,7 @@ export interface AdaptWorkflowResult {
   runId?: string;
   imageProviderId?: string;
   imageModel?: string;
+  imageChoiceUpdatedAt?: number;
   videoModel?: string;
   audioModel?: string;
   audioSyncMode?: 'native' | 'tts';
@@ -284,4 +287,5 @@ export interface AdaptLookupResult {
 
 export type AdaptProductionConfig = import('./types.ts').AdaptProductionSettings & {
   imageProviderId?: string;
+  imageChoiceUpdatedAt?: number;
 };

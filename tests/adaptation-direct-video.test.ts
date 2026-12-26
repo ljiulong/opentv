@@ -164,6 +164,7 @@ test('buildWorkflow syncs imageProviderId, sets initial image-to-video mode, and
       analysisId, adaptedTitle: '暗线2', logline: '查案', genreTag: '悬疑', visualStyle: '实拍',
       recommendedKind: 'short-drama', recommendedVideoModel: video.id, aspectRatio: '9:16', modelUsed: 'm',
       imageProviderId: 'prov-stale', imageModel: 'shared-img',
+      imageChoicePendingSync: true, imageChoiceUpdatedAt: 1000,
       characters: [{ id: 'c1', name: '林侦探', role: '主角', description: '现场行动', visualPrompt: 'trench coat', voiceStyle: '冷峻男声' }],
       scenes: [{ id: 's1', name: '走廊', description: '昏暗走廊', visualPrompt: 'corridor' }],
       shots: [{ index: 1, title: '走廊巡查', sceneId: 's1', characterIds: ['c1'], durationSec: 4, camera: '特写', visualPrompt: '昏暗走廊', motionPrompt: '缓步前行', dialogue: '', speakerName: '林侦探' }],
@@ -171,7 +172,12 @@ test('buildWorkflow syncs imageProviderId, sets initial image-to-video mode, and
   });
   assert.equal(wf2.imageProviderId, undefined);
   assert.equal(wf2.imageModel, 'other-img');
+  assert.ok((wf2.imageChoiceUpdatedAt ?? 0) > 1000);
+  const canvas2 = await store.getCanvas(wf2.projectId, wf2.canvasId);
+  assert.equal(readProduction(canvas2.nodes).imageChoiceUpdatedAt, wf2.imageChoiceUpdatedAt);
   const session2 = await adapt.getSession(analysisId, wf2.runId);
   assert.equal(session2.draft?.imageProviderId, undefined);
   assert.equal(session2.draft?.imageModel, 'other-img');
+  assert.equal(session2.draft?.imageChoicePendingSync, undefined);
+  assert.equal(session2.draft?.imageChoiceUpdatedAt, wf2.imageChoiceUpdatedAt);
 });

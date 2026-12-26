@@ -574,6 +574,10 @@ export const en = {
       castPartialSummary: 'Generated {succeeded} portraits; {failed} failed. Retry failed cards below.',
       castFailedSummary: 'All {failed} portraits failed. Switch models or retry failed cards below.',
       stageBusyModelSync: 'Tasks are running on this canvas. Wait until they finish to sync the new model.',
+      draftSyncFailed: 'Canvas settings were saved, but syncing the adaptation draft failed: {error}',
+      draftSaveFailed: 'Failed to save adaptation draft: {error}',
+      retryDraftSync: 'Retry sync',
+      draftSyncRetried: 'Adaptation draft synced',
       demos: [
         { label: 'Boardroom twist', title: 'The missing credit',
           text: 'An intern presents her first pitch, only to see her director’s name on the cover. She opens the revision history in front of the board. A buried note reveals that the director was taking orders from someone in the room.' },

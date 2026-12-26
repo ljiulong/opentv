@@ -572,6 +572,10 @@ export const zh = {
       castPartialSummary: '已完成 {succeeded} 位角色定妆，{failed} 位失败，可在对应卡片单独重试。',
       castFailedSummary: '全部 {failed} 位角色定妆失败，请更换模型或在卡片上重试。',
       stageBusyModelSync: '当前画布有任务正在运行，请等任务结束后再同步新模型。',
+      draftSyncFailed: '画布设置已保存，但剧本草稿同步失败：{error}',
+      draftSaveFailed: '剧本草稿保存失败：{error}',
+      retryDraftSync: '重试同步',
+      draftSyncRetried: '剧本草稿已重新同步',
       demos: [
         {
           label: '会议室反杀总监',
