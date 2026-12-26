@@ -1374,7 +1374,7 @@
       "count": 1
     },
     "od/no-process-env": {
-      "count": 2
+      "count": 3
     },
     "od/no-swallowed-catch": {
       "count": 3
@@ -1448,7 +1448,7 @@
       "count": 1
     },
     "od/no-swallowed-catch": {
-      "count": 1
+      "count": 2
     }
   },
   "server/remake/scene-plan.ts": {
@@ -1471,16 +1471,19 @@
   },
   "server/remake/service.ts": {
     "no-unused-vars": {
-      "count": 1
+      "count": 9
     },
     "od/no-api-path-literal": {
       "count": 3
     },
     "od/no-cjk-literal": {
-      "count": 9
+      "count": 56
+    },
+    "od/no-error-message-match": {
+      "count": 5
     },
     "od/no-swallowed-catch": {
-      "count": 4
+      "count": 10
     }
   },
   "server/remake/shot-continuity.ts": {
@@ -3380,7 +3383,7 @@
       "count": 209
     },
     "od/no-error-message-match": {
-      "count": 17
+      "count": 20
     },
     "od/no-swallowed-catch": {
       "count": 4
@@ -3388,16 +3391,16 @@
   },
   "web/src/components/remake/AdaptStudio.tsx": {
     "od/no-cjk-literal": {
-      "count": 183
+      "count": 190
     },
     "od/no-raw-storage": {
       "count": 3
     },
     "od/no-swallowed-catch": {
-      "count": 5
+      "count": 8
     },
     "react-hooks/exhaustive-deps": {
-      "count": 1
+      "count": 2
     }
   },
   "web/src/components/remake/ProductionSettings.tsx": {

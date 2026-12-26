@@ -49,8 +49,8 @@ import { api } from '../../api/client';
 import { productMediaUrl } from '../../api/transport';
 import { formatCopy, localizedRemakeError, remakeApi, remakeErrorMessage } from '../../api/remake';
 import {
-  configureProduction, decodeImageModelChoice, editedPortraitRisk, encodeImageModelChoice, findImageModel,
-  hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, readProduction, recommendProductionVideo,
+  decodeImageModelChoice, editedPortraitRisk, encodeImageModelChoice, findImageModel,
+  hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, recommendProductionVideo,
   recommendScriptVideo, supportsCastPortrait,
 } from '@shared/adapt-production';
 import {
@@ -74,9 +74,10 @@ import { trackUiClick } from '../../tracking/tracert';
 import { SelectDropdown } from '../common/SelectDropdown';
 import { AdaptProductionStage } from './AdaptProductionStage';
 import {
-  abortPortraitQueue, createDraftSaveQueue, draftScopeKey, mergeStageSettingsToWorkflow,
-  portraitError, resolveSessionPreferences, runPortraitQueue, shouldEnableModelRecast,
-  syncDraftAfterBuild, type PortraitQueueScope,
+  abortPortraitQueue, applyStageSettingsUpdate, buildWorkflowRequest, createDraftSaveQueue,
+  draftScopeKey, mergeStageSettingsToWorkflow, modelRecastTargets, portraitError,
+  resolveSessionPreferences, runPortraitQueue, runScopedDraftAction, syncDraftAfterBuild,
+  syncPendingImageChoiceToCanvas, type PortraitQueueScope,
 } from './cast-portraits';
 import { ElapsedTime, sourceClock } from './ElapsedTime';
 import { directVideoNotice, reviewNotice } from './film-review';
@@ -904,29 +905,47 @@ export function AdaptStudio() {
   const saveQueueRef = useRef<ReturnType<typeof createDraftSaveQueue<AdaptDraft>> | null>(null);
   saveQueueRef.current ??= createDraftSaveQueue<AdaptDraft>({
     save: (aid, payload) => remakeApi.saveAdaptDraft(aid, payload),
+    onSaved: () => setBuildError(null),
   });
   const analysisIdRef = useRef<string | null>(null);
   const workflowRef = useRef<AdaptWorkflowResult | null>(null);
   analysisIdRef.current = analysis?.id ?? null;
   workflowRef.current = workflow;
   const sessionRequestRef = useRef(0);
+  const actionEpochRef = useRef(0);
   const nextVideoId = useRef(0);
   const hashRequestRef = useRef(0);
+  const resetActionBusy = () => {
+    actionEpochRef.current += 1;
+    setBuilding(false);
+    setDuplicating(false);
+    setSyncingStage(false);
+  };
+  const sessionGuard = {
+    getEpoch: () => sessionRequestRef.current,
+    getAnalysisId: () => analysisIdRef.current,
+    getDraft: () => draftRef.current,
+    flushScope: async (scope: string) => { await saveQueueRef.current!.flushDraftSave({ scope }); },
+  };
+  const showFlushError = (err: unknown) => {
+    const msg = remakeErrorMessage(err, t.openFailed);
+    setBuildError(msg);
+    pushToast(msg, 'error');
+  };
 
-  useEffect(() => () => {
-    abortPortraitQueue(portraitScope.current);
-    setActivePortraitIds(new Set());
-  }, [activeStep]);
+  useEffect(() => () => { abortPortraitQueue(portraitScope.current); setActivePortraitIds(new Set()); }, [activeStep]);
+  useEffect(() => () => { sessionRequestRef.current += 1; }, []);
 
-  const adoptDraft = (next: AdaptDraft | null) => {
+  const adoptDraft = (next: AdaptDraft | null, opts?: { preserveRejected?: boolean }) => {
     abortPortraitQueue(portraitScope.current);
     setActivePortraitIds(new Set());
     setUploadingCharIds({});
     setConfirmRecastAll(false);
     setPortraitErrors(new Map());
-    draftRef.current = next;
-    saveQueueRef.current!.adopt(next);
-    setDraft(next);
+    const adopted = saveQueueRef.current!.adopt(next, opts);
+    draftRef.current = adopted.draft;
+    setDraft(adopted.draft);
+    return adopted;
   };
 
   const mutateDraft = (updater: (prev: AdaptDraft) => AdaptDraft, opts?: { immediate?: boolean }) => {
@@ -937,16 +956,6 @@ export function AdaptStudio() {
     draftRef.current = next;
     setDraft(next);
     saveQueueRef.current!.enqueueDraftSave(next, opts);
-  };
-
-  const flushDraftSave = async (): Promise<boolean> => {
-    try { await saveQueueRef.current!.flushDraftSave(); return true; }
-    catch (err) {
-      const msg = remakeErrorMessage(err, t.openFailed);
-      setBuildError(msg);
-      pushToast(msg, 'error');
-      return false;
-    }
   };
 
   const flushPendingSave = async (): Promise<boolean> => {
@@ -994,32 +1003,35 @@ export function AdaptStudio() {
 
   const applySession = (state: AdaptSessionDetail, landing: Landing) => {
     const wf = state.workflow;
+    resetActionBusy();
     setAnalysis(state.analysis);
-    adoptDraft(state.draft);
+    const adopted = adoptDraft(state.draft, { preserveRejected: true });
+    const activeDraft = adopted.draft;
     setRuns(state.runs);
-    setActiveRunId(state.activeRunId ?? state.draft?.runId ?? null);
+    setActiveRunId(state.activeRunId ?? activeDraft?.runId ?? null);
     if (analysis?.id !== state.analysis.id) {
       setLiveAction(true);
       setShotCount('auto');
       setScriptModelId(undefined);
     }
-    if (state.draft || wf) {
-      const mode = wf?.videoModelMode ?? state.draft?.videoModelMode;
-      setScriptModelId(mode === 'fixed' ? wf?.videoModel ?? state.draft?.recommendedVideoModel : undefined);
+    if (activeDraft || wf) {
+      const mode = wf?.videoModelMode ?? activeDraft?.videoModelMode;
+      setScriptModelId(mode === 'fixed' ? wf?.videoModel ?? activeDraft?.recommendedVideoModel : undefined);
     }
     setWorkflow(wf);
+    setBuildError(adopted.rejectedError ? remakeErrorMessage(adopted.rejectedError, t.openFailed) : null);
     setSelectedCharId(null);
-    setSelectedSugId(state.draft?.suggestionId || state.analysis.suggestions[0]?.id || '');
+    setSelectedSugId(activeDraft?.suggestionId || state.analysis.suggestions[0]?.id || '');
     setUseCustomOnly(false);
     setSeenSuggestionTitles(state.analysis.suggestions.map((s) => `${s.genreTag}：${s.title}`));
     if (state.analysis.aspectRatio === '16:9' || state.analysis.aspectRatio === '9:16') {
       setAspectRatio(state.analysis.aspectRatio);
     }
-    setPreferences(resolveSessionPreferences(state.draft, wf));
+    setPreferences(resolveSessionPreferences(activeDraft, wf));
     setActiveShotIdx(0);
     setOpenLibForCharId(null);
     const toSource = landing === 'source' || (landing === 'auto' && state.runs.length >= 2);
-    setActiveStep(toSource ? 1 : wf ? 3 : state.draft ? 2 : 1);
+    setActiveStep(toSource ? 1 : adopted.rejectedError ? 2 : wf ? 3 : activeDraft ? 2 : 1);
   };
 
   const openSession = async (
@@ -1032,7 +1044,7 @@ export function AdaptStudio() {
     setDraftError(null);
     setBuildError(null);
     try {
-      await saveQueueRef.current!.flushDraftSave({ analysisId: id });
+      await saveQueueRef.current!.flushDraftSave({ analysisId: id, runId: opts.runId, ignoreValidationErrors: true });
       const state = await remakeApi.getAdaptSession(id, opts.runId);
       if (request !== sessionRequestRef.current) return 'superseded';
       applySession(state, opts.landing);
@@ -1055,7 +1067,7 @@ export function AdaptStudio() {
   const openRun = async (run: AdaptRunSummary) => {
     if (!analysis || loadingRunId) return;
     if (run.runId === activeRunId && draft) {
-      if (workflow) void handleOpenProductionStage();
+      if (workflow && !saveQueueRef.current!.getRejected(draftScopeKey(draft))) void handleOpenProductionStage();
       else setActiveStep(2);
       return;
     }
@@ -1069,6 +1081,7 @@ export function AdaptStudio() {
 
   const handleBackToHub = () => {
     sessionRequestRef.current += 1;
+    resetActionBusy();
     setLoadingHistoryId(null);
     void flushPendingSave().then((saved) => {
       if (saved) refreshHistory();
@@ -1314,6 +1327,7 @@ export function AdaptStudio() {
         if (outcome !== 'failed') return;
       }
       sessionRequestRef.current += 1;
+      resetActionBusy();
       setAnalysis(res);
       adoptDraft(null);
       setWorkflow(null);
@@ -1464,13 +1478,14 @@ export function AdaptStudio() {
   const stageBusy = building || duplicating || syncingStage;
   const castBusy = Boolean(activePortraitIds.size > 0 || stageBusy || Object.values(uploadingCharIds).some(Boolean));
   const allCastLocked = Boolean(draft && draft.characters.length > 0 && lockedCastCount === draft.characters.length);
-  const needsModelRecast = shouldEnableModelRecast(draft?.characters ?? [], castModel);
+  const recastTargets = modelRecastTargets(draft?.characters ?? [], castModel);
+  const needsModelRecast = recastTargets.length > 0;
 
   const generatePortraits = async (single?: AdaptedCharacterSpec, opts?: { recastAll?: boolean }) => {
     const activeDraft = draftRef.current ?? draft;
     if (!activeDraft || stageBusy || !castModel) return;
     const targets = single ? [single] : opts?.recastAll
-      ? activeDraft.characters
+      ? modelRecastTargets(activeDraft.characters, castModel)
       : activeDraft.characters.filter(c => !c.photoUrl && !c.libraryItemId);
     if (!targets.length) return;
     const selectedProviderId = castModel.providerId;
@@ -1567,131 +1582,133 @@ export function AdaptStudio() {
   };
 
   const handleOpenProductionStage = async () => {
-    if (!workflow || castBusy) return;
-    const reqEpoch = sessionRequestRef.current;
-    const expectedScope = draftScopeKey(draftRef.current);
+    const activeDraft = draftRef.current ?? draft;
+    const originAnalysisId = analysis?.id;
+    const originWorkflow = workflow;
+    if (!originAnalysisId || !originWorkflow || castBusy) return;
+    if (!activeDraft) { setActiveStep(3); return; }
+    const actionId = ++actionEpochRef.current;
+    const pendingImage = activeDraft.imageModel
+      ? { imageModel: activeDraft.imageModel, imageProviderId: activeDraft.imageProviderId }
+      : production.imageModel ? { imageModel: production.imageModel, imageProviderId: production.imageProviderId } : null;
     setSyncingStage(true);
     setBuildError(null);
     try {
-      if (!(await flushDraftSave())) return;
-      if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
-      const latest = await api.getCanvas(workflow.projectId, workflow.canvasId);
-      if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
-      const prev = readProduction(latest.nodes);
-      const imgChanged = Boolean(production.imageModel && (
-        prev.imageModel !== production.imageModel ||
-        (production.imageProviderId !== undefined && prev.imageProviderId !== production.imageProviderId)
-      ));
-      const running = latest.nodes.some(n => n.data.status === 'running' || n.data.status === 'queued');
-      if (imgChanged && running) {
-        pushToast(t.stageBusyModelSync, 'info');
-      } else if (imgChanged) {
-        const merged: AdaptProductionConfig = { ...prev, imageModel: production.imageModel, imageProviderId: production.imageProviderId };
-        configureProduction(latest, workflow, merged, catalog.videoModel.find(m => m.id === prev.videoModel), shotNames[locale].voiceover);
-        await api.saveCanvas(workflow.projectId, latest);
-        if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
-        setWorkflow(w => w ? { ...w, imageModel: production.imageModel, imageProviderId: production.imageProviderId } : w);
-      }
+      const outcome = await runScopedDraftAction(
+        sessionGuard, { analysisId: originAnalysisId, draft: activeDraft },
+        (_d, _aid, isStillCurrent) => syncPendingImageChoiceToCanvas(pendingImage, originWorkflow, catalog.videoModel, shotNames[locale].voiceover, {
+          getCanvas: () => api.getCanvas(originWorkflow.projectId, originWorkflow.canvasId),
+          listJobs: () => api.listJobs(originWorkflow.projectId),
+          saveCanvas: (doc) => api.saveCanvas(originWorkflow.projectId, doc),
+          isStillCurrent,
+        }),
+      );
+      if (outcome.stale) return;
+      if (outcome.status === 'flush_failed' || outcome.status === 'failed') { showFlushError(outcome.error); return; }
+      if (outcome.status !== 'completed' || !outcome.value || outcome.value.status === 'stale') return;
+      const syncRes = outcome.value;
+      if (syncRes.status === 'busy') pushToast(t.stageBusyModelSync, 'info');
+      else if (syncRes.status === 'synced') setWorkflow(w => (w ? mergeStageSettingsToWorkflow(w, syncRes.production) : w));
       setActiveStep(3);
-    } catch (err) {
-      if (sessionRequestRef.current === reqEpoch) {
-        const msg = remakeErrorMessage(err, t.openFailed);
-        setBuildError(msg);
-        pushToast(msg, 'error');
-      }
     } finally {
-      setSyncingStage(false);
+      if (actionEpochRef.current === actionId) setSyncingStage(false);
     }
   };
 
   const handleReplan = async () => {
     const activeDraft = draftRef.current ?? draft;
-    if (!analysis || !activeDraft?.runId || building) return;
+    const originAnalysisId = analysis?.id;
+    if (!originAnalysisId || !activeDraft?.runId || building) return;
+    const actionId = ++actionEpochRef.current;
+    const { videoModel, videoModelMode } = production;
     setBuilding(true);
     setBuildError(null);
     try {
-      if (!(await flushDraftSave())) return;
-      const latestDraft = draftRef.current ?? activeDraft;
-      const next = await remakeApi.replanAdaptDraft({
-        analysisId: analysis.id, runId: latestDraft.runId!, videoModel: production.videoModel,
-        draft: { ...latestDraft, videoModelMode: production.videoModelMode },
-      });
-      refreshRuns(analysis.id);
-      if (draftRef.current !== latestDraft) {
-        pushToast('已另存重排版，可在原片下查看。当前编辑已保留。', 'info');
-        return;
-      }
-      adoptDraft(next);
-      setActiveRunId(next.runId ?? null);
+      const outcome = await runScopedDraftAction(
+        sessionGuard, { analysisId: originAnalysisId, draft: activeDraft },
+        async (latestDraft, aid) => ({
+          latestDraft,
+          next: await remakeApi.replanAdaptDraft({ analysisId: aid, runId: latestDraft.runId!, videoModel, draft: { ...latestDraft, videoModelMode } }),
+        }),
+        (_res, _d, aid) => refreshRuns(aid),
+      );
+      if (outcome.stale) return;
+      if (outcome.status === 'flush_failed') { showFlushError(outcome.error); return; }
+      if (outcome.status === 'failed') { setBuildError(remakeErrorMessage(outcome.error, '重排失败，已保留原稿。请重试或换用其他模型。')); return; }
+      if (outcome.status !== 'completed' || !outcome.value) return;
+      if (draftRef.current !== outcome.value.latestDraft) { pushToast('已另存重排版，可在原片下查看。当前编辑已保留。', 'info'); return; }
+      adoptDraft(outcome.value.next);
+      setActiveRunId(outcome.value.next.runId ?? null);
       setWorkflow(null);
       setActiveShotIdx(0);
       pushToast('已按新模型重排，原版已保留。请核对分镜后再开拍。', 'success');
-    } catch (err) {
-      setBuildError(remakeErrorMessage(err, '重排失败，已保留原稿。请重试或换用其他模型。'));
     } finally {
-      setBuilding(false);
+      if (actionEpochRef.current === actionId) setBuilding(false);
     }
   };
 
   const handleBuildWorkflow = async () => {
     const activeDraft = draftRef.current ?? draft;
-    if (!analysis || !activeDraft || building) return;
-    trackUiClick('remake', 'build_workflow', {
-      aspect_ratio: activeDraft.aspectRatio,
-      shot_count: activeDraft.shots.length,
-    });
+    const originAnalysisId = analysis?.id;
+    if (!originAnalysisId || !activeDraft || building) return;
+    const actionId = ++actionEpochRef.current;
+    const buildProd = production;
+    const buildDirection = customDirection.trim() || undefined;
+    trackUiClick('remake', 'build_workflow', { aspect_ratio: activeDraft.aspectRatio, shot_count: activeDraft.shots.length });
     setBuilding(true);
     setBuildError(null);
     try {
-      if (!(await flushDraftSave())) return;
-      const latestDraft = draftRef.current ?? activeDraft;
-      const reqEpoch = sessionRequestRef.current;
-      const expectedScope = draftScopeKey(latestDraft);
-      if (!expectedScope) return;
-      const result = await remakeApi.buildAdaptWorkflow({
-        analysisId: analysis.id, locale, runId: latestDraft.runId, suggestionId: latestDraft.suggestionId,
-        customDirection: customDirection.trim() || undefined,
-        targetStyle: latestDraft.visualStyle, shotCount: latestDraft.shots.length, aspectRatio: latestDraft.aspectRatio,
-        directVideo: production.directVideo,
-        autoFilmReview: Boolean(production.autoFilmReview),
-        autoRetake: Boolean(production.autoFilmReview && production.autoRetake),
-        audioSyncMode: production.audioSyncMode, burnSubtitles: production.burnSubtitles,
-        imageProviderId: production.imageProviderId,
-        imageModel: production.imageModel || undefined,
-        audioModel: production.audioModel || undefined,
-        videoModel: production.videoModel || undefined,
-        videoModelMode: production.videoModelMode,
-        draft: latestDraft,
-      });
-      void refreshProjects();
-      refreshRuns(analysis.id);
-      if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
+      const outcome = await runScopedDraftAction(
+        sessionGuard, { analysisId: originAnalysisId, draft: activeDraft },
+        async (latestDraft, aid) => ({
+          latestDraft,
+          result: await remakeApi.buildAdaptWorkflow(buildWorkflowRequest({
+            analysisId: aid, locale, draft: latestDraft, production: buildProd, customDirection: buildDirection,
+          })),
+        }),
+        (_res, _d, aid) => { void refreshProjects(); refreshRuns(aid); },
+      );
+      if (outcome.stale) return;
+      if (outcome.status === 'flush_failed') { showFlushError(outcome.error); return; }
+      if (outcome.status === 'failed') {
+        setBuildError(remakeErrorMessage(outcome.error, '生成改编工作流失败，请重试。', { PORTRAIT_INPUT_REVIEW: t.editedPortraitAuto }));
+        return;
+      }
+      if (outcome.status !== 'completed' || !outcome.value) return;
+      const { latestDraft, result } = outcome.value;
       adoptDraft(syncDraftAfterBuild(latestDraft, result));
       if (result.runId) setActiveRunId(result.runId);
       setWorkflow(result);
       setActiveStep(3);
       pushToast(
-        production.directVideo ? '剧本已就绪，可直接按段落生成视频' :
+        buildProd.directVideo ? '剧本已就绪，可直接按段落生成视频' :
           `已带图搭建 ${result.nodeCount} 节点工作流（${result.lockedCastCount}/${result.characters.length} 角色已定妆锁定）`,
         'success',
       );
-    } catch (err) {
-      if (analysisIdRef.current === analysis.id) {
-        setBuildError(remakeErrorMessage(err, '生成改编工作流失败，请重试。', { PORTRAIT_INPUT_REVIEW: t.editedPortraitAuto }));
-      }
     } finally {
-      setBuilding(false);
+      if (actionEpochRef.current === actionId) setBuilding(false);
     }
   };
 
   const handleDuplicateRun = async () => {
     const activeDraft = draftRef.current ?? draft;
-    if (!analysis || !activeDraft?.runId || duplicating) return;
+    const originAnalysisId = analysis?.id;
+    const originRunId = activeDraft?.runId;
+    if (!originAnalysisId || !originRunId || duplicating) return;
+    const actionId = ++actionEpochRef.current;
     setDuplicating(true);
     setBuildError(null);
     try {
-      if (!(await flushDraftSave())) return;
-      const copy = await remakeApi.duplicateAdaptRun(analysis.id, activeDraft.runId);
+      const outcome = await runScopedDraftAction(
+        sessionGuard, { analysisId: originAnalysisId, draft: activeDraft },
+        (_d, aid) => remakeApi.duplicateAdaptRun(aid, originRunId),
+        (_copy, _d, aid) => refreshRuns(aid),
+      );
+      if (outcome.stale) return;
+      if (outcome.status === 'flush_failed') { showFlushError(outcome.error); return; }
+      if (outcome.status === 'failed') { pushToast(remakeErrorMessage(outcome.error, '复制改编版失败，请重试。'), 'error'); return; }
+      if (outcome.status !== 'completed' || !outcome.value) return;
+      const copy = outcome.value;
       adoptDraft(copy);
       setActiveRunId(copy.runId ?? null);
       setWorkflow(null);
@@ -1702,12 +1719,9 @@ export function AdaptStudio() {
       });
       setActiveShotIdx(0);
       setActiveStep(2);
-      refreshRuns(analysis.id);
       pushToast('已复制为新的改编版，定妆照和剧本都带过来了，已开拍的那一版不受影响', 'success');
-    } catch (err) {
-      pushToast(remakeErrorMessage(err, '复制改编版失败，请重试。'), 'error');
     } finally {
-      setDuplicating(false);
+      if (actionEpochRef.current === actionId) setDuplicating(false);
     }
   };
 
@@ -2153,7 +2167,7 @@ export function AdaptStudio() {
     <div ref={rootRef} className="adp-root" data-view="workspace" data-testid="adapt-workspace">
       <ConfirmDialog
         open={confirmRecastAll} title={t.recastAllTitle}
-        description={formatCopy(t.recastAllDesc, { model: castModel?.displayName ?? '', count: draft?.characters.length ?? 0 })}
+        description={formatCopy(t.recastAllDesc, { model: castModel?.displayName ?? '', count: recastTargets.length })}
         confirmLabel={t.recastAllTitle} cancelLabel={app.cancel} closeLabel={app.close} testId="adapt-recast-all-dialog"
         onCancel={() => setConfirmRecastAll(false)}
         onConfirm={() => { setConfirmRecastAll(false); void generatePortraits(undefined, { recastAll: true }); }}
@@ -2532,7 +2546,7 @@ export function AdaptStudio() {
             <div className="adp-dock-actions">
               {draft && (
                 <Button type="button" variant="ghost" size="lg"
-                  onClick={() => (workflow ? void handleOpenProductionStage() : setActiveStep(2))}>
+                  onClick={() => (workflow && !saveQueueRef.current!.getRejected(draftScopeKey(draft)) ? void handleOpenProductionStage() : setActiveStep(2))}>
                   {workflow ? '回到当前改编版' : '继续选角'}
                   <ArrowRight size={14} aria-hidden="true" />
                 </Button>
@@ -2859,33 +2873,23 @@ export function AdaptStudio() {
       {effectiveStep === 3 && workflow && (() => {
         const stageScope = analysis ? draftScopeKey({ analysisId: analysis.id, runId: workflow.runId ?? draft?.runId }) : null;
         const stageDraft = draftRef.current;
+        const pendingImageChoice = draft?.imageModel ? { imageModel: draft.imageModel, imageProviderId: draft.imageProviderId } : null;
         return (
           <div className="adp-stage">
             <AdaptProductionStage
               key={workflow.projectId} analysisId={analysis?.id} workflow={workflow} liveCast={liveCast}
-              onSettings={(next, source) => {
-                const liveScope = analysisIdRef.current
+              pendingImageChoice={pendingImageChoice}
+              onSettings={(next, source) => applyStageSettingsUpdate({
+                stageScope,
+                liveScope: analysisIdRef.current
                   ? draftScopeKey({ analysisId: analysisIdRef.current, runId: workflowRef.current?.runId ?? draftRef.current?.runId })
-                  : null;
-                if (!stageScope || liveScope !== stageScope) {
-                  const bgBase = saveQueueRef.current!.current(stageScope) ?? stageDraft;
-                  if (source === 'user' && bgBase && draftScopeKey(bgBase) === stageScope &&
-                      (bgBase.imageModel !== next.imageModel || bgBase.imageProviderId !== next.imageProviderId)) {
-                    saveQueueRef.current!.enqueueDraftSave(
-                      { ...bgBase, imageModel: next.imageModel, imageProviderId: next.imageProviderId },
-                      { immediate: true, background: true },
-                    );
-                  }
-                  return;
-                }
-                setPreferences(next);
-                if (source !== 'user') return;
-                setWorkflow(w => (w ? mergeStageSettingsToWorkflow(w, next) : w));
-                mutateDraft(prev => (
-                  prev.imageModel === next.imageModel && prev.imageProviderId === next.imageProviderId
-                    ? prev : { ...prev, imageModel: next.imageModel, imageProviderId: next.imageProviderId }
-                ), { immediate: true });
-              }}
+                  : null,
+                stageDraft, liveDraft: draftRef.current, next, source,
+                currentSaved: (scope) => saveQueueRef.current!.current(scope),
+                enqueueBackground: (d) => saveQueueRef.current!.enqueueDraftSave(d, { immediate: true, background: true }),
+                setPreferences, updateWorkflow: setWorkflow,
+                mutateDraft: (updater) => mutateDraft(updater, { immediate: true }),
+              })}
               onOpenDraft={draft ? () => setActiveStep(2) : undefined} copiedBrief={copiedBrief}
               onOpenCanvas={() => navigate(workflow.workspacePath)}
               onOpenStoryboard={() => navigate(buildAdaptStoryboardPath(workflow, analysis?.id, activeRunId ?? draft?.runId))}

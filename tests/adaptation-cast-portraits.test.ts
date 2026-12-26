@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AdaptDraft, AdaptWorkflowResult } from '../shared/remake-types.ts';
+import type { AdaptDraft, AdaptProductionConfig, AdaptWorkflowResult } from '../shared/remake-types.ts';
+import type { CanvasDocument, ModelDescriptor } from '../shared/types.ts';
+import { readProduction } from '../shared/adapt-production.ts';
 import { ApiError } from '../web/src/api/job-poll.ts';
 import {
-  abortPortraitQueue, createDraftSaveQueue, mergeStageSettingsToWorkflow, portraitError,
-  resolveSessionPreferences, runPortraitQueue, shouldEnableModelRecast, syncDraftAfterBuild,
-  type PortraitQueueScope,
+  abortPortraitQueue, applyStageSettingsUpdate, createDraftSaveQueue, draftScopeKey,
+  mergeStageSettingsToWorkflow, modelRecastTargets, pendingImageSyncKey, portraitError,
+  reconcileStageSettings, resolveDisplayedStageSettings, resolveSessionPreferences,
+  runPortraitQueue, runScopedDraftAction, shouldEnableModelRecast, syncDraftAfterBuild,
+  syncPendingImageChoiceToCanvas, type PortraitQueueScope,
 } from '../web/src/components/remake/cast-portraits.ts';
 
 const makeScope = (): PortraitQueueScope => ({ current: null });
@@ -58,17 +62,43 @@ test('runPortraitQueue bounds concurrency, isolates per-card failures, deduplica
   gates.get(2)!.reject(error);
   await Promise.resolve();
   await Promise.resolve();
-  // Card 2 fails independently, slot immediately dispatches card 3, and card 2 can be retried while siblings run.
+  // Card 2 fails independently, slot immediately dispatches card 3, and retrying card 2 respects the shared scope cap.
   assert.deepEqual(cardErrors, [2]);
   assert.deepEqual(settled, [2]);
   assert.deepEqual(started, [1, 2, 3]);
-  const retry = await runPortraitQueue(scope, [2], async (id) => id, (_, id) => saved.push(id), { getId: (id) => `c${id}` });
-  assert.deepEqual(retry.succeeded, [2]);
-  assert.deepEqual(saved, [2]);
+  const retryGate = Promise.withResolvers<number>();
+  const retryStarted: number[] = [];
+  const retryPromise = runPortraitQueue(
+    scope,
+    [2],
+    async (id) => {
+      activeCount += 1;
+      peakActive = Math.max(peakActive, activeCount);
+      retryStarted.push(id);
+      try {
+        return await retryGate.promise;
+      } finally {
+        activeCount -= 1;
+      }
+    },
+    (_, id) => saved.push(id),
+    { getId: (id) => `c${id}` },
+  );
+  // Both slots (cards 1 and 3) are active, so single-card retry queues without exceeding cap 2.
+  assert.deepEqual(retryStarted, []);
+  assert.equal(peakActive, 2);
 
   gates.get(3)!.resolve(3);
-  await Promise.resolve();
-  await Promise.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  // Freeing card 3 hands its slot FIFO to the queued retry while card 4 waits.
+  assert.deepEqual(retryStarted, [2]);
+  assert.equal(peakActive, 2);
+
+  retryGate.resolve(2);
+  const retry = await retryPromise;
+  assert.deepEqual(retry.succeeded, [2]);
+  assert.deepEqual(saved, [3, 2]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(started, [1, 2, 3, 4]);
   assert.equal(peakActive, 2);
 
@@ -82,6 +112,33 @@ test('runPortraitQueue bounds concurrency, isolates per-card failures, deduplica
   assert.equal(summary.failures[0].item, 2);
   assert.equal(summary.failures[0].error, error);
   assert.deepEqual(saved.sort(), [1, 2, 3, 4]);
+  assert.equal(scope.current, null);
+});
+
+test('per-scope concurrency cap bounds overlapping single-card retry during a 3-worker batch and aborts waiters cleanly', async () => {
+  const scope = makeScope();
+  const gates = new Map([1, 2, 3, 4, 5].map((id) => [id, Promise.withResolvers<number>()]));
+  let active = 0;
+  let peak = 0;
+  const started: number[] = [];
+  const runGen = async (id: number) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    started.push(id);
+    try { return await gates.get(id)!.promise; }
+    finally { active -= 1; }
+  };
+  const batch = runPortraitQueue(scope, [1, 2, 3, 4], runGen, () => {}, { concurrency: 3, getId: (id) => `c${id}` });
+  const extra = runPortraitQueue(scope, [5], runGen, () => {}, { concurrency: 3, getId: (id) => `c${id}` });
+  assert.deepEqual(started, [1, 2, 3]);
+  assert.equal(peak, 3);
+  // Aborting wakes queued waiters (cards 4 and 5) without hanging.
+  abortPortraitQueue(scope);
+  for (const id of [1, 2, 3]) gates.get(id)!.resolve(id);
+  const [bRes, eRes] = await Promise.all([batch, extra]);
+  assert.equal(bRes.aborted, true);
+  assert.equal(eRes.aborted, true);
+  assert.equal(peak, 3);
   assert.equal(scope.current, null);
 });
 
@@ -276,6 +333,20 @@ test('model recast detects provider or model drift and session helpers keep imag
   assert.equal(shouldEnableModelRecast(sample.characters, { id: 'img-2', providerId: 'prov-a' }), true);
   assert.equal(shouldEnableModelRecast([{ ...sample.characters[0], photoUrl: undefined }], { id: 'img-2', providerId: 'prov-a' }), false);
 
+  // Uploaded and library-bound portraits clear portraitModel and must NOT be flagged as drifted or recast.
+  const uploaded = { ...sample.characters[0], id: 'c-up', photoUrl: '/u.png', portraitModel: undefined, portraitProviderId: undefined };
+  const fromLibrary = { ...sample.characters[1], id: 'c-lib', libraryItemId: 'lib-1', photoUrl: '/lib.png', portraitModel: undefined, portraitProviderId: undefined };
+  assert.equal(shouldEnableModelRecast([uploaded, fromLibrary], { id: 'img-2', providerId: 'prov-a' }), false);
+  assert.deepEqual(modelRecastTargets([uploaded, fromLibrary], { id: 'img-2', providerId: 'prov-a' }), []);
+  assert.deepEqual(
+    modelRecastTargets([uploaded, sample.characters[0], fromLibrary], { id: 'img-2', providerId: 'prov-a' }).map((c) => c.id),
+    ['c1'],
+  );
+  assert.equal(
+    shouldEnableModelRecast([uploaded, sample.characters[0]], { id: 'img-1', providerId: 'prov-a' }),
+    false,
+  );
+
   const wf = {
     projectId: 'p1', canvasId: 'cv1', workspacePath: '/p1', storyboardPath: '/s1', runId: 'r2',
     adaptedTitle: '夜电2', logline: 'L', modelUsed: 'm', nodeCount: 5, edgeCount: 4, lockedCastCount: 2,
@@ -304,4 +375,380 @@ test('show localized portrait errors without leaking provider diagnostics', () =
   }
   assert.notEqual(portraitError(new ApiError(localized, 500, { code: 'OTHER' })), localized);
   assert.match(portraitError(new TypeError('fetch failed')), /角色库/);
+});
+
+const makeDraft = (analysisId: string, runId: string, overrides: Partial<AdaptDraft> = {}): AdaptDraft => ({
+  analysisId, runId, adaptedTitle: `Title-${analysisId}-${runId}`, logline: 'L', genreTag: '悬疑', visualStyle: '真人',
+  recommendedKind: 'short-drama', recommendedVideoModel: 'opendesign:wan-2.7', aspectRatio: '9:16', modelUsed: 'm',
+  characters: [{ id: 'c1', name: '甲', role: '主角', description: '', visualPrompt: '', voiceStyle: '低沉' }],
+  scenes: [{ id: 's1', name: '天台', description: '', visualPrompt: '' }],
+  shots: [{ index: 1, title: 'S1', sceneId: 's1', characterIds: ['c1'], durationSec: 5, camera: '中景', visualPrompt: 'p', motionPrompt: 'm', dialogue: '' }],
+  ...overrides,
+});
+
+test('switching sessions during pending flush or RPC keeps build, replan, and duplicate tied to the originating session', async () => {
+  const flushGate = Promise.withResolvers<void>();
+  const flushedScopes: string[] = [];
+  const draftA = makeDraft('a1', 'r1', { adaptedTitle: 'Draft A' });
+  const draftB = makeDraft('a2', 'r2', { adaptedTitle: 'Draft B' });
+
+  let epoch = 1;
+  let currentAnalysisId: string | null = 'a1';
+  let currentDraft: AdaptDraft | null = draftA;
+  const guard = {
+    getEpoch: () => epoch,
+    getAnalysisId: () => currentAnalysisId,
+    getDraft: () => currentDraft,
+    flushScope: async (scope: string) => {
+      flushedScopes.push(scope);
+      await flushGate.promise;
+    },
+  };
+
+  let submittedBuild = false;
+  const buildPromise = runScopedDraftAction(
+    guard,
+    { analysisId: 'a1', draft: draftA },
+    async () => { submittedBuild = true; return 'wf-a'; },
+  );
+  // While A's initial save is still pending, user switches to session B.
+  epoch += 1;
+  currentAnalysisId = 'a2';
+  currentDraft = draftB;
+  flushGate.resolve();
+
+  const buildRes = await buildPromise;
+  assert.equal(buildRes.status, 'aborted');
+  assert.equal(buildRes.stale, true);
+  assert.equal(submittedBuild, false);
+  assert.deepEqual(flushedScopes, ['a1::r1']);
+
+  // Switching during replan or duplicate RPC ignores late responses and errors from A.
+  const replanGate = Promise.withResolvers<AdaptDraft>();
+  const dupGate = Promise.withResolvers<AdaptDraft>();
+  const instantGuard = { ...guard, flushScope: async () => {} };
+
+  currentAnalysisId = 'a1';
+  currentDraft = draftA;
+  const replanPromise = runScopedDraftAction(
+    instantGuard,
+    { analysisId: 'a1', draft: draftA },
+    async (latest, aid) => {
+      assert.equal(aid, 'a1');
+      assert.equal(latest.adaptedTitle, 'Draft A');
+      return replanGate.promise;
+    },
+  );
+  const dupPromise = runScopedDraftAction(
+    instantGuard,
+    { analysisId: 'a1', draft: draftA },
+    async () => dupGate.promise,
+  );
+  await Promise.resolve();
+  epoch += 1;
+  currentAnalysisId = 'a2';
+  currentDraft = draftB;
+  replanGate.resolve(makeDraft('a1', 'r1-replan'));
+  dupGate.reject(new ApiError('duplicate failed', 500));
+
+  const replanRes = await replanPromise;
+  assert.equal(replanRes.status, 'aborted');
+  assert.equal(replanRes.stale, true);
+  const dupRes = await dupPromise;
+  assert.equal(dupRes.status, 'failed');
+  assert.equal(dupRes.stale, true);
+
+  // Flush error arriving after switching A -> B is flagged stale so B's UI is untouched.
+  const failFlushGate = Promise.withResolvers<void>();
+  const failingGuard = { ...guard, flushScope: async () => { await failFlushGate.promise; throw new ApiError('bad', 400); } };
+  currentAnalysisId = 'a1';
+  currentDraft = draftA;
+  const staleFlush = runScopedDraftAction(failingGuard, { analysisId: 'a1', draft: draftA }, async () => 'never');
+  epoch += 1;
+  currentAnalysisId = 'a2';
+  currentDraft = draftB;
+  failFlushGate.resolve();
+  const staleFlushRes = await staleFlush;
+  assert.equal(staleFlushRes.status, 'flush_failed');
+  assert.equal(staleFlushRes.stale, true);
+});
+
+test('rejected invalid draft stays recoverable without blocking other runs of the same source, and adopt serializes in-flight PATCHes', async () => {
+  const serverStore = new Map<string, AdaptDraft>([
+    ['a1::r1', makeDraft('a1', 'r1', { adaptedTitle: 'Valid R1' })],
+    ['a1::r2', makeDraft('a1', 'r2', { adaptedTitle: 'Valid R2' })],
+  ]);
+  const saveLog: Array<{ scope: string; title: string }> = [];
+  const queue = createDraftSaveQueue<AdaptDraft>({
+    debounceMs: 5,
+    async save(_aid, draft) {
+      const scope = draftScopeKey(draft)!;
+      saveLog.push({ scope, title: draft.adaptedTitle });
+      if (!draft.adaptedTitle.trim() || draft.characters.some((c) => !c.name.trim())) {
+        throw new ApiError('Invalid request fields or JSON.', 400, { code: 'INVALID_INPUT' });
+      }
+      serverStore.set(scope, draft);
+      return draft;
+    },
+  });
+
+  // User clears title in r1, returns to hub -> validation 400 is recorded on a1::r1.
+  queue.adopt(serverStore.get('a1::r1')!);
+  const blankTitleR1 = makeDraft('a1', 'r1', { adaptedTitle: '' });
+  queue.enqueueDraftSave(blankTitleR1, { immediate: true });
+  queue.adopt(null);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(queue.getRejected('a1::r1')?.draft, blankTitleR1);
+
+  // Opening another run (r2) of the SAME source a1 is NOT blocked by r1's rejected draft.
+  assert.equal(await queue.flushDraftSave({ analysisId: 'a1', runId: 'r2', ignoreValidationErrors: true }), false);
+  const adoptedR2 = queue.adopt(serverStore.get('a1::r2')!, { preserveRejected: true });
+  assert.equal(adoptedR2.draft?.adaptedTitle, 'Valid R2');
+  assert.equal(adoptedR2.rejectedError, undefined);
+
+  // Reopening the source overview (no runId) is NOT blocked either.
+  queue.adopt(null);
+  assert.equal(await queue.flushDraftSave({ analysisId: 'a1', ignoreValidationErrors: true }), false);
+
+  // Reopening r1 restores the rejected draft with its validation error for correction (not stale server data).
+  assert.equal(await queue.flushDraftSave({ analysisId: 'a1', runId: 'r1', ignoreValidationErrors: true }), false);
+  const restoredR1 = queue.adopt(serverStore.get('a1::r1')!, { preserveRejected: true });
+  assert.equal(restoredR1.draft, blankTitleR1);
+  assert.ok(restoredR1.rejectedError instanceof ApiError);
+  assert.equal(queue.isDirty('a1::r1'), true);
+  // Attempting build/replan flush (without ignoreValidationErrors) still rejects until fixed.
+  await assert.rejects(() => queue.flushDraftSave({ scope: 'a1::r1' }), /Invalid request/);
+
+  // User fixes the title -> rejection clears and saves cleanly.
+  const fixedR1 = makeDraft('a1', 'r1', { adaptedTitle: 'Fixed R1' });
+  queue.enqueueDraftSave(fixedR1);
+  assert.equal(queue.getRejected('a1::r1'), null);
+  assert.equal(await queue.flushDraftSave({ scope: 'a1::r1' }), true);
+  assert.equal(serverStore.get('a1::r1')?.adaptedTitle, 'Fixed R1');
+  assert.equal(queue.isDirty('a1::r1'), false);
+
+  // Clearing a character name (422) follows the same non-blocking recovery flow.
+  const blankChar = makeDraft('a1', 'r1', {
+    characters: [{ id: 'c1', name: '   ', role: '主角', description: '', visualPrompt: '', voiceStyle: '低沉' }],
+  });
+  queue.enqueueDraftSave(blankChar);
+  queue.adopt(null);
+  await Promise.resolve();
+  assert.equal(await queue.flushDraftSave({ analysisId: 'a1', runId: 'r1', ignoreValidationErrors: true }), false);
+  const restoredChar = queue.adopt(serverStore.get('a1::r1')!, { preserveRejected: true });
+  assert.equal(restoredChar.draft, blankChar);
+  assert.ok(restoredChar.rejectedError instanceof ApiError);
+  queue.dispose();
+
+  // adopt() chains/quiesces detached in-flight PATCHes so gen-2 saves never overlap gen-1.
+  let activePatches = 0;
+  let maxConcurrent = 0;
+  const order: number[] = [];
+  const gen1Gate = Promise.withResolvers<void>();
+  const serialQueue = createDraftSaveQueue<AdaptDraft>({
+    debounceMs: 5,
+    async save(_aid, draft) {
+      activePatches += 1;
+      maxConcurrent = Math.max(maxConcurrent, activePatches);
+      order.push(draft.revision ?? 0);
+      try {
+        if (draft.revision === 1) await gen1Gate.promise;
+        return draft;
+      } finally {
+        activePatches -= 1;
+      }
+    },
+  });
+  serialQueue.adopt(makeDraft('a1', 'r1', { revision: 0 }));
+  serialQueue.enqueueDraftSave(makeDraft('a1', 'r1', { revision: 1 }), { immediate: true });
+  // Adopt a fresh server snapshot while gen-1 PATCH is still in-flight, then enqueue gen-2 edit.
+  const snap = makeDraft('a1', 'r1', { revision: 10 });
+  serialQueue.adopt(snap);
+  serialQueue.enqueueDraftSave(makeDraft('a1', 'r1', { revision: 11 }), { immediate: true });
+  await Promise.resolve();
+  assert.deepEqual(order, [1]);
+  assert.equal(maxConcurrent, 1);
+  // Flushing waits for gen-1 to finish before dispatching gen-2.
+  const flushed = serialQueue.flushDraftSave({ scope: 'a1::r1' });
+  gen1Gate.resolve();
+  assert.equal(await flushed, true);
+  assert.deepEqual(order, [1, 11]);
+  assert.equal(maxConcurrent, 1);
+  assert.equal(serialQueue.isDirty('a1::r1'), false);
+  serialQueue.dispose();
+});
+
+test('pending casting image model survives Step 3 init during production and applies once idle (including on reopen)', async () => {
+  const videoModel: ModelDescriptor = {
+    id: 'opendesign:wan-2.7', providerId: 'opendesign-account', displayName: 'Wan', modality: 'video',
+    supportsAudioOutput: true, supportedModes: ['image-to-video'], capabilities: { durations: [5] },
+  } as ModelDescriptor;
+
+  const makeCanvas = (imgStatus: 'running' | 'idle'): CanvasDocument => ({
+    id: 'cv1',
+    name: 'Canvas',
+    nodes: [
+      {
+        id: 'adapt-script', type: 'script', position: { x: 0, y: 0 },
+        data: {
+          label: 'script', nodeType: 'script', status: 'completed',
+          adaptProduction: {
+            imageProviderId: 'prov-old', imageModel: 'img-old',
+            videoModel: videoModel.id, audioModel: 'opendesign:byteplus-tts-2',
+            audioSyncMode: 'native', burnSubtitles: true,
+          },
+          scriptShots: [{
+            id: 'shot-1', index: 1, title: 'S1', scene: '天台', camera: '中景', characters: ['甲'],
+            visualPrompt: 'p', motionPrompt: 'm', dialogue: '', durationSec: 5,
+            imageNodeId: 'adapt-shot-1-img', videoNodeId: 'adapt-shot-1-vid',
+          }],
+        },
+      },
+      {
+        id: 'adapt-char-1', type: 'image', position: { x: 0, y: 0 },
+        data: {
+          label: 'c1', nodeType: 'image', status: 'completed', providerId: 'prov-old', model: 'img-old',
+          outputAssets: [{ id: 'a1', kind: 'image', name: 'c1.png', relativePath: 'c1.png', createdAt: '2026-01-01T00:00:00.000Z' }],
+        },
+      },
+      {
+        id: 'adapt-shot-1-img', type: 'image', position: { x: 0, y: 0 },
+        data: { label: 's1', nodeType: 'image', status: imgStatus, providerId: 'prov-old', model: 'img-old' },
+      },
+      {
+        id: 'adapt-shot-1-vid', type: 'video', position: { x: 0, y: 0 },
+        data: { label: 'v1', nodeType: 'video', status: 'idle', model: videoModel.id, mode: 'image-to-video' },
+      },
+      { id: 'adapt-editor', type: 'editor', position: { x: 0, y: 0 }, data: { label: 'ed', nodeType: 'editor', status: 'idle' } },
+    ],
+    edges: [{ id: 'e1', source: 'adapt-shot-1-img', target: 'adapt-shot-1-vid' }],
+  } as unknown as CanvasDocument);
+
+  const draft = makeDraft('a1', 'r1', { imageProviderId: 'prov-new', imageModel: 'img-new' });
+  const wf: AdaptWorkflowResult = {
+    projectId: 'p1', canvasId: 'cv1', workspacePath: '/p1', storyboardPath: '/s1', runId: 'r1',
+    adaptedTitle: draft.adaptedTitle, logline: draft.logline, modelUsed: 'm', nodeCount: 5, edgeCount: 1, lockedCastCount: 1,
+    imageProviderId: 'prov-old', imageModel: 'img-old', videoModel: videoModel.id, audioModel: 'opendesign:byteplus-tts-2',
+    audioSyncMode: 'native', burnSubtitles: true, characters: draft.characters, scenes: draft.scenes, shots: draft.shots, agentBrief: '',
+  };
+
+  // Reopening a saved session directly onto Step 3 resolves draft's pending image model.
+  let prefs = resolveSessionPreferences(draft, wf)!;
+  assert.equal(prefs.imageProviderId, 'prov-new');
+  assert.equal(prefs.imageModel, 'img-new');
+
+  // Entering Step 3 while production is running: canvas 'init' MUST preserve pending ('prov-new', 'img-new').
+  const canvasBusy = makeCanvas('running');
+  let liveWf: AdaptWorkflowResult | null = wf;
+  let draftMutated = false;
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft: draft,
+    next: { ...readProduction(canvasBusy.nodes), burnSubtitles: false },
+    source: 'init',
+    currentSaved: () => draft,
+    enqueueBackground: () => { throw new Error('unexpected background save'); },
+    setPreferences: (p) => { prefs = p; },
+    updateWorkflow: (u) => { liveWf = u(liveWf); },
+    mutateDraft: () => { draftMutated = true; },
+  });
+  assert.equal(prefs.imageProviderId, 'prov-new');
+  assert.equal(prefs.imageModel, 'img-new');
+  assert.equal(prefs.burnSubtitles, false);
+  assert.equal(draftMutated, false);
+
+  // While busy (either running node or active queued job), canvas sync defers without saving.
+  let saveCalls = 0;
+  let storedCanvas = canvasBusy;
+  const busyRes = await syncPendingImageChoiceToCanvas(
+    { imageProviderId: draft.imageProviderId, imageModel: draft.imageModel },
+    wf, [videoModel], '配音',
+    {
+      getCanvas: async () => storedCanvas,
+      listJobs: async () => [{ projectId: 'p1', canvasId: 'cv1', status: 'running' }],
+      saveCanvas: async (doc) => { saveCalls += 1; storedCanvas = doc; return doc; },
+    },
+  );
+  assert.equal(busyRes.status, 'busy');
+  assert.equal(saveCalls, 0);
+
+  // Once production becomes idle, pending image choice reconciles onto canvas while keeping completed nodes intact.
+  storedCanvas = makeCanvas('idle');
+  const idleRes = await syncPendingImageChoiceToCanvas(
+    { imageProviderId: draft.imageProviderId, imageModel: draft.imageModel },
+    wf, [videoModel], '配音',
+    {
+      getCanvas: async () => storedCanvas,
+      listJobs: async () => [],
+      saveCanvas: async (doc) => { saveCalls += 1; storedCanvas = doc; return doc; },
+    },
+  );
+  assert.equal(idleRes.status, 'synced');
+  assert.equal(saveCalls, 1);
+  assert.equal(readProduction(idleRes.canvas.nodes).imageProviderId, 'prov-new');
+  assert.equal(readProduction(idleRes.canvas.nodes).imageModel, 'img-new');
+  // Completed character portrait node keeps its original model, idle shot node adopts the new pair.
+  assert.equal(idleRes.canvas.nodes[1].data.model, 'img-old');
+  assert.equal(idleRes.canvas.nodes[2].data.providerId, 'prov-new');
+  assert.equal(idleRes.canvas.nodes[2].data.model, 'img-new');
+
+  // 'sync' updates preferences and workflow without mutating draft unnecessarily.
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft: draft,
+    next: idleRes.production, source: 'sync',
+    currentSaved: () => draft,
+    enqueueBackground: () => { throw new Error('unexpected background save'); },
+    setPreferences: (p) => { prefs = p; },
+    updateWorkflow: (u) => { liveWf = u(liveWf); },
+    mutateDraft: () => { draftMutated = true; },
+  });
+  assert.equal(liveWf?.imageProviderId, 'prov-new');
+  assert.equal(liveWf?.imageModel, 'img-new');
+  assert.equal(draftMutated, false);
+
+  // Older session with no draft.imageModel still accepts canvas 'init' model cleanly.
+  const legacyInit: AdaptProductionConfig = readProduction(canvasBusy.nodes);
+  assert.equal(reconcileStageSettings(legacyInit, 'init', makeDraft('a1', 'r1')).imageModel, 'img-old');
+
+  // Stale in-flight syncPendingImageChoiceToCanvas MUST abort BEFORE saveCanvas if session/choice became stale.
+  const getCanvasGate = Promise.withResolvers<CanvasDocument>();
+  let stillCurrent = true;
+  let staleSaveCalls = 0;
+  const staleSyncPromise = syncPendingImageChoiceToCanvas(
+    { imageProviderId: 'prov-old-a', imageModel: 'img-model-a' },
+    wf, [videoModel], '配音',
+    {
+      getCanvas: () => getCanvasGate.promise,
+      listJobs: async () => [],
+      saveCanvas: async (doc) => { staleSaveCalls += 1; return doc; },
+      isStillCurrent: () => stillCurrent,
+    },
+  );
+  // Before getCanvas settles, user switches away / reopens run and selects model B.
+  stillCurrent = false;
+  getCanvasGate.resolve(makeCanvas('idle'));
+  const staleSyncRes = await staleSyncPromise;
+  assert.equal(staleSyncRes.status, 'stale');
+  assert.equal(staleSaveCalls, 0);
+
+  // When sync fails for a pending key, displayed settings truthfully show the actual canvas model (not unsaved pending).
+  const canvasActual = readProduction(makeCanvas('idle').nodes);
+  const pendingChoice = { imageProviderId: 'prov-new', imageModel: 'img-new' };
+  const key = pendingImageSyncKey(wf, pendingChoice);
+  assert.equal(
+    resolveDisplayedStageSettings({ canvasSettings: canvasActual, hasCanvas: true, pending: pendingChoice, syncKey: key, failedKey: null }).imageModel,
+    'img-new',
+  );
+  const afterFailure = resolveDisplayedStageSettings({
+    canvasSettings: canvasActual, hasCanvas: true, pending: pendingChoice, syncKey: key, failedKey: key,
+  });
+  assert.equal(afterFailure.imageModel, 'img-old');
+  assert.equal(afterFailure.imageProviderId, 'prov-old');
+  // Switching to a new choice clears the failedKey match and displays the newly selected pending model.
+  const newerChoice = { imageProviderId: 'prov-c', imageModel: 'img-c' };
+  const newerKey = pendingImageSyncKey(wf, newerChoice);
+  assert.equal(
+    resolveDisplayedStageSettings({ canvasSettings: canvasActual, hasCanvas: true, pending: newerChoice, syncKey: newerKey, failedKey: key }).imageModel,
+    'img-c',
+  );
 });

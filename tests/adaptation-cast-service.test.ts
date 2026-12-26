@@ -8,6 +8,7 @@ import { PNG } from 'pngjs';
 import type { ModelDescriptor } from '../shared/types.ts';
 import { preferredAdaptImageChoice, preferredAdaptImageModel } from '../shared/adapt-production.ts';
 import { ProjectStore } from '../server/projects/store.ts';
+import { resolveMediaBinaries } from '../server/media/ffmpeg.ts';
 import { OpenDesignMediaError } from '../server/providers/opendesign.ts';
 import type { ImageGenerationRequest, ProviderService } from '../server/providers/store.ts';
 import { portraitError } from '../server/remake/portrait-error.ts';
@@ -52,23 +53,13 @@ test('cast failures are localized without exposing provider response bodies', ()
   }
 });
 
-test('cast API submits once with explicit (imageProviderId, imageModel), returns effective source and keeps failure categories', async (t) => {
+test('cast API submits once with explicit (imageProviderId, imageModel) and keeps failure categories', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'opentv-cast-svc-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const png = new PNG({ width: 8, height: 8 });
-  const pngBuf = PNG.sync.write(png);
   const requests: ImageGenerationRequest[] = [];
-  let succeed = false;
   const providers = {
     async generateImage(req: ImageGenerationRequest) {
       requests.push(req);
-      if (succeed) {
-        return {
-          providerId: req.providerId ?? 'resolved-provider',
-          modelId: req.model ?? 'resolved-model',
-          outputs: [{ buffer: pngBuf, mimeType: 'image/png', ext: 'png' }],
-        };
-      }
       throw new Error('OpenDesign task failed: {"code":"provider_error","private":"SECRET"} (task_id=sample123)');
     },
     async listModels() { return []; },
@@ -96,14 +87,38 @@ test('cast API submits once with explicit (imageProviderId, imageModel), returns
   assert.equal(requests[0].requiredProviderId, 'provider-alpha');
   assert.equal(requests[0].mode, 'text-to-image');
   assert.equal(requests[0].aspectRatio, '3:4');
+});
 
-  succeed = true;
-  const ok = await post('shared-nano', 'provider-beta');
+test('cast API converts generated portrait and returns effective (providerId, model)', async (t) => {
+  const { ffmpeg } = await resolveMediaBinaries();
+  if (!ffmpeg) return t.skip('requires FFmpeg');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'opentv-cast-svc-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const png = new PNG({ width: 8, height: 8 });
+  const pngBuf = PNG.sync.write(png);
+  const requests: ImageGenerationRequest[] = [];
+  const providers = {
+    async generateImage(req: ImageGenerationRequest) {
+      requests.push(req);
+      return {
+        providerId: req.providerId ?? 'resolved-provider',
+        modelId: req.model ?? 'resolved-model',
+        outputs: [{ buffer: pngBuf, mimeType: 'image/png', ext: 'png' }],
+      };
+    },
+    async listModels() { return []; },
+  } as unknown as ProviderService;
+  const app = new Hono();
+  registerRemakeRoutes(app, { providers, store: new ProjectStore(root) });
+  const ok = await app.request('/api/remake/cast/generate', {
+    method: 'POST', headers: { host: 'localhost:3000', 'content-type': 'application/json' },
+    body: JSON.stringify({ name: '测试', description: '一位青年画家', aspectRatio: '3:4', imageProviderId: 'provider-beta', imageModel: 'shared-nano' }),
+  });
   assert.equal(ok.status, 201);
   const okBody = await ok.json();
   assert.equal(okBody.providerId, 'provider-beta');
   assert.equal(okBody.model, 'shared-nano');
   assert.equal(okBody.modelUsed, 'shared-nano');
-  assert.equal(requests[1].providerId, 'provider-beta');
-  assert.equal(requests[1].requiredProviderId, 'provider-beta');
+  assert.equal(requests[0].providerId, 'provider-beta');
+  assert.equal(requests[0].requiredProviderId, 'provider-beta');
 });

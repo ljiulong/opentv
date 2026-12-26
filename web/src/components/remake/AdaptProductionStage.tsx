@@ -38,13 +38,16 @@ import { inputImageNotice } from '../../i18n/content-policy';
 import { imagineArtFailure, formatUserError, adaptationMediaError, isContentSafetyError } from '../../utils/errorDisplay';
 import { videoOrders } from '../../i18n/video-orders';
 import { ProductionSettings, useProductionModels } from './ProductionSettings';
+import { isActiveCanvasJob, type ImageModelChoice } from './cast-portraits';
+import { usePendingStageImageSync } from './usePendingStageImageSync';
 import { isNodeDone, nodePrimaryAssetUrl, ShotOrderChoice, shotRecoveries, switchedOrderError, switchedShotOrder, type ShotRecovery } from './ShotOrderChoice';
 
 interface AdaptProductionStageProps {
   analysisId?: string;
   workflow: AdaptWorkflowResult;
   liveCast?: boolean;
-  onSettings: (next: AdaptProductionConfig, source?: 'init' | 'user') => void;
+  pendingImageChoice?: ImageModelChoice | null;
+  onSettings: (next: AdaptProductionConfig, source?: 'init' | 'user' | 'sync') => void;
   copiedBrief: boolean;
   onOpenCanvas: () => void;
   onOpenStoryboard: () => void;
@@ -109,7 +112,7 @@ function submissionError(err: unknown) {
 }
 
 export function AdaptProductionStage({
-  analysisId, workflow, liveCast = false,
+  analysisId, workflow, liveCast = false, pendingImageChoice,
   onSettings,
   copiedBrief,
   onOpenCanvas, onOpenStoryboard, onOpenDraft,
@@ -173,12 +176,7 @@ export function AdaptProductionStage({
         api.listJobs(workflow.projectId).catch(() => []),
       ]);
       const project = next.consistencyLock?.locked ? (await api.getProject(workflow.projectId)).project : undefined;
-      const activeJobs = jobs.filter(
-        (j) =>
-          j.projectId === workflow.projectId &&
-          (!j.canvasId || j.canvasId === workflow.canvasId) &&
-          (j.status === 'running' || j.status === 'queued'),
-      );
+      const activeJobs = jobs.filter((j) => isActiveCanvasJob(j, workflow.projectId, workflow.canvasId));
       const hasActiveJob = activeJobs.length > 0;
       if (mountedRef.current) {
         const starts = activeJobs.map(job => Date.parse(job.startedAt)).filter(Number.isFinite);
@@ -220,7 +218,7 @@ export function AdaptProductionStage({
   }, [workflow.projectId, workflow.canvasId, refreshCanvas]);
 
   const hasRunningNode = useMemo(
-    () => (canvas?.nodes ?? []).some((n) => n.data.status === 'running'),
+    () => (canvas?.nodes ?? []).some((n) => n.data.status === 'running' || n.data.status === 'queued'),
     [canvas],
   );
   const isGenerating = runningMode !== 'idle' || busyNodeId !== null || serverRunning || hasRunningNode;
@@ -285,6 +283,14 @@ export function AdaptProductionStage({
   }, [canvas]);
 
   const settings = readProduction(canvas?.nodes ?? []);
+  const displaySettings = usePendingStageImageSync({
+    canvas, settings, busy, cancelling, workflow, pendingImageChoice,
+    videoModels: catalog.videoModel, voiceoverLabel: shotNames[locale].voiceover, mountedRef,
+    onSyncStart: () => setSavingSettings(true), onSyncEnd: () => { if (mountedRef.current) setSavingSettings(false); },
+    onCanvasUpdated: (doc) => setCanvas(doc), onSynced: (prod) => onSettingsRef.current(prod, 'sync'),
+    onBusyDetected: () => { void refreshCanvas(); },
+    onError: (err) => pushToast(remakeErrorMessage(err, t.openFailed), 'error'),
+  });
   const direct = Boolean(settings.directVideo);
   const portraitRisk = editedPortraitRisk(settings.videoModel, liveCast, direct);
   const autoRisk = portraitRisk && settings.videoModelMode === 'auto';
@@ -679,12 +685,7 @@ export function AdaptProductionStage({
     setCancelling(true);
     try {
       const jobs = await api.listJobs(workflow.projectId);
-      const activeJobs = jobs.filter(
-        (j) =>
-          j.projectId === workflow.projectId &&
-          (!j.canvasId || j.canvasId === workflow.canvasId) &&
-          (j.status === 'running' || j.status === 'queued'),
-      );
+      const activeJobs = jobs.filter((j) => isActiveCanvasJob(j, workflow.projectId, workflow.canvasId));
       await Promise.all(activeJobs.map((j) => api.cancelJob(j.id, workflow.projectId).catch(() => undefined)));
     } finally {
       await refreshCanvas();
@@ -889,7 +890,7 @@ export function AdaptProductionStage({
           <div className="adp-row">
             {canvas && <ProductionSettings stage="prod" liveCast={liveCast}
               sceneDurations={workflow.shots.some(s => s.lines) ? workflow.shots.map(s => s.requestedDurationSec ?? s.durationSec) : undefined}
-              onOpenDraft={onOpenDraft} sourceLocked={!canSwitchSource} list={catalog} value={settings} busy={busy} excluded={denied}
+              onOpenDraft={onOpenDraft} sourceLocked={!canSwitchSource} list={catalog} value={displaySettings} busy={busy} excluded={denied}
               locked={audioModeLocked(canvas.nodes)} onChange={next => void changeSettings(next)} />}
             <Button type="button" variant="ghost" size="md" onClick={onOpenStoryboard}>
               分镜表
