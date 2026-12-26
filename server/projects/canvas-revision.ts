@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CanvasDocument } from '../../shared/types.ts';
+import { transientExecutionKeys } from '../workflows/node-status.ts';
 
 export const CANVAS_REVISION_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -32,6 +33,40 @@ export function computeCanvasRevision(
     consistencyLock: canvas.consistencyLock ?? null,
   });
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+export function computeStructuralCanvasRevision(
+  canvas: Pick<CanvasDocument, 'id' | 'projectId' | 'name' | 'nodes' | 'edges' | 'consistencyLock'>,
+  options?: { ignoreLayout?: boolean },
+): string {
+  const ignoreLayout = options?.ignoreLayout !== false;
+  return computeCanvasRevision({
+    id: canvas.id,
+    projectId: canvas.projectId,
+    name: canvas.name,
+    consistencyLock: canvas.consistencyLock,
+    edges: canvas.edges,
+    nodes: canvas.nodes.map((node) => {
+      const cleanedData: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node.data ?? {})) {
+        if (!transientExecutionKeys.has(k)) cleanedData[k] = v;
+      }
+      if (!ignoreLayout) {
+        return { ...node, data: cleanedData as CanvasDocument['nodes'][number]['data'] };
+      }
+      const rest: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node)) {
+        if (k !== 'position' && k !== 'width' && k !== 'height' && k !== 'data') rest[k] = v;
+      }
+      return {
+        ...rest,
+        id: node.id,
+        type: node.type,
+        position: { x: 0, y: 0 },
+        data: cleanedData as CanvasDocument['nodes'][number]['data'],
+      };
+    }),
+  });
 }
 
 export class CanvasRevisionConflictError extends Error {

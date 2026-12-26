@@ -35,6 +35,49 @@ export function knownMimeTypeFromPath(filePath: string): string | undefined {
   return KNOWN_PATH_MIMES[path.extname(filePath).toLowerCase()];
 }
 
+function readEbmlVint(bytes: Buffer, offset: number, maskMarker: boolean): { value: number; length: number } | undefined {
+  if (offset >= bytes.byteLength) return undefined;
+  const first = bytes[offset];
+  if (first === 0) return undefined;
+  const maxLength = maskMarker ? 8 : 4;
+  let length = 1;
+  let mask = 0x80;
+  while (length <= maxLength && (first & mask) === 0) {
+    length += 1;
+    mask >>= 1;
+  }
+  if (length > maxLength || offset + length > bytes.byteLength) return undefined;
+  let value = maskMarker ? first & (mask - 1) : first;
+  for (let i = 1; i < length; i++) value = (value * 256) + bytes[offset + i];
+  if (maskMarker && !Number.isSafeInteger(value)) return undefined;
+  return { value, length };
+}
+
+function sniffEbmlVideoMimeType(bytes: Buffer): 'video/x-matroska' | 'video/webm' {
+  const headerSize = readEbmlVint(bytes, 4, true);
+  if (headerSize) {
+    let offset = 4 + headerSize.length;
+    const end = Math.min(bytes.byteLength, offset + headerSize.value);
+    while (offset < end) {
+      const id = readEbmlVint(bytes, offset, false);
+      if (!id) break;
+      const size = readEbmlVint(bytes, offset + id.length, true);
+      if (!size) break;
+      const dataStart = offset + id.length + size.length;
+      const dataEnd = dataStart + size.value;
+      if (dataEnd > end) break;
+      if (id.value === 0x4282) {
+        const docType = bytes.subarray(dataStart, dataEnd).toString('ascii').replace(/\0+$/, '').toLowerCase();
+        if (docType === 'matroska') return 'video/x-matroska';
+        if (docType === 'webm') return 'video/webm';
+      }
+      offset = dataEnd;
+    }
+  }
+  const fallback = bytes.subarray(0, Math.min(bytes.byteLength, 4096));
+  return fallback.includes(Buffer.from('matroska')) ? 'video/x-matroska' : 'video/webm';
+}
+
 export function sniffBufferMimeType(bytes: Buffer, modality: 'image' | 'video' | 'audio'): string | undefined {
   if (bytes.byteLength < 12) return undefined;
   const head4 = bytes.subarray(0, 4).toString('ascii');
@@ -64,8 +107,7 @@ export function sniffBufferMimeType(bytes: Buffer, modality: 'image' | 'video' |
     return 'video/mp4';
   }
   if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
-    const header = bytes.subarray(0, Math.min(bytes.byteLength, 64));
-    return header.includes(Buffer.from('matroska')) ? 'video/x-matroska' : 'video/webm';
+    return sniffEbmlVideoMimeType(bytes);
   }
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';

@@ -12,6 +12,7 @@ import { MissingProviderCredentialsError } from '../providers/errors.ts';
 import { LinkError } from '../providers/link.ts';
 import { emitEvent } from '../events.ts';
 import type { ProviderGatewayLike } from '../workflows/executor.ts';
+import { computeStructuralCanvasRevision } from './canvas-revision.ts';
 import { CanvasRevisionConflictError, type ProjectStore, readJsonFile, writeJsonAtomic } from './store.ts';
 
 const CAST_VOICES = ['Zephyr', 'Puck', 'Kore', 'Fenrir'] as const;
@@ -168,6 +169,8 @@ export async function extractProjectEntities(
   if (opts.createMaterialPresets && !hasLibrary) throw new Error('Material library not found');
   const targetCanvasId = opts.canvasId ?? project.activeCanvasId;
   let canvas = await store.getCanvas(project.id, targetCanvasId).catch(() => undefined);
+  const initialStructural = canvas ? computeStructuralCanvasRevision(canvas) : undefined;
+  let saveRevision = opts.expectedRevision;
 
   if (opts.expectedRevision && canvas?.revision !== opts.expectedRevision) {
     throw new CanvasRevisionConflictError(opts.expectedRevision, canvas?.revision ?? '');
@@ -178,6 +181,20 @@ export async function extractProjectEntities(
     if (fresh.revision !== opts.expectedRevision) {
       throw new CanvasRevisionConflictError(opts.expectedRevision, fresh.revision ?? '');
     }
+  };
+  const reconcileSaveRevision = async () => {
+    if (!saveRevision) return;
+    const fresh = await store.getCanvas(project.id, targetCanvasId);
+    if (fresh.revision === saveRevision) {
+      canvas = fresh;
+      return;
+    }
+    if (initialStructural && computeStructuralCanvasRevision(fresh) === initialStructural) {
+      canvas = fresh;
+      saveRevision = fresh.revision;
+      return;
+    }
+    throw new CanvasRevisionConflictError(saveRevision, fresh.revision ?? '');
   };
   let sourceText = (opts.text ?? '').trim();
   if (!sourceText && canvas) {
@@ -251,7 +268,7 @@ ${sourceText}
     extracted = deterministicFallbackEntities(sourceText);
   }
 
-  await checkRevision();
+  await reconcileSaveRevision();
   // Merge with existing entities by name (preserving existing refAssetPath / refNodeId if present)
   const merged = [...(project.entities ?? [])];
   for (const ent of extracted) {
@@ -310,10 +327,21 @@ ${sourceText}
     }
 
     if (newNodes.length > 0) {
-      opts.signal?.throwIfAborted();
-      canvas = await store.updateCanvas(project.id, canvas.id, {
-        nodes: [...canvas.nodes, ...newNodes],
-      }, { expectedRevision: opts.expectedRevision });
+      for (let attempt = 0; ; attempt++) {
+        opts.signal?.throwIfAborted();
+        try {
+          canvas = await store.updateCanvas(project.id, canvas.id, {
+            nodes: [...canvas.nodes, ...newNodes],
+          }, { expectedRevision: saveRevision });
+          break;
+        } catch (err) {
+          if (attempt < 2 && saveRevision && err instanceof CanvasRevisionConflictError) {
+            await reconcileSaveRevision();
+            continue;
+          }
+          throw err;
+        }
+      }
       emitEvent({
         type: 'canvas:updated',
         projectId: project.id,

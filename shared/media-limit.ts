@@ -36,7 +36,7 @@ export const UPSTREAM_PROXY_RESET_RE =
 export function isTechnicalTransportDetail(text: string | undefined): boolean {
   return Boolean(text) && (
     UPSTREAM_PROXY_RESET_RE.test(text!) ||
-    /\b(?:ECONN\w+|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR_\w+)\b|https?:\/\/|^[ \t]*at[ \t]+/m.test(text!)
+    /\b(?:ECONN\w+|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR_\w+)\b|\b(?:GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?:\/\/|https?:\/\/[^\s]*[?@#]|^[ \t]*at[ \t]+/m.test(text!)
   );
 }
 

@@ -780,10 +780,30 @@ describe('OpenDesign AMR media model contracts & wire parameter mapping', () => 
     assert.equal(detectBufferMimeType(Buffer.from('RIFF\x00\x00\x00\x00WAVE', 'latin1'), 'audio'), 'audio/wav');
     assert.equal(detectBufferMimeType(Buffer.from('OggS\x00\x00\x00\x00\x00\x00\x00\x00', 'latin1'), 'video'), 'video/ogg');
     assert.equal(detectBufferMimeType(Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]), Buffer.from('matroska')]), 'video'), 'video/x-matroska');
+    assert.equal(detectBufferMimeType(Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(128), Buffer.from('matroska')]), 'video'), 'video/x-matroska');
+    assert.equal(
+      detectBufferMimeType(Buffer.from('1a45dfa3a94286810142f7810142f2810442f38108ec847765626d4282886d6174726f736b614287810442858102', 'hex'), 'video'),
+      'video/x-matroska',
+    );
+    assert.equal(
+      detectBufferMimeType(Buffer.from('1a45dfa301000000000000294286810142f7810142f2810442f381084282847765626d4287810442858102ec886d6174726f736b61', 'hex'), 'video'),
+      'video/webm',
+    );
     assert.equal(detectBufferMimeType(Buffer.from('\x00\x00\x00\x18ftypisom\x00\x00\x00\x00', 'latin1'), 'video'), 'video/mp4');
     assert.equal(sniffBufferMimeType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]), 'image'), 'image/png');
     assert.equal(sniffBufferMimeType(Buffer.from([0xff, 0xf1, 0x50, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]), 'audio'), 'audio/aac');
     assert.equal(sniffBufferMimeType(Buffer.from('plain text payload'), 'image'), undefined);
     assert.equal(isTechnicalTransportDetail('\n'.repeat(20_000)), false);
+    assert.equal(isTechnicalTransportDetail('Model temporarily unavailable; see https://status.example.com'), false);
+    assert.equal(isTechnicalTransportDetail('GET https://cdn.example/a?X-Amz-Signature=secret failed'), true);
+    assert.equal(isTechnicalTransportDetail('Failed to fetch https://cdn.example/video#access_token=secret'), true);
+    assert.equal(
+      new OpenDesignMediaError('video', 503, 'GET https://cdn.example/a?X-Amz-Signature=secret failed').message,
+      'OpenDesign video submit HTTP 503: service_busy',
+    );
+    assert.equal(
+      new OpenDesignMediaError('video', 503, 'Model temporarily unavailable; see https://status.example.com').message,
+      'OpenDesign video submit HTTP 503: Model temporarily unavailable; see https://status.example.com',
+    );
   });
 });
