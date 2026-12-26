@@ -338,7 +338,7 @@ export function AdaptProductionStage({
         saveCanvas: (doc) => api.saveCanvas(workflow.projectId, doc),
       });
       if (!res) return;
-      onSettingsRef.current(res.applied, 'user', res.meta);
+      onSettingsRef.current(res.applied, 'user', { ...res.meta, mounted: mountedRef.current });
       if (mountedRef.current) { setStageError(null); setCanvas(res.saved); }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '保存设置失败，请重试。', 'error');

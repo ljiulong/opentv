@@ -19,6 +19,7 @@ export function pendingDraftImageChoice(
 export interface StageSettingsUpdateMeta {
   imageChanged?: boolean;
   imageVersion?: number;
+  mounted?: boolean;
 }
 
 export function hasPendingImageModelChange(
@@ -252,7 +253,9 @@ export function applyStageSettingsUpdate(params: {
   currentSaved: (scope: string | null) => AdaptDraft | null;
   currentImageVersion?: (scope: string | null) => number;
   enqueueBackground: (draft: AdaptDraft) => void;
-  setPreferences: (next: AdaptProductionConfig) => void;
+  setPreferences: (
+    next: AdaptProductionConfig | ((prev: AdaptProductionConfig | null) => AdaptProductionConfig | null),
+  ) => void;
   updateWorkflow: (updater: (prev: AdaptWorkflowResult | null) => AdaptWorkflowResult | null) => void;
   mutateDraft: (updater: (prev: AdaptDraft) => AdaptDraft) => void;
 }) {
@@ -267,6 +270,20 @@ export function applyStageSettingsUpdate(params: {
         (bgBase.imageModel !== next.imageModel || bgBase.imageProviderId !== next.imageProviderId)) {
       params.enqueueBackground({ ...bgBase, imageModel: next.imageModel, imageProviderId: next.imageProviderId });
     }
+    return;
+  }
+  if (meta?.mounted === false) {
+    if (!allowImageUpdate) return;
+    params.setPreferences((prev) => (
+      prev ? { ...prev, imageModel: next.imageModel, imageProviderId: next.imageProviderId } : prev
+    ));
+    params.updateWorkflow((w) => (
+      w ? { ...w, imageModel: next.imageModel, imageProviderId: next.imageProviderId } : w
+    ));
+    params.mutateDraft((prev) => (
+      prev.imageModel === next.imageModel && prev.imageProviderId === next.imageProviderId
+        ? prev : { ...prev, imageModel: next.imageModel, imageProviderId: next.imageProviderId }
+    ));
     return;
   }
   const reconciled = reconcileStageSettings(next, source, liveDraft, !allowImageUpdate);

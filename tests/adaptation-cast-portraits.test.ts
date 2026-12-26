@@ -10,7 +10,7 @@ import {
   type PortraitQueueScope,
 } from '../web/src/components/remake/cast-portraits.ts';
 import {
-  applyStageSettingsUpdate, mergeStageSettingsToWorkflow, pendingDraftImageChoice,
+  applyStageSettingsUpdate, buildWorkflowRequest, mergeStageSettingsToWorkflow, pendingDraftImageChoice,
   pendingImageSyncKey, reconcileStageSettings, resolveDisplayedStageSettings,
   resolveSessionPreferences, saveStageProductionSettings, syncDraftAfterBuild,
   syncPendingImageChoiceToCanvas,
@@ -652,7 +652,7 @@ test('pending casting image model survives Step 3 init during production and app
     source: 'init',
     currentSaved: () => draft,
     enqueueBackground: () => { throw new Error('unexpected background save'); },
-    setPreferences: (p) => { prefs = p; },
+    setPreferences: (p) => { prefs = typeof p === 'function' ? (p(prefs) ?? prefs) : p; },
     updateWorkflow: (u) => { liveWf = u(liveWf); },
     mutateDraft: () => { draftMutated = true; },
   });
@@ -702,7 +702,7 @@ test('pending casting image model survives Step 3 init during production and app
     next: idleRes.production, source: 'sync',
     currentSaved: () => draft,
     enqueueBackground: () => { throw new Error('unexpected background save'); },
-    setPreferences: (p) => { prefs = p; },
+    setPreferences: (p) => { prefs = typeof p === 'function' ? (p(prefs) ?? prefs) : p; },
     updateWorkflow: (u) => { liveWf = u(liveWf); },
     mutateDraft: () => { draftMutated = true; },
   });
@@ -866,7 +866,7 @@ test('opening an older run without explicit draft.imageModel preserves saved can
     next: readProduction(savedCanvas.nodes), source: 'init',
     currentSaved: () => olderDraft,
     enqueueBackground: () => { throw new Error('unexpected background save'); },
-    setPreferences: (p) => { prefs = p; },
+    setPreferences: (p) => { prefs = typeof p === 'function' ? (p(prefs) ?? prefs) : p; },
     updateWorkflow: (u) => { liveWf = u(liveWf); },
     mutateDraft: () => { mutated = true; },
   });
@@ -913,7 +913,7 @@ test('delayed Step 3 settings saves cannot overwrite a newer casting image choic
     next: subtitleRes.applied, source: 'user', meta: subtitleRes.meta,
     currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
     enqueueBackground: () => { throw new Error('unexpected background save'); },
-    setPreferences: (p) => { prefs = p; }, updateWorkflow: (u) => { liveWf = u(liveWf); },
+    setPreferences: (p) => { prefs = typeof p === 'function' ? (p(prefs) ?? prefs) : p; }, updateWorkflow: (u) => { liveWf = u(liveWf); },
     mutateDraft: () => { draftMutated = true; },
   });
   assert.equal(prefs.imageProviderId, 'prov-new');
@@ -995,7 +995,7 @@ test('delayed Step 3 settings saves cannot overwrite a newer casting image choic
     next: lateImgRes.applied, source: 'user', meta: lateImgRes.meta,
     currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
     enqueueBackground: () => { throw new Error('unexpected background save'); },
-    setPreferences: (p) => { prefs = p; }, updateWorkflow: (u) => { liveWf = u(liveWf); },
+    setPreferences: (p) => { prefs = typeof p === 'function' ? (p(prefs) ?? prefs) : p; }, updateWorkflow: (u) => { liveWf = u(liveWf); },
     mutateDraft: () => { draftMutated = true; },
   });
   assert.equal(prefs.imageModel, 'img-cast-2');
@@ -1042,5 +1042,97 @@ test('delayed Step 3 settings saves cannot overwrite a newer casting image choic
   assert.equal(queue.current('a1::r1')?.imageModel, 'img-final');
   await queue.flushDraftSave({ scope: 'a1::r1' });
   assert.equal(savedDrafts.at(-1)?.imageModel, 'img-final');
+  queue.dispose();
+});
+
+test('delayed unmounted Step 3 subtitle or image saves preserve newer Step 2 video, audio, and autoRetake build choices', async () => {
+  const baseProd: AdaptProductionConfig = {
+    imageProviderId: 'prov-old', imageModel: 'img-old',
+    videoModel: STAGE_VIDEO_MODEL.id, audioModel: 'opendesign:byteplus-tts-2',
+    audioSyncMode: 'tts', burnSubtitles: false, autoFilmReview: true, autoRetake: true,
+  };
+  const draft = makeDraft('a1', 'r1', { imageProviderId: 'prov-old', imageModel: 'img-old' });
+  const wf = makeStageWorkflow(draft, baseProd);
+
+  for (const trial of [
+    { label: 'videoModel', patch: { videoModel: 'opendesign:kling-3' } },
+    { label: 'audioModel', patch: { audioModel: 'opendesign:minimax-tts-2' } },
+    { label: 'autoRetake', patch: { autoRetake: false } },
+  ] as const) {
+    const queue = createDraftSaveQueue<AdaptDraft>({ debounceMs: 5, save: async (_aid, d) => d });
+    queue.adopt(draft);
+    const saveGate = Promise.withResolvers<CanvasDocument>();
+    const pendingSubSave = saveStageProductionSettings({
+      next: { ...baseProd, burnSubtitles: true }, displayed: baseProd, workflow: wf,
+      videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+      getImageVersion: () => queue.imageVersion('a1::r1'),
+      getCanvas: async () => makeStageCanvas({ id: 'cv-s3', ...baseProd }),
+      saveCanvas: () => saveGate.promise,
+    });
+    await Promise.resolve();
+
+    // Creator leaves Step 3 (unmounts AdaptProductionStage) and updates production settings in Step 2.
+    let prefs: AdaptProductionConfig | null = { ...baseProd, ...trial.patch };
+    let liveWf: AdaptWorkflowResult | null = wf;
+    let draftMutated = false;
+
+    saveGate.resolve(makeStageCanvas({ id: 'cv-s3', ...baseProd, burnSubtitles: true }));
+    const res = await pendingSubSave;
+    assert.ok(res, trial.label);
+    applyStageSettingsUpdate({
+      stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft: draft,
+      next: res.applied, source: 'user', meta: { ...res.meta, mounted: false },
+      currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+      enqueueBackground: () => { throw new Error('unexpected background save'); },
+      setPreferences: (next) => { prefs = typeof next === 'function' ? next(prefs) : next; },
+      updateWorkflow: (u) => { liveWf = u(liveWf); },
+      mutateDraft: () => { draftMutated = true; },
+    });
+
+    assert.equal(draftMutated, false, trial.label);
+    assert.equal(liveWf?.autoRetake, true, trial.label);
+    const req = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft, production: prefs! });
+    if (trial.label === 'videoModel') assert.equal(req.videoModel, 'opendesign:kling-3');
+    if (trial.label === 'audioModel') assert.equal(req.audioModel, 'opendesign:minimax-tts-2');
+    if (trial.label === 'autoRetake') assert.equal(req.autoRetake, false);
+    queue.dispose();
+  }
+
+  // An unsuperseded unmounted Step 3 image-model save still syncs imageModel/imageProviderId without reverting Step 2 video/audio/autoRetake.
+  const queue = createDraftSaveQueue<AdaptDraft>({ debounceMs: 5, save: async (_aid, d) => d });
+  queue.adopt(draft);
+  const imgGate = Promise.withResolvers<CanvasDocument>();
+  const pendingImgSave = saveStageProductionSettings({
+    next: { ...baseProd, imageProviderId: 'prov-s3', imageModel: 'img-s3' }, displayed: baseProd, workflow: wf,
+    videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+    getImageVersion: () => queue.imageVersion('a1::r1'),
+    getCanvas: async () => makeStageCanvas({ id: 'cv-s3', ...baseProd }),
+    saveCanvas: () => imgGate.promise,
+  });
+  await Promise.resolve();
+  let prefs: AdaptProductionConfig | null = {
+    ...baseProd, videoModel: 'opendesign:kling-3', audioModel: 'opendesign:minimax-tts-2', autoRetake: false,
+  };
+  let liveDraft = draft;
+  let liveWf: AdaptWorkflowResult | null = wf;
+  imgGate.resolve(makeStageCanvas({ id: 'cv-s3', ...baseProd, imageProviderId: 'prov-s3', imageModel: 'img-s3' }));
+  const imgRes = await pendingImgSave;
+  assert.ok(imgRes);
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: draft, liveDraft,
+    next: imgRes.applied, source: 'user', meta: { ...imgRes.meta, mounted: false },
+    currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+    enqueueBackground: () => { throw new Error('unexpected background save'); },
+    setPreferences: (next) => { prefs = typeof next === 'function' ? next(prefs) : next; },
+    updateWorkflow: (u) => { liveWf = u(liveWf); },
+    mutateDraft: (u) => { liveDraft = u(liveDraft); },
+  });
+  const req = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft: liveDraft, production: prefs! });
+  assert.equal(req.imageProviderId, 'prov-s3');
+  assert.equal(req.imageModel, 'img-s3');
+  assert.equal(req.videoModel, 'opendesign:kling-3');
+  assert.equal(req.audioModel, 'opendesign:minimax-tts-2');
+  assert.equal(req.autoRetake, false);
+  assert.equal(liveWf?.imageModel, 'img-s3');
   queue.dispose();
 });
