@@ -144,11 +144,14 @@ export class PendingTurnStarts {
     const entry: PendingStartEntry = { requestId, controller, done: done.promise };
     let gate: PromiseWithResolvers<void> | undefined;
     try {
-      if (starting.has(startingKey)) {
+      const checkCancelHold = () => {
         if (requestId && (funding.consumeCancelHold(waitKey, requestId)
           || (startingKey !== waitKey && funding.consumeCancelHold(startingKey, requestId)))) {
           throw onStoppedError();
         }
+      };
+      checkCancelHold();
+      if (starting.has(startingKey)) {
         this.addEntry(this.waiting, waitKey, entry);
         try {
           while (starting.has(startingKey)) {
@@ -165,6 +168,7 @@ export class PendingTurnStarts {
         } finally {
           this.removeEntry(this.waiting, waitKey, entry);
         }
+        checkCancelHold();
       }
       beforeAcquire();
       gate = Promise.withResolvers<void>();
@@ -549,12 +553,15 @@ export async function stopAgentSession(
         }
         const current = host.activeRuns.get(key);
         if (current?.projectId === projectId && current.requestId === normalizedRequestId) break;
-        if (cancelledPending) {
-          const snapshot = await host.getMutableSession(projectId, id);
-          if (!snapshot?.queuedMessages?.some(q => q.requestId === normalizedRequestId)) {
-            resumeSnap = snapshot;
-            return snapshot;
+        const candidate = await host.getMutableSession(projectId, id);
+        if (!candidate?.queuedMessages?.some(q => q.requestId === normalizedRequestId)) {
+          if (cancelledPending) {
+            resumeSnap = candidate;
+            return candidate;
           }
+          const promoted = host.activeRuns.get(key);
+          if (!promoted || promoted.projectId !== projectId || promoted.requestId !== normalizedRequestId) return null;
+          break;
         }
         let removedSession: AgentSession | null = null;
         try {

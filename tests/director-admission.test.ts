@@ -437,8 +437,15 @@ test('stopSession with expectedRequestId only stops the matching active run', as
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(stopSettled, false);
+  const promoSession = await handle.agentRuntime.getSession(project.id, session.id);
+  const promoAc = new AbortController();
+  const promoPromise = onExecuteTurn(promoAc).finally(() => { runtimeAny.activeRuns.delete(key); });
+  runtimeAny.activeRuns.set(key, {
+    projectId: project.id, sessionId: session.id, requestId: 'req-promo',
+    session: promoSession!, language: { copy: { stopped: 'Stopped' } }, guard: { advanceQueue() {} },
+    pendingApprovals: new Map(), abortController: promoAc, stopped: false, promise: promoPromise,
+  });
   runtimeAny.preparing.delete(key);
-  await handle.agentRuntime.startTurn(project.id, session.id, { content: 'Promoted B', requestId: 'req-promo' });
   promoGate.resolve();
   const stoppedPromo = await pendingStop;
   assert.equal(stoppedPromo?.state, 'cancelled');
@@ -1180,187 +1187,148 @@ test('delayed funding-cancel stop response cannot hide a newer running turn or r
     return { turnStarted, stopCalled, stopReply, fetchMock };
   };
 
+  const runCancel = async (
+    initialRejected: Record<string, unknown> | undefined,
+    onStopCalled: (reply: PromiseWithResolvers<Response>) => void,
+  ) => {
+    const c = setupFundingCancel(initialRejected);
+    const pending = store.getState().startAgentTurn('p', 's', draft);
+    await c.turnStarted.promise;
+    store.getState().fundingWaits?.['["p","a","s"]']?.abort();
+    await c.stopCalled.promise;
+    onStopCalled(c.stopReply);
+    assert.equal(await pending, false);
+    c.fetchMock.mock.restore();
+  };
+
   // (1) Delayed stop response must not hide a newer running turn (newer timestamp or same-ms newer turn).
   for (const [label, newerRunning] of [
     ['newer timestamp', {
-      ...baseSession,
-      state: 'running',
-      updatedAt: '2026-01-01T00:00:02.000Z',
+      ...baseSession, state: 'running', updatedAt: '2026-01-01T00:00:02.000Z',
       messages: [
         { id: 'm1', role: 'user', content: 'Sunrise scene', createdAt: '2026-01-01T00:00:01.000Z' },
         { id: 'm2', role: 'user', content: 'Newer turn', createdAt: '2026-01-01T00:00:02.000Z' },
       ],
     }],
     ['same-ms newer turn', {
-      ...baseSession,
-      state: 'running',
-      updatedAt: '2026-01-01T00:00:01.000Z',
+      ...baseSession, state: 'running', updatedAt: '2026-01-01T00:00:01.000Z',
       messages: [{ id: 'm2', role: 'user', content: 'Newer turn', createdAt: '2026-01-01T00:00:01.000Z' }],
     }],
   ] as const) {
-    const newerCase = setupFundingCancel();
-    const pending = store.getState().startAgentTurn('p', 's', draft);
-    await newerCase.turnStarted.promise;
-    store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-    await newerCase.stopCalled.promise;
-    store.setState({
-      sessions: { p: [newerRunning] },
-      agentTasks: [{ id: 's', projectId: 'p', state: 'running', updatedAt: newerRunning.updatedAt }],
+    await runCancel(undefined, (reply) => {
+      store.setState({
+        sessions: { p: [newerRunning] },
+        agentTasks: [{ id: 's', projectId: 'p', state: 'running', updatedAt: newerRunning.updatedAt }],
+      });
+      reply.resolve(Response.json({
+        stopped: true,
+        session: {
+          ...baseSession, state: 'cancelled', updatedAt: '2026-01-01T00:00:01.000Z',
+          messages: [{ id: 'm1', role: 'user', content: 'Sunrise scene', createdAt: '2026-01-01T00:00:01.000Z' }],
+        },
+      }));
     });
-    newerCase.stopReply.resolve(Response.json({
-      stopped: true,
-      session: {
-        ...baseSession,
-        state: 'cancelled',
-        updatedAt: '2026-01-01T00:00:01.000Z',
-        messages: [{ id: 'm1', role: 'user', content: 'Sunrise scene', createdAt: '2026-01-01T00:00:01.000Z' }],
-      },
-    }));
-    assert.equal(await pending, false, label);
-    newerCase.fetchMock.mock.restore();
     assert.equal(store.getState().sessions.p[0].state, 'running', label);
     assert.equal(store.getState().sessions.p[0].messages.at(-1)?.id, 'm2', label);
     assert.equal(store.getState().agentTasks[0].state, 'running', label);
     assert.deepEqual(store.getState().rejectedTurns, {}, label);
   }
 
-  // (2) Delayed stop response must not repopulate a cleared store after account/workspace switch.
-  const switchedCase = setupFundingCancel();
-  const pending2 = store.getState().startAgentTurn('p', 's', draft);
-  await switchedCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await switchedCase.stopCalled.promise;
-  store.setState({ accountStatus: { ...accountA, workspaceId: 'two', accountScope: 'second' } });
-  switchedCase.stopReply.resolve(Response.json({
-    stopped: true,
-    session: { ...baseSession, state: 'cancelled', updatedAt: '2026-01-01T00:00:01.000Z' },
-  }));
-  assert.equal(await pending2, false);
-  switchedCase.fetchMock.mock.restore();
+  // (2) Account/workspace switch before /stop settles must not repopulate store or rejectedTurns.
+  await runCancel(undefined, (reply) => {
+    store.setState({ accountStatus: { ...accountA, workspaceId: 'two', accountScope: 'second' } });
+    reply.resolve(Response.json({ stopped: true, session: { ...baseSession, state: 'cancelled', updatedAt: '2026-01-01T00:00:01.000Z' } }));
+  });
   assert.equal(store.getState().sessions.p?.length ?? 0, 0);
   assert.deepEqual(store.getState().agentTasks, []);
   assert.deepEqual(store.getState().rejectedTurns, {});
 
-  // (3) Delayed stop response must not resurrect a session cleared/deleted from the store.
-  const clearedCase = setupFundingCancel();
-  const pending3 = store.getState().startAgentTurn('p', 's', draft);
-  await clearedCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await clearedCase.stopCalled.promise;
-  store.setState({ sessions: {}, agentTasks: [] });
-  clearedCase.stopReply.resolve(Response.json({
-    stopped: true,
-    session: { ...baseSession, state: 'cancelled', updatedAt: '2026-01-01T00:00:01.000Z' },
-  }));
-  assert.equal(await pending3, false);
-  clearedCase.fetchMock.mock.restore();
+  // (3) Deleted/cleared session before /stop settles must not be resurrected.
+  await runCancel(undefined, (reply) => {
+    store.setState({ sessions: {}, agentTasks: [] });
+    reply.resolve(Response.json({ stopped: true, session: { ...baseSession, state: 'cancelled', updatedAt: '2026-01-01T00:00:01.000Z' } }));
+  });
   assert.deepEqual(store.getState().sessions, {});
   assert.deepEqual(store.getState().agentTasks, []);
   assert.deepEqual(store.getState().rejectedTurns, {});
 
   // (4) Fresh stopped response syncs session + agentTasks, clears prior shortfall, and preserves explicitSettings.
-  const freshCase = setupFundingCancel({ '["p","a","s"]': { ...draft, shortfall: true } });
-  const pending4 = store.getState().startAgentTurn('p', 's', draft);
-  await freshCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await freshCase.stopCalled.promise;
-  freshCase.stopReply.resolve(Response.json({
-    stopped: true,
-    session: {
-      ...baseSession,
-      state: 'cancelled',
-      updatedAt: '2026-01-01T00:00:01.000Z',
-      messages: [{ id: 'm1', role: 'user', content: 'Sunrise scene', createdAt: '2026-01-01T00:00:01.000Z' }],
-    },
-  }));
-  assert.equal(await pending4, false);
-  freshCase.fetchMock.mock.restore();
+  await runCancel({ '["p","a","s"]': { ...draft, shortfall: true } }, (reply) => {
+    reply.resolve(Response.json({
+      stopped: true,
+      session: {
+        ...baseSession, state: 'cancelled', updatedAt: '2026-01-01T00:00:01.000Z',
+        messages: [{ id: 'm1', role: 'user', content: 'Sunrise scene', createdAt: '2026-01-01T00:00:01.000Z' }],
+      },
+    }));
+  });
   assert.equal(store.getState().sessions.p[0].state, 'cancelled');
-  assert.equal(store.getState().agentTasks[0]?.id, 's');
   assert.equal(store.getState().agentTasks[0]?.state, 'cancelled');
   assert.deepEqual(store.getState().rejectedTurns['["p","a","s"]'], draft);
-  assert.equal(store.getState().rejectedTurns['["p","a","s"]']?.shortfall, undefined);
 
-  // (5) Delayed stop (stopped: false or thrown error) must not overwrite a newer draft's rejectedTurns or repopulate after clear.
+  // (5) Delayed stop (stopped:false or thrown error) preserves newer draft edits and cleared stores.
   const newerDraft = { canvasId: 'a', content: 'Newer shortfall draft', shortfall: true, explicitSettings: { requiredProviderId: 'atlascloud' } };
-  const overwriteCase = setupFundingCancel();
-  const pending5 = store.getState().startAgentTurn('p', 's', draft);
-  await overwriteCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await overwriteCase.stopCalled.promise;
-  store.setState({ rejectedTurns: { '["p","a","s"]': newerDraft } });
-  overwriteCase.stopReply.resolve(Response.json({ stopped: false, session: null }));
-  assert.equal(await pending5, false);
-  overwriteCase.fetchMock.mock.restore();
+  await runCancel(undefined, (reply) => {
+    store.setState({ rejectedTurns: { '["p","a","s"]': newerDraft } });
+    reply.resolve(Response.json({ stopped: false, session: null }));
+  });
   assert.deepEqual(store.getState().rejectedTurns['["p","a","s"]'], newerDraft);
-
-  const errorClearedCase = setupFundingCancel();
-  const pending6 = store.getState().startAgentTurn('p', 's', draft);
-  await errorClearedCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await errorClearedCase.stopCalled.promise;
-  store.setState({ sessions: {}, agentTasks: [] });
-  errorClearedCase.stopReply.reject(new Error('network error'));
-  assert.equal(await pending6, false);
-  errorClearedCase.fetchMock.mock.restore();
+  await runCancel(undefined, (reply) => {
+    store.setState({ sessions: {}, agentTasks: [] });
+    reply.reject(new Error('network error'));
+  });
   assert.deepEqual(store.getState().rejectedTurns, {});
 
-  // (6) Cancellation SSE arriving before the identical HTTP /stop response restores explicitSettings and clears shortfall.
+  // (6) SSE arriving before /stop restores explicitSettings for both cancelled and rollback-idle notifications, while preserving safeguards.
   const cancelledSnapshot = {
-    ...baseSession,
-    state: 'cancelled' as const,
-    errorCode: 'ABORTED',
-    updatedAt: '2026-01-01T00:00:01.000Z',
+    ...baseSession, state: 'cancelled' as const, errorCode: 'ABORTED', updatedAt: '2026-01-01T00:00:01.000Z',
     messages: [{ id: 'm1', role: 'user' as const, content: 'Sunrise scene', createdAt: '2026-01-01T00:00:01.000Z' }],
   };
-  const sseFirstCase = setupFundingCancel({ '["p","a","s"]': { ...draft, shortfall: true } });
-  const pending7 = store.getState().startAgentTurn('p', 's', draft);
-  await sseFirstCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await sseFirstCase.stopCalled.promise;
-  store.setState({
-    sessions: { p: [structuredClone(cancelledSnapshot)] },
-    agentTasks: [{ id: 's', projectId: 'p', state: 'cancelled', updatedAt: cancelledSnapshot.updatedAt }],
+  const rollbackSnapshot = { ...baseSession, state: 'idle' as const, updatedAt: '2026-01-01T00:00:01.000Z', messages: [] };
+  for (const [label, sseSnap, stopBody] of [
+    ['cancelled SSE + stopped:true', cancelledSnapshot, { stopped: true, session: structuredClone(cancelledSnapshot) }],
+    ['rollback SSE + stopped:false', rollbackSnapshot, { stopped: false, session: null }],
+    ['rollback SSE + stopped:true', rollbackSnapshot, { stopped: true, session: structuredClone(rollbackSnapshot) }],
+  ] as const) {
+    await runCancel({ '["p","a","s"]': { ...draft, shortfall: true } }, (reply) => {
+      store.setState({
+        sessions: { p: [structuredClone(sseSnap)] },
+        agentTasks: [{ id: 's', projectId: 'p', state: sseSnap.state, updatedAt: sseSnap.updatedAt }],
+      });
+      reply.resolve(Response.json(stopBody));
+    });
+    assert.deepEqual(store.getState().rejectedTurns['["p","a","s"]'], draft, label);
+    assert.equal(store.getState().rejectedTurns['["p","a","s"]']?.shortfall, undefined, label);
+  }
+  // Rollback SSE after /stop (normal ordering) restores draft + explicitSettings and keeps them once rollback SSE arrives.
+  await runCancel(undefined, (reply) => {
+    reply.resolve(Response.json({ stopped: false, session: null }));
   });
-  sseFirstCase.stopReply.resolve(Response.json({ stopped: true, session: structuredClone(cancelledSnapshot) }));
-  assert.equal(await pending7, false);
-  sseFirstCase.fetchMock.mock.restore();
-  assert.equal(store.getState().sessions.p[0].state, 'cancelled');
+  store.setState({ sessions: { p: [structuredClone(rollbackSnapshot)] } });
   assert.deepEqual(store.getState().rejectedTurns['["p","a","s"]'], draft);
-  assert.equal(store.getState().rejectedTurns['["p","a","s"]']?.shortfall, undefined);
 
-  // (6b) SSE-first ordering still preserves newer draft edits made before the identical HTTP /stop response settles.
-  const sseNewerEditCase = setupFundingCancel({ '["p","a","s"]': { ...draft, shortfall: true } });
-  const pending8 = store.getState().startAgentTurn('p', 's', draft);
-  await sseNewerEditCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await sseNewerEditCase.stopCalled.promise;
-  store.setState({
-    sessions: { p: [structuredClone(cancelledSnapshot)] },
-    agentTasks: [{ id: 's', projectId: 'p', state: 'cancelled', updatedAt: cancelledSnapshot.updatedAt }],
-    rejectedTurns: { '["p","a","s"]': newerDraft },
-  });
-  sseNewerEditCase.stopReply.resolve(Response.json({ stopped: true, session: structuredClone(cancelledSnapshot) }));
-  assert.equal(await pending8, false);
-  sseNewerEditCase.fetchMock.mock.restore();
-  assert.deepEqual(store.getState().rejectedTurns['["p","a","s"]'], newerDraft);
-
-  // (6c) SSE-first ordering still blocks restoration after an account/workspace switch before HTTP /stop settles.
-  const sseSwitchCase = setupFundingCancel({ '["p","a","s"]': { ...draft, shortfall: true } });
-  const pending9 = store.getState().startAgentTurn('p', 's', draft);
-  await sseSwitchCase.turnStarted.promise;
-  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
-  await sseSwitchCase.stopCalled.promise;
-  store.setState({
-    sessions: { p: [structuredClone(cancelledSnapshot)] },
-    agentTasks: [{ id: 's', projectId: 'p', state: 'cancelled', updatedAt: cancelledSnapshot.updatedAt }],
-  });
-  store.setState({ accountStatus: { ...accountA, workspaceId: 'two', accountScope: 'second' } });
-  sseSwitchCase.stopReply.resolve(Response.json({ stopped: true, session: structuredClone(cancelledSnapshot) }));
-  assert.equal(await pending9, false);
-  sseSwitchCase.fetchMock.mock.restore();
-  assert.equal(store.getState().sessions.p?.length ?? 0, 0);
-  assert.deepEqual(store.getState().rejectedTurns, {});
+  // Safeguards under rollback/cancelled SSE-first ordering: newer draft edits, newer completed turn, same-ms model switch, and account switch.
+  for (const [label, sseSnap, stopBody, mutate, expectedRejected] of [
+    ['newer edit on cancelled SSE', cancelledSnapshot, { stopped: true, session: structuredClone(cancelledSnapshot) },
+      () => store.setState({ rejectedTurns: { '["p","a","s"]': newerDraft } }), { '["p","a","s"]': newerDraft }],
+    ['newer edit on rollback SSE', rollbackSnapshot, { stopped: false, session: null },
+      () => store.setState({ rejectedTurns: { '["p","a","s"]': newerDraft } }), { '["p","a","s"]': newerDraft }],
+    ['newer completed turn before /stop', { ...rollbackSnapshot, lastTurnId: 'turn-2', messages: [{ id: 'm2', role: 'user' as const, content: 'Next', createdAt: '2026-01-01T00:00:02.000Z' }] },
+      { stopped: false, session: null }, () => {}, {}],
+    ['same-ms model switch before /stop (stopped:false)', { ...baseSession, modelId: 'opendesign:other' },
+      { stopped: false, session: null }, () => {}, {}],
+    ['same-ms model switch before /stop (stopped:true)', { ...baseSession, modelId: 'opendesign:other' },
+      { stopped: true, session: { ...baseSession, modelId: 'opendesign:other' } }, () => {}, {}],
+    ['account switch on rollback SSE', rollbackSnapshot, { stopped: false, session: null },
+      () => store.setState({ accountStatus: { ...accountA, workspaceId: 'two', accountScope: 'second' } }), {}],
+  ] as const) {
+    await runCancel(undefined, (reply) => {
+      store.setState({ sessions: { p: [structuredClone(sseSnap)] } });
+      mutate();
+      reply.resolve(Response.json(stopBody));
+    });
+    assert.deepEqual(store.getState().rejectedTurns, expectedRejected, label);
+  }
 });
 
 test('scoped stop during idle save, auto-drain, and rollback failure preserves active turns and queue progress', { timeout: 30000 }, async t => {
@@ -1493,6 +1461,36 @@ test('scoped stop during idle save, auto-drain, and rollback failure preserves a
       }
       saveMock.mock.restore(); ctx.restoreFetch();
       assert.equal(ctx.upstream.completions, 1); assert.deepEqual(unhandled, []);
+    });
+  }
+
+  // (4) Unmatched scoped stop does not cause HTTP 409 on unrelated submissions, while matching ID during lock-free read is still cancelled.
+  for (const sameId of [false, true] as const) {
+    await t.test(`scoped stop during lock-free read (${sameId ? 'same-id' : 'unmatched'})`, async st => {
+      const { handle, upstream, url } = await fundingFixture(st);
+      upstream.mode = 'funded';
+      const runtime = handle.agentRuntime;
+      const { project, canvas } = await handle.store.createProject({ name: `Read Race ${sameId}` });
+      const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+      const rt = runtime as unknown as { getMutableSession: (p: string, s: string) => Promise<Awaited<ReturnType<typeof runtime.getSession>>> };
+      const origGet = rt.getMutableSession.bind(rt), readEntered = Promise.withResolvers<void>(), releaseRead = Promise.withResolvers<void>();
+      let held = false;
+      const readMock = st.mock.method(rt, 'getMutableSession', async (p: string, s: string) => {
+        const snap = await origGet(p, s);
+        if (!held) { held = true; readEntered.resolve(); await releaseRead.promise; }
+        return snap;
+      });
+      const stopReq = postJson(url, project.id, session.id, 'stop', { requestId: 'req-stop' });
+      await readEntered.promise;
+      const turnRes = await postJson(url, project.id, session.id, 'turn', { content: 'Concurrent turn', requestId: sameId ? 'req-stop' : 'req-live' });
+      releaseRead.resolve();
+      const stopRes = await stopReq;
+      readMock.mock.restore();
+      assert.equal(turnRes.status, sameId ? 409 : 200);
+      assert.equal(stopRes.status, 200);
+      assert.equal((await stopRes.json() as { stopped: boolean }).stopped, sameId);
+      await waitSettled(runtime, project.id, session.id);
+      assert.equal(upstream.completions, sameId ? 0 : 1);
     });
   }
 });

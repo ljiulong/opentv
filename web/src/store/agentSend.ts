@@ -265,12 +265,14 @@ async function prepareAgentSend(
 
 class FundingDenied extends Error {}
 
-function matchesSessionSnapshot(current: AgentSession | undefined, incoming: AgentSession): boolean {
+function matchesSessionSnapshot(current: AgentSession | undefined, incoming: AgentSession, ignoreUpdatedAt = false): boolean {
   if (!current || current.id !== incoming.id) return false;
-  if (current.state !== incoming.state
-    || current.updatedAt !== incoming.updatedAt
-    || current.errorCode !== incoming.errorCode
-    || current.error !== incoming.error
+  if ((current.state ?? 'idle') !== (incoming.state ?? 'idle')
+    || (!ignoreUpdatedAt && current.updatedAt !== incoming.updatedAt)
+    || (current.lastTurnId ?? '') !== (incoming.lastTurnId ?? '')
+    || (current.title ?? '') !== (incoming.title ?? '')
+    || (current.errorCode ?? '') !== (incoming.errorCode ?? '')
+    || (current.error ?? '') !== (incoming.error ?? '')
     || current.agentId !== incoming.agentId
     || current.modelId !== incoming.modelId
     || current.canvasId !== incoming.canvasId
@@ -485,12 +487,22 @@ export async function sendMessage(
         }
         const liveState = get();
         const current = liveState.sessions[projectId]?.find((s) => s.id === sessionId);
+        const sessionTargetChanged = Boolean(before
+          && current
+          && (current.agentId !== before.agentId
+            || current.modelId !== before.modelId
+            || current.canvasId !== before.canvasId));
+        const isRollbackOfBefore = Boolean(before
+          && current
+          && current.state !== 'running'
+          && current.state !== 'waiting'
+          && (!before.updatedAt || current.updatedAt >= before.updatedAt)
+          && matchesSessionSnapshot(current, before, true));
         if (!current
+          || sessionTargetChanged
           || liveState.rejectedTurns[rejectedKey] !== rejectedBefore
           || (turnWaitKey && liveState.fundingWaits?.[turnWaitKey])
-          || (!appliedStopSession && current !== before
-            && (current.state === 'running'
-              || (before && (current.updatedAt > before.updatedAt || current.messages.length > before.messages.length))))) {
+          || (!appliedStopSession && current !== before && !isRollbackOfBefore)) {
           return false;
         }
       }
