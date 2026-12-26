@@ -76,7 +76,7 @@ export async function runNode(
   // and submits nothing new unless it failed or the user confirmed one new order.
   const { isVideoEditOrder, videoOrderInputsChanged } = await import('@shared/video-order-inputs');
   const changed = Boolean(lastOrder && targetNode && activeProject && currentCanvas &&
-    videoOrderInputsChanged(lastOrder, activeProject, currentCanvas, applyNodeOverrides(targetNode, overrides), models));
+    videoOrderInputsChanged(lastOrder, activeProject, currentCanvas, applyNodeOverrides(targetNode, overrides)));
   // If the order or settings changed since the choice, this is an ordinary run.
   const supersede = Boolean(supersedeOrderId && changed && lastOrder?.id === supersedeOrderId &&
     lastOrder.status === 'pending' && !lastOrder.supersededBy);

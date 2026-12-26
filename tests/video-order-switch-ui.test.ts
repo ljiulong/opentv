@@ -285,7 +285,7 @@ test('runNode preserves pending order take specs only while inputs remain unchan
       ...current,
       videoOrders: [order({
         id: 'ord-same', waitTimedOut: undefined,
-        inputKey: '["kling-video-v4","text-to-video",10,"1080p","16:9",[],false]',
+        inputKey: videoOrderInputKey(project, canvasOf(baseNode), baseNode),
         take: { id: 't0', createdAt: '', prompt: 'neon rain', modelId: kling.id, mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '16:9' },
       })],
     }],
@@ -295,17 +295,51 @@ test('runNode preserves pending order take specs only while inputs remain unchan
   assert.ok(!calls.some(c => /video settings|视频规格/.test(c)), calls.join('\n'));
 
   const changedNode = film(kling.id, { mode: undefined, durationSec: 10, resolution: undefined, aspectRatio: undefined });
+  const prior8sNode = film(kling.id, { mode: undefined, durationSec: 8, resolution: undefined, aspectRatio: undefined });
   store.setState({
     canvases: { 'p:c': canvasOf(changedNode) },
     projects: [{
       ...current,
       videoOrders: [order({
         id: 'ord-changed', waitTimedOut: undefined,
-        inputKey: '["kling-video-v4","text-to-video",8,"1080p","16:9",[],false]',
+        inputKey: videoOrderInputKey(project, canvasOf(prior8sNode), prior8sNode),
         take: { id: 't1', createdAt: '', prompt: 'neon rain', modelId: kling.id, mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '16:9' },
       })],
     }],
   });
   await store.getState().runNode('film');
   assert.deepEqual({ ...(dispatchedArgs?.[6] as Record<string, unknown>) }, { film: { durationSec: 10, resolution: '1080p' } });
+});
+
+test('transient loadSessions failures release unhydrated auto-rebind guard without clearing hydrated sessions or dropping concurrent SSE loads', async t => {
+  const { store, api, vite } = await loadUi(t);
+  const { hasActiveCanvasAgentTurn } = await vite.ssrLoadModule('/src/components/canvas/DockAudioSpecSection.tsx');
+  assert.equal(hasActiveCanvasAgentTurn(store.getState(), 'p-fail', 'c1'), true);
+  t.mock.method(api, 'listAgentSessions', async () => { throw new Error('transient offline'); });
+  await store.getState().loadSessions('p-fail', 'c1');
+  assert.deepEqual(store.getState().sessions['p-fail'], []);
+  assert.equal(hasActiveCanvasAgentTurn(store.getState(), 'p-fail', 'c1'), false);
+
+  await store.getState().loadSessions('p-fail-proj');
+  assert.deepEqual(store.getState().sessions['p-fail-proj'], []);
+  assert.equal(hasActiveCanvasAgentTurn(store.getState(), 'p-fail-proj', 'c1'), false);
+
+  const existing = [{ id: 's1', projectId: 'p-fail', canvasId: 'c1', state: 'idle', messages: [], createdAt: '', updatedAt: '' }];
+  store.setState({ sessions: { ...store.getState().sessions, 'p-fail': existing } });
+  await store.getState().loadSessions('p-fail', 'c1');
+  assert.deepEqual(store.getState().sessions['p-fail'], existing);
+
+  // Project-level loadSessions must merge (not drop) the full list when a single-session SSE event arrives mid-flight.
+  let resolveLoad!: (list: unknown[]) => void;
+  api.listAgentSessions = () => new Promise(resolve => { resolveLoad = resolve; });
+  const inFlight = store.getState().loadSessions('p-concurrent');
+  const sseSession = { id: 's-sse', projectId: 'p-concurrent', canvasId: 'c1', agentId: 'custom', state: 'running', messages: [], createdAt: '2026-01-01T00:00:02Z', updatedAt: '2026-01-01T00:00:02Z' };
+  store.getState().handleAppEvent({ type: 'agent:session', projectId: 'p-concurrent', canvasId: 'c1', payload: { session: sseSession } });
+  resolveLoad([
+    { id: 's-old-1', projectId: 'p-concurrent', canvasId: 'c1', agentId: 'custom', state: 'idle', messages: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
+    { id: 's-old-2', projectId: 'p-concurrent', canvasId: 'c2', agentId: 'custom', state: 'idle', messages: [], createdAt: '2026-01-01T00:00:01Z', updatedAt: '2026-01-01T00:00:01Z' },
+  ]);
+  await inFlight;
+  const mergedIds = (store.getState().sessions['p-concurrent'] as Array<{ id: string }>).map(s => s.id).sort();
+  assert.deepEqual(mergedIds, ['s-old-1', 's-old-2', 's-sse']);
 });

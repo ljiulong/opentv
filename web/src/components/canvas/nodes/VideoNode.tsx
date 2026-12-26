@@ -125,7 +125,7 @@ export const VideoNode: React.FC<NodeProps> = ({ id, data, selected }) => {
     if (open?.status !== 'pending' || 'multiOutput' in open) return undefined;
     const canvas = s.canvases[canvasKey(project.id, s.activeCanvasId)];
     const node = canvas?.nodes.find(n => n.id === id);
-    return node && videoOrderInputsChanged(open, project, canvas, node, s.models) ? open : undefined;
+    return node && videoOrderInputsChanged(open, project, canvas, node) ? open : undefined;
   });
   const recoverVideoOrder = useAppStore(s => s.recoverVideoOrder);
   const runNode = useAppStore(s => s.runNode);
