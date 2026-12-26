@@ -8,10 +8,14 @@ const defaultEnv = process.env;
 export function resolveTestLibraryLocksDir(env?: NodeJS.ProcessEnv): string | undefined {
   const mode = env && Object.hasOwn(env, 'OPENTV_TEST_MODE') ? env.OPENTV_TEST_MODE : defaultEnv.OPENTV_TEST_MODE;
   if (mode !== '1') return undefined;
-  const rawDir = env && Object.hasOwn(env, 'OPENTV_LIBRARY_LOCKS_DIR')
-    ? env.OPENTV_LIBRARY_LOCKS_DIR
-    : defaultEnv.OPENTV_LIBRARY_LOCKS_DIR;
-  return rawDir?.trim() || undefined;
+  const hasExplicit = Boolean(env && Object.hasOwn(env, 'OPENTV_LIBRARY_LOCKS_DIR'));
+  const rawDir = hasExplicit ? env?.OPENTV_LIBRARY_LOCKS_DIR : defaultEnv.OPENTV_LIBRARY_LOCKS_DIR;
+  if (hasExplicit) return rawDir?.trim() || undefined;
+  if (rawDir?.trim()) return rawDir.trim();
+  const report = env && Object.hasOwn(env, 'OPENTV_BROWSER_REPORT')
+    ? env.OPENTV_BROWSER_REPORT
+    : defaultEnv.OPENTV_BROWSER_REPORT;
+  return report?.trim() ? path.join(path.dirname(path.resolve(report.trim())), 'library-locks') : undefined;
 }
 
 /**

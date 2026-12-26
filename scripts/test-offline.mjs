@@ -112,13 +112,7 @@ function run(group, batch, concurrency, classify = false) {
     args.push('--test-reporter=' + reporter, '--test-reporter-destination=' + join(dir || scratch, group + '.tap'));
   }
   const result = spawnSync(process.execPath, [...args, ...batch], {
-    stdio: 'inherit',
-    env: {
-      ...process.env,
-      OPENTV_TEST_MODE: '1',
-      OPENTV_BROWSER_REPORT: report,
-      OPENTV_LIBRARY_LOCKS_DIR: join(scratch, 'library-locks'),
-    },
+    stdio: 'inherit', env: { ...process.env, OPENTV_TEST_MODE: '1', OPENTV_BROWSER_REPORT: report },
   });
   if (result.error) throw result.error;
   if (result.signal) throw new Error(group + ' interrupted by ' + result.signal);

@@ -928,6 +928,17 @@ test('OPENTV_LIBRARY_LOCKS_DIR isolates library locks out of the home directory 
   assert.ok((await readdir(homeLockDir)).some(name => name.endsWith('.writers')));
 
   await rm(homeLockDir, { recursive: true, force: true });
+  const reportScratch = path.join(home, 'offline-scratch');
+  const reportLockDir = path.join(reportScratch, 'library-locks');
+  const reportIsolated = runProbe({ OPENTV_TEST_MODE: '1', OPENTV_BROWSER_REPORT: path.join(reportScratch, 'node.json') }, `
+    import { ProjectStore } from './server/projects/store.ts';
+    const store = new ProjectStore(process.argv[1], {}, {});
+    await store.library.run(() => store.createProject({ name: 'Offline Runner Scratch' }));
+  `, path.join(home, 'report-isolated-projects'));
+  assert.equal(reportIsolated.status, 0, reportIsolated.stdout + reportIsolated.stderr);
+  assert.ok((await readdir(reportLockDir)).some(name => name.endsWith('.writers')));
+  assert.equal(existsSync(homeLockDir), false);
+
   const nonTestLockDir = path.join(home, 'ignored-locks');
   const nonTest = runProbe({ OPENTV_LIBRARY_LOCKS_DIR: nonTestLockDir }, `
     import { ProjectStore } from './server/projects/store.ts';
