@@ -4,6 +4,7 @@ import { incomingTransition, transitionDurationSec } from '../../shared/editor-t
 import type { SubtitleStyleKind } from '../../shared/types.ts';
 import { editorAss } from './editor-captions.ts';
 import { probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
+import { hasCompleteStillImage, type StillImageDemuxer } from './image-integrity.ts';
 import { runCommand as execFileAsync } from '../child-processes.ts';
 import { existsSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
@@ -260,7 +261,11 @@ export async function probeMedia(filePath: string, signal?: AbortSignal, allowed
   }
   const fileStat = await stat(filePath);
   const ext = path.extname(filePath).toLowerCase();
+  // Scope the -f override to remakeFormats.image so animated WebP/GIF probing stays intact.
   const demuxer = allowedFormats === remakeFormats.image ? await stillImageDemuxer(filePath) : undefined;
+  if (demuxer && !await hasCompleteStillImage(filePath, demuxer, fileStat.size, signal)) {
+    throw new Error('Incomplete or truncated image container');
+  }
 
   const { stdout } = await execFileAsync(
     ffprobe,
@@ -1119,7 +1124,13 @@ export async function convertRemakePortrait(input: string, output: string) {
   const { ffmpeg } = await resolveMediaBinaries();
   if (!ffmpeg) throw new Error('FFmpeg unavailable');
   await probeRemakeInput(input, 'image');
-  await runFfmpeg(ffmpeg, ['-y', '-i', input, '-frames:v', '1', output]);
+  const demuxer = await stillImageDemuxer(input);
+  await runFfmpeg(ffmpeg, [
+    '-y', '-xerror', '-err_detect', 'explode',
+    '-protocol_whitelist', 'file', '-format_whitelist', remakeFormats.image,
+    ...(demuxer ? ['-f', demuxer] : []),
+    '-i', input, '-frames:v', '1', output,
+  ]);
 }
 
 export async function trimRemakeSource(input: string, output: string, start: number, duration: number) {
@@ -1529,7 +1540,7 @@ export async function renderStillKenBurnsClip(
 
 // Pin known stills to single-file demuxers. Auto-probing can choose image2
 // (and interpret literal %d filenames as sequences), even for ordinary JPEGs.
-export async function stillImageDemuxer(file: string) {
+export async function stillImageDemuxer(file: string): Promise<StillImageDemuxer | undefined> {
   const handle = await open(file, 'r');
   try {
     const header = Buffer.alloc(12);

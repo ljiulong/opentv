@@ -271,6 +271,12 @@ const SHARE_MEDIA_RUNTIME_SCRIPT = `
   });
 `;
 
+export function shareVideoCodecArgs(encoder: string): string[] {
+  return encoder === 'libx264'
+    ? ['-c:v', 'libx264', '-preset', 'medium', '-crf', '25']
+    : ['-c:v', encoder, '-b:v', '2500k', '-maxrate', '3000k', '-bufsize', '6000k'];
+}
+
 async function optimizeShareMediaBytes(
   ffmpeg: string | null,
   input: { mime: string; bytes: Buffer },
@@ -286,13 +292,7 @@ async function optimizeShareMediaBytes(
     const inFile = path.join(tempDir, `in.${ext}`);
     const outFile = path.join(tempDir, isVideo ? 'out.mp4' : 'out.webp');
     await writeFile(inFile, input.bytes);
-    let videoCodecArgs: string[] = [];
-    if (isVideo) {
-      const encoder = await probeEncoder(ffmpeg);
-      videoCodecArgs = encoder === 'libx264'
-        ? ['-c:v', 'libx264', '-preset', 'medium', '-crf', '25']
-        : ['-c:v', encoder, '-b:v', '2500k', '-maxrate', '3000k', '-bufsize', '6000k'];
-    }
+    const videoCodecArgs = isVideo ? shareVideoCodecArgs(await probeEncoder(ffmpeg)) : [];
     const args = isVideo
       ? [
           '-nostats', '-loglevel', 'error', '-y', '-i', inFile,
