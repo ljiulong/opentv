@@ -345,15 +345,22 @@ export function resolveSessionPreferences(
   draft: AdaptDraft | null,
   wf: AdaptWorkflowResult | null,
 ): AdaptProductionConfig | null {
-  const pendingImage = pendingDraftImageChoice(draft, wf);
-  const latestImgModel = pendingImage?.imageModel || wf?.imageModel || draft?.imageModel;
-  const latestImgProvider = pendingImage
-    ? pendingImage.imageProviderId
+  const draftAt = draft?.imageChoiceUpdatedAt;
+  const wfAt = wf?.imageChoiceUpdatedAt;
+  const preferDraftImage = Boolean(
+    draft?.imageModel &&
+    (draft.imageChoicePendingSync === true
+      ? wfAt === undefined || draftAt === undefined || draftAt >= wfAt
+      : wfAt === undefined || (draftAt !== undefined && draftAt >= wfAt)),
+  );
+  const latestImgModel = preferDraftImage ? draft!.imageModel! : (wf?.imageModel || draft?.imageModel);
+  const latestImgProvider = preferDraftImage
+    ? draft!.imageProviderId
     : wf?.imageModel
       ? wf.imageProviderId
       : draft?.imageProviderId;
-  const latestImgUpdatedAt = pendingImage
-    ? pendingImage.imageChoiceUpdatedAt
+  const latestImgUpdatedAt = preferDraftImage
+    ? draft!.imageChoiceUpdatedAt
     : wf?.imageModel
       ? wf.imageChoiceUpdatedAt
       : draft?.imageChoiceUpdatedAt;
@@ -424,6 +431,21 @@ export function mergeStageSettingsToWorkflow(
     directVideo: next.directVideo,
     autoFilmReview: next.autoFilmReview,
     autoRetake: next.autoRetake,
+  };
+}
+
+export function buildCastPortraitRequest(params: {
+  char: Pick<AdaptDraft['characters'][number], 'name' | 'description' | 'visualPrompt'>;
+  styleHint: string;
+  castModel: Pick<ModelDescriptor, 'id' | 'providerId'>;
+}) {
+  return {
+    name: params.char.name,
+    description: params.char.visualPrompt || params.char.description,
+    styleHint: params.styleHint,
+    imageProviderId: params.castModel.providerId,
+    imageModel: params.castModel.id,
+    aspectRatio: '3:4',
   };
 }
 

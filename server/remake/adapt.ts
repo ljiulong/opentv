@@ -11,7 +11,7 @@ import { replanDraft } from './replan.ts';
 import { editedLines, lineProblem } from '../../shared/scene-dialogue.ts';
 import { parseScenes, scenePrompt } from './scene-plan.ts';
 import { reviewScript } from './script-review.ts';
-import { configureProduction, editedPortraitRisk, hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, recommendScriptVideo } from '../../shared/adapt-production.ts';
+import { configureProduction, editedPortraitRisk, hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, readProduction, recommendScriptVideo } from '../../shared/adapt-production.ts';
 import { supportsTimedTakes, draftTimingDirection, MAX_EPISODE_SEC, MAX_SHOT_SEC, planShotTiming, runtimeSec, episodeLimitWarning, shootingDurations } from '../../shared/adapt-timing.ts';
 import { ADAPT_BEAT_STAGES } from '../../shared/remake-types.ts';
 import { castVoices } from '../../shared/speech-voices.ts';
@@ -662,9 +662,24 @@ export class AdaptService {
     }
     if (runId !== undefined && !active) throw new RemakeError(404, 'NOT_FOUND', 'Adaptation run not found.');
     runs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    let activeWorkflow = active?.workflow ?? null;
+    if (activeWorkflow?.projectId && activeWorkflow.canvasId) {
+      // fail-open: return stored workflow metadata if the canvas file is unavailable.
+      const canvas = await this.store.getCanvas(activeWorkflow.projectId, activeWorkflow.canvasId).catch(() => null);
+      const savedProd = canvas && readProduction(canvas.nodes);
+      if (savedProd?.imageModel) {
+        activeWorkflow = {
+          ...activeWorkflow, ...savedProd,
+          videoModel: savedProd.videoModel || activeWorkflow.videoModel,
+          audioModel: savedProd.audioModel || activeWorkflow.audioModel,
+          audioSyncMode: savedProd.audioSyncMode ?? activeWorkflow.audioSyncMode,
+          burnSubtitles: savedProd.burnSubtitles ?? activeWorkflow.burnSubtitles,
+        };
+      }
+    }
     return {
       analysis, runs, activeRunId: active?.summary.runId ?? null,
-      draft: active?.draft ?? null, workflow: active?.workflow ?? null,
+      draft: active?.draft ?? null, workflow: activeWorkflow,
     };
   }
 

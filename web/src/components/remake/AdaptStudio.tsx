@@ -79,9 +79,9 @@ import {
 } from './cast-portraits';
 import { useAdaptDraftSync } from './useAdaptDraftSync';
 import {
-  applyCastingImageChoice, applyStageSettingsUpdate, buildWorkflowRequest, clearSyncedPendingImageChoice,
-  mergeStageSettingsToWorkflow, nextImageChoiceTimestamp, pendingDraftImageChoice, resolveSessionPreferences,
-  syncDraftAfterBuild, syncPendingImageChoiceToCanvas,
+  applyCastingImageChoice, applyStageSettingsUpdate, buildCastPortraitRequest, buildWorkflowRequest,
+  clearSyncedPendingImageChoice, mergeStageSettingsToWorkflow, nextImageChoiceTimestamp, pendingDraftImageChoice,
+  resolveSessionPreferences, syncDraftAfterBuild, syncPendingImageChoiceToCanvas,
 } from './stage-settings-sync';
 import { ElapsedTime, sourceClock } from './ElapsedTime';
 import { directVideoNotice, reviewNotice } from './film-review';
@@ -1487,10 +1487,7 @@ export function AdaptStudio() {
     const result = await runPortraitQueue(
       portraitScope.current, targets,
       async (char) => {
-        const res = await remakeApi.generateCast({
-          name: char.name, description: char.visualPrompt || char.description,
-          styleHint: targetStyle, imageProviderId: selectedProviderId, imageModel: selectedModelId, aspectRatio: '3:4',
-        });
+        const res = await remakeApi.generateCast(buildCastPortraitRequest({ char, styleHint: targetStyle, castModel }));
         if (!res.item?.id || !res.item.imageUrl) throw new Error('Missing portrait');
         return res;
       },

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AdaptDraft, AdaptProductionConfig, AdaptWorkflowResult } from '../shared/remake-types.ts';
 import type { CanvasDocument, ModelDescriptor } from '../shared/types.ts';
-import { readProduction } from '../shared/adapt-production.ts';
+import { findImageModel, readProduction } from '../shared/adapt-production.ts';
 import { ApiError } from '../web/src/api/job-poll.ts';
 import {
   abortPortraitQueue, createDraftSaveQueue, draftScopeKey, modelRecastTargets,
@@ -10,10 +10,10 @@ import {
   type PortraitQueueScope,
 } from '../web/src/components/remake/cast-portraits.ts';
 import {
-  applyCastingImageChoice, applyStageSettingsUpdate, buildWorkflowRequest, createStageSettingsVersionTracker,
-  hasPendingImageModelChange, mergeStageSettingsToWorkflow, nextImageChoiceTimestamp, pendingDraftImageChoice,
-  pendingImageSyncKey, reconcileStageSettings, resolveDisplayedStageSettings,
-  resolveSessionPreferences, saveStageProductionSettings, syncDraftAfterBuild,
+  applyCastingImageChoice, applyStageSettingsUpdate, buildCastPortraitRequest, buildWorkflowRequest,
+  createStageSettingsVersionTracker, hasPendingImageModelChange, mergeStageSettingsToWorkflow,
+  nextImageChoiceTimestamp, pendingDraftImageChoice, pendingImageSyncKey, reconcileStageSettings,
+  resolveDisplayedStageSettings, resolveSessionPreferences, saveStageProductionSettings, syncDraftAfterBuild,
   syncPendingImageChoiceToCanvas,
 } from '../web/src/components/remake/stage-settings-sync.ts';
 
@@ -1407,4 +1407,86 @@ test('reopening after a Step 3 model or provider-only canvas save preserves canv
   assert.equal(returnWrites, 1);
   assert.equal(readProduction(returnSync.canvas.nodes).imageProviderId, 'prov-cast');
   assert.equal(readProduction(returnSync.canvas.nodes).imageModel, 'img-cast');
+});
+
+test('reopening a multi-run source directly into casting restores Step 3 saved model/provider for portraits and build without auto-writing canvas', async () => {
+  const castModels = [
+    { id: 'img-old', providerId: 'prov-old', displayName: 'Old', modality: 'image' },
+    { id: 'img-new', providerId: 'prov-new', displayName: 'New', modality: 'image' },
+    { id: 'flux-pro', providerId: 'prov-a', displayName: 'Flux A', modality: 'image' },
+    { id: 'flux-pro', providerId: 'prov-b', displayName: 'Flux B', modality: 'image' },
+  ] as ModelDescriptor[];
+
+  for (const tc of [
+    { label: 'model+provider', oldProvider: 'prov-old', oldModel: 'img-old', newProvider: 'prov-new', newModel: 'img-new' },
+    { label: 'provider-only', oldProvider: 'prov-a', oldModel: 'flux-pro', newProvider: 'prov-b', newModel: 'flux-pro' },
+  ] as const) {
+    const t0 = 1_700_000_000_000;
+    const origDraft = makeDraft('a1', 'r1', { imageProviderId: tc.oldProvider, imageModel: tc.oldModel, imageChoiceUpdatedAt: t0 });
+    const origWf = makeStageWorkflow(origDraft, {
+      canvasId: 'cv-multi', imageProviderId: tc.oldProvider, imageModel: tc.oldModel, imageChoiceUpdatedAt: t0,
+    });
+    let serverCanvas = makeStageCanvas({
+      id: 'cv-multi', imageProviderId: tc.oldProvider, imageModel: tc.oldModel, imageChoiceUpdatedAt: t0,
+    });
+    let serverDraft = origDraft;
+    const queue = createDraftSaveQueue<AdaptDraft>({
+      debounceMs: 5,
+      save: async (_aid, payload) => { serverDraft = payload; return payload; },
+    });
+    queue.adopt(origDraft);
+
+    // Step 3 saves new model/provider to both canvas and draft (both succeed; workflow.json keeps original build metadata).
+    const displayed = readProduction(serverCanvas.nodes);
+    const savedStep3 = await saveStageProductionSettings({
+      next: { ...displayed, imageProviderId: tc.newProvider, imageModel: tc.newModel }, displayed,
+      workflow: origWf, videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+      getImageVersion: () => queue.imageVersion('a1::r1'),
+      getCanvas: async () => serverCanvas,
+      saveCanvas: async (doc) => { serverCanvas = doc; return doc; },
+    });
+    assert.ok(savedStep3, tc.label);
+    let liveDraft = origDraft;
+    let liveWf: AdaptWorkflowResult | null = origWf;
+    let prefs: AdaptProductionConfig | null = displayed;
+    applyStageSettingsUpdate({
+      stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft: origDraft, liveDraft,
+      next: savedStep3.applied, source: 'user', meta: { ...savedStep3.meta, mounted: true },
+      currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+      enqueueBackground: () => { throw new Error('unexpected background save'); },
+      setPreferences: (p) => { prefs = typeof p === 'function' ? p(prefs) : p; },
+      updateWorkflow: (u) => { liveWf = u(liveWf); },
+      mutateDraft: (u) => { liveDraft = u(liveDraft); queue.enqueueDraftSave(liveDraft, { immediate: true }); },
+    });
+    assert.equal(await queue.flushDraftSave({ scope: 'a1::r1' }), true, tc.label);
+    assert.equal(serverDraft.imageChoicePendingSync, undefined, tc.label);
+
+    // Reopen a 2-run source via Step 1 overview (Step 3 'init' does not run) and enter Step 2 casting directly.
+    const reopenedPrefs = resolveSessionPreferences(serverDraft, origWf)!;
+    const resolvedCast = findImageModel(castModels, reopenedPrefs.imageModel, reopenedPrefs.imageProviderId)!;
+    const portraitReq = buildCastPortraitRequest({
+      char: serverDraft.characters[0], styleHint: serverDraft.visualStyle, castModel: resolvedCast,
+    });
+    assert.equal(portraitReq.imageProviderId, tc.newProvider, tc.label);
+    assert.equal(portraitReq.imageModel, tc.newModel, tc.label);
+
+    const buildReq = buildWorkflowRequest({ analysisId: 'a1', locale: 'zh-CN', draft: serverDraft, production: reopenedPrefs });
+    assert.equal(buildReq.imageProviderId, tc.newProvider, tc.label);
+    assert.equal(buildReq.imageModel, tc.newModel, tc.label);
+
+    // Automatic canvas sync remains restricted to explicit pending casting changes.
+    assert.equal(pendingDraftImageChoice(serverDraft, readProduction(serverCanvas.nodes)), null, tc.label);
+    let autoWrites = 0;
+    const syncRes = await syncPendingImageChoiceToCanvas(
+      pendingDraftImageChoice(serverDraft), origWf, [STAGE_VIDEO_MODEL], '配音',
+      {
+        getCanvas: async () => serverCanvas,
+        listJobs: async () => [],
+        saveCanvas: async (doc) => { autoWrites += 1; return doc; },
+      },
+    );
+    assert.equal(syncRes.status, 'skipped', tc.label);
+    assert.equal(autoWrites, 0, tc.label);
+    queue.dispose();
+  }
 });
