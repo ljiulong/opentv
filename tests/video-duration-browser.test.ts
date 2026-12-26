@@ -6,8 +6,9 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CURATED_MODELS } from '../shared/model-presets.ts';
+import { VALID_PNG_BUFFER } from './fixtures/media.ts';
 import { browserTestConfig, resolveChromeBinary } from './helpers/browser.ts';
-import { createTv104Fixture } from './helpers/opendesign-workspace-fixture.ts';
+import { createTv104Fixture, PLUS_MEDIA_MODELS } from './helpers/opendesign-workspace-fixture.ts';
 
 const WEB_DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'dist');
 
@@ -85,4 +86,79 @@ test('PR-682: AtlasCloud video duration controls follow HappyWan and Seedance de
   assert.equal(seedanceMax, 30);
   await capture(seedancePage, 'seedance-duration-max.png');
   await seedancePage.close();
+});
+
+test('selecting unconfigured video and BGM nodes renders effective specs and modes without mount-time canvas writes', async t => {
+  const executablePath = resolveChromeBinary();
+  if (!executablePath || !existsSync(path.join(WEB_DIST_DIR, 'index.html'))) return t.skip('Requires build and Chrome');
+  const { runtime, studio, state, url } = await createTv104Fixture(t);
+  state.plusModels = [
+    ...PLUS_MEDIA_MODELS,
+    {
+      model: 'kling-video-v4',
+      kind: 'video',
+      display_name: 'Kling V4',
+      description: 'Video model with non-5s/720p defaults.',
+      enabled: true,
+      capabilities: {
+        durations: { values: [8, 10], default: 10 },
+        resolutions: { values: ['1080p'], default: '1080p' },
+        aspect_ratios: ['16:9'],
+      },
+    },
+    {
+      model: 'music-studio',
+      kind: 'audio_music',
+      display_name: 'Music Studio',
+      description: 'Music generation model.',
+      enabled: true,
+    },
+  ];
+  await studio.providers.setActiveOpenDesignWorkspace('ws_plus');
+  const { project, canvas } = await studio.store.createProject({ name: 'No mount writes' });
+  const frameAsset = await studio.store.saveAssetBuffer(project.id, { filename: 'frame.png', buffer: VALID_PNG_BUFFER, kind: 'image' });
+  const seeded = await studio.store.updateCanvas(project.id, canvas.id, {
+    nodes: [
+      { id: 'img1', type: 'image', position: { x: 80, y: 160 }, data: { label: 'Frame', nodeType: 'image', status: 'completed', outputAssets: [frameAsset] } },
+      { id: 'vid1', type: 'video', position: { x: 420, y: 160 }, data: { label: 'Shot', nodeType: 'video', status: 'idle', model: 'opendesign:kling-video-v4', providerId: 'opendesign-account', prompt: 'Dawn' } },
+      { id: 'bgm1', type: 'audio', position: { x: 760, y: 160 }, data: { label: 'Score', nodeType: 'audio', status: 'idle', model: 'opendesign:music-studio', providerId: 'opendesign-account', audioTrackKind: 'bgm', prompt: 'Warm strings' } },
+    ],
+    edges: [{ id: 'e1', source: 'img1', target: 'vid1' }],
+  });
+
+  const browser = await runtime.launchBrowser({ executablePath, headless: true, args: ['--no-sandbox', '--disable-gpu'] });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15_000);
+  await page.setViewport({ width: 1440, height: 900 });
+  const canvasPuts: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'PUT' && req.url().includes(`/canvases/${canvas.id}`)) canvasPuts.push(req.url());
+  });
+  await page.goto(`${url}/projects/${project.id}/canvas/${canvas.id}`);
+  await page.waitForSelector('.react-flow__node[data-id="vid1"]');
+
+  // Select the unconfigured video node: Dock renders effective 16:9 · 1080P · 10s and inferred I2V mode without mutating node.data.
+  await page.$eval('.react-flow__node[data-id="vid1"]', el => (el as HTMLElement).click());
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="dock-params-btn"]')?.textContent ?? '').includes('16:9 · 1080P · 10s'),
+  );
+  const videoDockText = await page.$eval('.otv-param-dock', el => el.textContent ?? '');
+  assert.match(videoDockText, /首帧生视频|图生视频/);
+  assert.doesNotMatch(videoDockText, /文生视频/);
+
+  // Select the BGM node: Dock displays music mode and music duration presets without mutating the canvas.
+  await page.$eval('.react-flow__node[data-id="bgm1"]', el => (el as HTMLElement).click());
+  await page.waitForFunction(() => (document.querySelector('.otv-param-dock')?.textContent ?? '').includes('背景音乐'));
+  await page.locator('[data-testid="dock-params-btn"]').click();
+  await page.waitForSelector('[data-testid="dock-music-duration-30"]');
+
+  await new Promise(r => setTimeout(r, 900));
+  const saved = await studio.store.getCanvas(project.id, canvas.id);
+  const savedVideo = saved.nodes.find(n => n.id === 'vid1')!;
+  assert.deepEqual(canvasPuts, [], 'Selecting unconfigured nodes must not trigger debounced canvas PUT saves');
+  assert.equal(saved.revision, seeded.revision);
+  assert.equal(savedVideo.data.durationSec, undefined);
+  assert.equal(savedVideo.data.resolution, undefined);
+  assert.equal(await page.$eval('[data-testid="undo-btn"]', el => (el as HTMLButtonElement).disabled), true);
+  await page.close();
 });

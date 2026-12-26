@@ -2,7 +2,7 @@ import { mediaInputError } from './asset-access.ts';
 import { templateCacheInputs } from '../projects/asset-paths.ts';
 import { FileCache } from '../file-cache.ts';
 import { spawnManaged as spawn, stopChild } from '../child-processes.ts';
-import { mkdtemp, open, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { mkdtemp, open, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -21,12 +21,12 @@ import type { CanvasDocument, ProjectMetadata } from '../../shared/types.ts';
 import type { ProjectStore } from '../projects/store.ts';
 import { remakeFormats, resolveMediaBinaries } from './ffmpeg.ts';
 import { probeImageBufferDimensions, probeImageFileDimensions } from './image-dimensions.ts';
+import { hasCompleteJpeg, MEDIA_WINDOW_BYTES, readMediaWindow } from './image-integrity.ts';
 
 export const MAX_TEMPLATE_MEDIA_BYTES = 256 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 10_000;
 const DECODE_STALL_MS = 30_000;
 const MAX_DECODE_MS = 10 * 60_000;
-const MEDIA_WINDOW_BYTES = 64 * 1024;
 const VALIDATION_CONCURRENCY = 4;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 
@@ -270,18 +270,6 @@ async function decodeWithFfmpeg(
   }
 }
 
-async function readMediaWindow(handle: FileHandle, size: number, position: number): Promise<Buffer> {
-  const len = Math.min(size - position, MEDIA_WINDOW_BYTES);
-  const buf = Buffer.allocUnsafe(len);
-  let offset = 0;
-  while (offset < len) {
-    const { bytesRead } = await handle.read(buf, offset, len - offset, position + offset);
-    if (bytesRead <= 0) break;
-    offset += bytesRead;
-  }
-  return buf.subarray(0, offset);
-}
-
 function bufferIncludesBytes(buf: Buffer, needle: string | readonly number[]): boolean {
   const bytes = typeof needle === 'string' ? Buffer.from(needle, 'latin1') : Buffer.from(needle);
   return buf.indexOf(bytes) !== -1;
@@ -378,91 +366,6 @@ async function detectIsoBmffContainer(
   if (IMAGE_MAJOR_BRAND_RE.test(brand)) return topLevel.has('meta') || topLevel.has('moov') ? 'image' : null;
   if (!topLevel.has('moov') || !topLevel.has('mdat')) return null;
   return AUDIO_MAJOR_BRAND_RE.test(brand) ? 'audio' : 'video';
-}
-
-async function hasCompleteJpeg(
-  readAt: (position: number) => Promise<Buffer>,
-  size: number,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  if (size < 4) return false;
-  let cacheStart = -1;
-  let cache: Buffer = Buffer.alloc(0);
-  const load = async (position: number): Promise<Buffer> => {
-    if (position >= cacheStart && position < cacheStart + cache.length) {
-      return cache.subarray(position - cacheStart);
-    }
-    signal?.throwIfAborted();
-    cacheStart = position;
-    cache = await readAt(position);
-    return cache;
-  };
-  const byteAt = async (position: number): Promise<number | undefined> => {
-    if (position < 0 || position >= size) return undefined;
-    const slice = await load(position);
-    return slice.length > 0 ? slice[0] : undefined;
-  };
-  let jpegLs = false;
-  const scanEntropy = async (start: number): Promise<number | undefined> => {
-    let position = start;
-    while (position < size) {
-      const slice = await load(position);
-      if (slice.length === 0) return undefined;
-      const ff = slice.indexOf(0xff);
-      if (ff < 0) {
-        position += slice.length;
-        continue;
-      }
-      const markerStart = position + ff;
-      let after = markerStart + 1;
-      while (true) {
-        const next = await byteAt(after);
-        if (next === undefined) return undefined;
-        if (next !== 0xff) {
-          const stuffed = jpegLs ? next < 0x80 : next === 0x00;
-          if (stuffed || next === 0x01 || (next >= 0xd0 && next <= 0xd7)) {
-            position = after + 1;
-            break;
-          }
-          return markerStart;
-        }
-        after += 1;
-      }
-    }
-    return undefined;
-  };
-
-  let position = 2;
-  let sawSos = false;
-  while (position < size) {
-    if (await byteAt(position) !== 0xff) return false;
-    let codePosition = position + 1;
-    let code = await byteAt(codePosition);
-    while (code === 0xff) {
-      codePosition += 1;
-      code = await byteAt(codePosition);
-    }
-    if (code === undefined || code === 0x00 || code === 0xd8) return false;
-    position = codePosition + 1;
-    if (code === 0xd9) return sawSos;
-    if (code === 0x01 || (code >= 0xd0 && code <= 0xd7)) continue;
-    const hi = await byteAt(position);
-    const lo = await byteAt(position + 1);
-    if (hi === undefined || lo === undefined) return false;
-    const segmentLength = (hi << 8) | lo;
-    if (segmentLength < 2 || position + segmentLength > size) return false;
-    if (code === 0xf7) jpegLs = true;
-    if (code === 0xda) {
-      sawSos = true;
-      position += segmentLength;
-      const markerPosition = await scanEntropy(position);
-      if (markerPosition === undefined) return false;
-      position = markerPosition;
-      continue;
-    }
-    position += segmentLength;
-  }
-  return false;
 }
 
 function completeOggPage(tail: Buffer): boolean {

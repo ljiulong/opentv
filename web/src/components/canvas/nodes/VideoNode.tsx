@@ -10,13 +10,15 @@ import RiVolumeMuteLine from 'open-design-ui/icons/volume-mute-line';
 import RiVolumeUpLine from 'open-design-ui/icons/volume-up-line';
 import { Button } from 'open-design-ui/button';
 import { Slider } from 'open-design-ui/slider';
-import { normalizeVideoMode } from '@shared/node-validation';
+import { compatibleVideoModel } from '@shared/media-model';
+import { resolveCanvasVideoMode } from '@shared/node-validation';
 import { isVideoEditOrder, outstandingVideoOrder, videoOrderInputsChanged } from '@shared/video-order-inputs';
 import type { CanvasNodeData } from '@shared/types';
 import { useMediaScrubber } from '@/components/common/useMediaScrubber';
 import { GenerationModeIcon } from '../GenerationModeIcon';
 import {
   buildModeSwitchAutoModelToast,
+  countNodeMediaInputs,
   findCurrentModelForNode,
   resolveNodeModeSwitchPatch,
 } from '@/components/canvas/nodeModeSelection';
@@ -127,6 +129,16 @@ export const VideoNode: React.FC<NodeProps> = ({ id, data, selected }) => {
   });
   const recoverVideoOrder = useAppStore(s => s.recoverVideoOrder);
   const runNode = useAppStore(s => s.runNode);
+  const canvas = useAppStore(s =>
+    s.activeProjectId && s.activeCanvasId
+      ? s.canvases[canvasKey(s.activeProjectId, s.activeCanvasId)]
+      : undefined,
+  );
+  const completeCatalog = useAppStore(s =>
+    s.modelsStatus === 'ready' &&
+    s.modelsLoaded &&
+    !s.modelWarnings.some(w => !w.modality || w.modality === 'video'),
+  );
   const [checking, setChecking] = useState(false);
   const copy = videoOrders[locale];
   const editOrder = isVideoEditOrder(switchedOrder);
@@ -249,7 +261,22 @@ export const VideoNode: React.FC<NodeProps> = ({ id, data, selected }) => {
       label: isZh ? '参考图生视频' : 'Reference to Video',
     },
   ];
-  const activeVideoMode = nodeData.mode ? normalizeVideoMode(nodeData.mode) : '';
+  const currentNode = canvas?.nodes.find((n) => n.id === id) ?? {
+    id,
+    type: 'video' as const,
+    position: { x: 0, y: 0 },
+    data: nodeData,
+  };
+  const videoMediaInputs = countNodeMediaInputs(canvas, currentNode);
+  const resolvedVideoModel = compatibleVideoModel(models, nodeData.model, nodeData.providerId);
+  const activeVideoMode = resolveCanvasVideoMode(
+    canvas,
+    currentNode,
+    videoMediaInputs.imageCount > 0,
+    resolvedVideoModel,
+    videoMediaInputs.videoCount > 0,
+    completeCatalog ? models : undefined,
+  );
 
   return (
     <NodeFrame

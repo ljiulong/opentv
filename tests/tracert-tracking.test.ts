@@ -676,7 +676,7 @@ describe('OpenDesign TV Tracert Tracking Integration Tests', () => {
   it('enforces canonical GitHub referral UTM params on OpenDesign Go links in README and install.md', async () => {
     const cases: Array<{ file: string; expectedContent: string }> = [
       { file: 'README.md', expectedContent: 'readme_en' },
-      { file: 'README.zh-CN.md', expectedContent: 'readme_zh' },
+      { file: 'README.zh-CN.md', expectedContent: 'readme_zh' }, { file: 'README.zh-TW.md', expectedContent: 'readme_zh_tw' },
       { file: 'README.ja.md', expectedContent: 'readme_ja' }, { file: 'README.ko.md', expectedContent: 'readme_ko' },
       { file: 'README.id.md', expectedContent: 'readme_id' }, { file: 'README.th.md', expectedContent: 'readme_th' },
       { file: 'README.tr.md', expectedContent: 'readme_tr' }, { file: 'README.es.md', expectedContent: 'readme_es' }, { file: 'README.de.md', expectedContent: 'readme_de' }, { file: 'install.md', expectedContent: 'install_md' },

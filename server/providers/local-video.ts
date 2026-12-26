@@ -1,6 +1,7 @@
 import { detectLocalVideoEngine, parseLocalVideoNotes, type LocalVideoEngine } from '../../shared/local-video-engine.ts';
 import { h3ReferenceImages, probeH3cWeights, readH3Output, resolveH3cExecutable, writeH3Input } from './h3-cli.ts';
 import { checkLocalImageEndpoint, LocalImageError, localImageFetch } from './local-image.ts';
+import { readLocalImageOutputs } from './local-image-output.ts';
 import { withComfyPromptCancellation } from './comfy-cancel.ts';
 import { localFailure, localFileFailure, localResponseError } from './local-diagnostics.ts';
 import { buildComfyImageWorkflow, prepareComfyImageWorkflow, prepareComfyVideoWorkflow, type PreparedImageWorkflow } from './comfy-workflow.ts';
@@ -34,10 +35,10 @@ import {
 } from './h3-tela.ts';
 import {
   type ComfyHistoryOutputItem,
-  type ComfyPromptResponse,
+  readComfyPromptResponse,
   comfyPromptNodeLabel,
   extractComfyOutputs,
-  matchingComfyMime,
+  collectComfyOutputs,
   readComfyHistoryEntry,
 } from './comfy-output.ts';
 import { localVideoJobState } from './local-video-job.ts';
@@ -59,6 +60,7 @@ export interface LocalMediaOutput {
 }
 
 export interface LocalVideoGenerationOptions {
+  mode?: string;
   beforeDispatch?: () => Promise<void>;
   baseUrl?: string;
   apiKey?: string;
@@ -477,19 +479,19 @@ async function runComfyPromptAndDownload(opts: {
     body: JSON.stringify({ prompt: opts.workflow, client_id: clientId }),
     signal: withTimeout(opts.signal, 30_000),
   });
-  const promptJson = (await promptRes.json()) as ComfyPromptResponse;
+  const promptJson = await readComfyPromptResponse(promptRes);
   if (promptJson.error || (!promptJson.prompt_id && Object.keys(promptJson.node_errors ?? {}).length)) {
     if (!video) throw new LocalImageError('invalid_request');
     throw new video.LocalVideoError('invalid_request', undefined, comfyPromptNodeLabel(promptJson));
   }
   const promptId = promptJson.prompt_id;
   if (!promptId) {
-    throw new Error('Local server /prompt response missing prompt_id');
+    throw video ? new video.LocalVideoError('response') : new LocalImageError('backend_response');
   }
 
   // Cancellation needs the raw 404/405 status even for image jobs.
   const job = { baseUrl: opts.baseUrl, promptId, headers, signal: opts.signal, request: fetch };
-  let outputItems: ComfyHistoryOutputItem[] = await withComfyPromptCancellation(job, async onTimeout => {
+  const outputItems: ComfyHistoryOutputItem[] = await withComfyPromptCancellation(job, async onTimeout => {
     await opts.onProgress?.(`Queued local job ${promptId}...`);
     const deadline = Date.now() + 15 * 60_000;
     let pollDelayMs = 150;
@@ -521,54 +523,27 @@ async function runComfyPromptAndDownload(opts: {
     throw new Error(`Local generation timed out waiting for job ${promptId}`);
   });
 
-  // History may include the original input and intermediate previews for both images and videos.
-  // Keep batch order and download previews only if no saved output succeeds.
-  const candidates = outputItems.filter(item => item.type !== 'input');
-  const previews = candidates.filter(item => item.type === 'temp');
-  const firstPreview = previews[0];
-  outputItems = [...candidates.filter(item => item.type !== 'temp'), ...previews];
-
-  const outputs: LocalMediaOutput[] = [];
-  let formalDownloadFailure: Error | undefined, invalidFormalOutput: Error | undefined, tempDownloadFailure: Error | undefined;
-  for (const item of outputItems) {
-    if (item === firstPreview && outputs.length) break;
-    const filename = item.filename, itemType = item.type || 'output', isPreview = itemType !== 'output';
+  const outputs = await collectComfyOutputs(outputItems, !!opts.preferImages, opts.signal, async item => {
     const qs = new URLSearchParams({
-      filename,
+      filename: item.filename,
       subfolder: item.subfolder || '',
-      type: itemType,
+      type: item.type || 'output',
     });
-    const viewUrl = `${opts.baseUrl}/view?${qs.toString()}`;
-    let buffer: Buffer, header: string | null;
-    try {
-      const viewRes = await fetch(viewUrl, {
-        method: 'GET',
-        headers: buildAuthHeaders(opts.apiKey),
-        signal: withTimeout(opts.signal, 120_000),
-      });
-      if (!viewRes.ok) {
-        await viewRes.body?.cancel();
-        throw localResponseError(viewRes.status, `Failed to download local output (HTTP ${viewRes.status})`, 'output');
-      }
-      header = viewRes.headers.get('content-type');
-      buffer = Buffer.from(await viewRes.arrayBuffer());
-    } catch (error) {
-      // A temporary preview can expire or disconnect independently of the result.
-      opts.signal?.throwIfAborted();
-      if (!(error instanceof Error)) throw error;
-      if (isPreview) tempDownloadFailure ??= error; else formalDownloadFailure ??= error;
-      continue;
+    const sourceUrl = `${opts.baseUrl}/view?${qs.toString()}`;
+    const viewRes = await fetch(sourceUrl, {
+      method: 'GET',
+      headers: buildAuthHeaders(opts.apiKey),
+      signal: withTimeout(opts.signal, 120_000),
+    });
+    if (!viewRes.ok) {
+      await viewRes.body?.cancel();
+      throw localResponseError(viewRes.status, `Failed to download local output (HTTP ${viewRes.status})`, 'output');
     }
-    const mimeType = matchingComfyMime(buffer, header, filename, opts.preferImages);
-    const declaredTarget = matchingComfyMime(Buffer.from([0]), null, filename, opts.preferImages) || matchingComfyMime(Buffer.from([0]), header, '', opts.preferImages);
-    if (!mimeType) { if (!isPreview && (declaredTarget || !matchingComfyMime(buffer, header, filename, !opts.preferImages))) invalidFormalOutput ??= new Error('Invalid local output media'); continue; }
-    outputs.push({ buffer, mimeType, sourceUrl: viewUrl });
-  }
-  if (!outputs.length) {
-    if (formalDownloadFailure) throw formalDownloadFailure; if (invalidFormalOutput) throw Object.assign(new Error('Local generation completed without usable output'), { code: 'LOCAL_OUTPUT_INVALID', cause: invalidFormalOutput }); if (tempDownloadFailure) throw tempDownloadFailure;
-    const kind = opts.preferImages ? 'image' : 'video'; throw Object.assign(new Error(`Local generation completed without usable ${kind} output`), { code: 'LOCAL_OUTPUT_INVALID' });
-  }
-  await opts.onProgress?.('Local generation complete'); return { outputs, predictionId: promptId };
+    const header = viewRes.headers.get('content-type');
+    return { buffer: Buffer.from(await viewRes.arrayBuffer()), header, sourceUrl };
+  });
+  await opts.onProgress?.('Local generation complete');
+  return { outputs, predictionId: promptId };
 }
 
 async function generateViaSglangVideo(opts: LocalVideoGenerationOptions): Promise<LocalGenerationResult> {
@@ -831,6 +806,10 @@ async function generateViaH3cCli(opts: LocalVideoGenerationOptions): Promise<Loc
   }
 }
 
+export function prepareLocalVideoWorkflow(referenceCount: number, numbers?: Record<string, number>, env?: NodeJS.ProcessEnv) {
+  return prepareComfyVideoWorkflow(workflowSpec('video', env), referenceCount, numbers);
+}
+
 export async function generateLocalVideo(
   opts: LocalVideoGenerationOptions,
   env?: NodeJS.ProcessEnv,
@@ -863,9 +842,12 @@ export async function generateLocalVideo(
   const frames = Math.max(24, Math.round((opts.duration ?? 5) * fps));
   const seed = opts.seed ?? Math.floor(Math.random() * 2_147_483_647);
   opts.signal?.throwIfAborted();
-  const custom = await prepareComfyVideoWorkflow(workflowSpec('video', env), {
+  // Frame modes also carry their first/last paths in referenceImages.
+  const referenceCount = opts.mode === 'reference-to-video' || (!opts.mode && !opts.image && !opts.lastImage)
+    ? opts.referenceImages?.length ?? 0 : 0;
+  const custom = await prepareLocalVideoWorkflow(referenceCount, {
     WIDTH: width, HEIGHT: height, FRAMES: frames, FPS: fps, SEED: seed,
-  });
+  }, env);
   const { comfyVideoPlan } = await import('./local-video-preflight.ts');
   const plan = custom ? undefined : await comfyVideoPlan(baseUrl, buildAuthHeaders(opts.apiKey), opts.model,
     Boolean(opts.image || opts.lastImage || opts.referenceImages?.length), opts.signal);
@@ -891,26 +873,15 @@ export async function generateLocalVideo(
 
   const workflow = custom ? custom({
     PROMPT: opts.prompt, NEGATIVE_PROMPT: opts.negativePrompt ?? '', MODEL: opts.model,
-    FIRST_FRAME: firstFrameName ?? '', LAST_FRAME: lastFrameName ?? '', REF_IMAGE_1: refImageNames[0] ?? '',
-  }) : await buildComfyVideoWorkflow({
-    plan,
-    prompt: opts.prompt,
-    width, height,
-    frames,
-    fps,
-    seed,
-    firstFrameName,
-    lastFrameName,
-    refImageNames,
+    FIRST_FRAME: firstFrameName ?? '', LAST_FRAME: lastFrameName ?? '',
+  }, refImageNames) : await buildComfyVideoWorkflow({
+    plan, prompt: opts.prompt, width, height, frames, fps, seed,
+    firstFrameName, lastFrameName, refImageNames,
   });
 
   return runComfyPromptAndDownload({
-    baseUrl,
-    apiKey: opts.apiKey,
-    workflow,
-    preferImages: false,
-    signal: opts.signal,
-    onProgress: opts.onProgress,
+    baseUrl, apiKey: opts.apiKey, workflow, preferImages: false,
+    signal: opts.signal, onProgress: opts.onProgress,
   });
 }
 
@@ -971,26 +942,19 @@ export async function generateLocalImage(
       }),
       signal: withTimeout(opts.signal, 120_000),
     });
-    const json = (await res.json()) as { data?: Array<{ b64_json?: string; url?: string }> };
-    const outputs: LocalMediaOutput[] = [];
-    for (const item of json.data ?? []) {
-      if (item.b64_json) {
-        outputs.push({ buffer: Buffer.from(item.b64_json, 'base64'), mimeType: 'image/png' });
-      } else if (item.url) {
-        const dlUrl = new URL(item.url, `${baseUrl}/`).toString();
-        const dl = await fetch(dlUrl, {
-          headers: buildAuthHeaders(opts.apiKey),
-          signal: withTimeout(opts.signal, 60_000),
-        });
-        if (!dl.ok) throw localResponseError(dl.status, `Failed to download local image (${dl.status})`, 'output');
-        outputs.push({
-          buffer: Buffer.from(await dl.arrayBuffer()),
-          mimeType: dl.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png',
-          sourceUrl: dlUrl,
-        });
-      }
-    }
-    if (!outputs.length) throw new Error('Local image endpoint returned no images');
+    const outputs = await readLocalImageOutputs(res, async url => {
+      const dlUrl = new URL(url, `${baseUrl}/`).toString();
+      const dl = await fetch(dlUrl, {
+        headers: buildAuthHeaders(opts.apiKey),
+        signal: withTimeout(opts.signal, 60_000),
+      });
+      if (!dl.ok) throw localResponseError(dl.status, `Failed to download local image (${dl.status})`, 'output');
+      return {
+        buffer: Buffer.from(await dl.arrayBuffer()),
+        mimeType: dl.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png',
+        sourceUrl: dlUrl,
+      };
+    });
     return { outputs };
   }
 

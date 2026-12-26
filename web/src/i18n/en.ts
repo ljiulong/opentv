@@ -586,5 +586,14 @@ export const en = {
       ],
     },
   },
+  dockAudio: {
+    musicDuration: 'Music Duration',
+    sfxDuration: 'Audio Duration',
+    trackRoleTitle: 'Timeline Track Role',
+    trackRoleHint: 'Controls stitch track mixing only; use Mode above to switch TTS/SFX/BGM',
+    trackVoiceover: 'Voiceover',
+    trackBgm: 'BGM',
+    trackSfx: 'SFX',
+  },
   voiceCompanion: voiceCompanionEn, openskydive: openskydiveEn, telemetry: enTelemetry,
 } as const;

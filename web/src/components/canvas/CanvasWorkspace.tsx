@@ -95,10 +95,8 @@ import {
 } from '@/utils/canvasInput';
 import { editRecoveryId } from './editRecovery';
 import { workflowTargets } from '@/store/workflowTargets';
-import {
-  validateCanvasNodeMediaHealth,
-  validateCanvasWorkflowInputs,
-} from '@shared/node-validation';
+import { validateCanvasNodeMediaHealth, validateCanvasWorkflowInputs } from '@shared/node-validation';
+import { hasActiveCanvasAgentTurn } from './DockAudioSpecSection';
 import { CanvasContextMenu, type CanvasContextMenuTarget } from './CanvasContextMenu';
 import {
   CanvasInteractionContext, type ActiveConnectState, type PendingConnectState, type PortQuickAddPayload,
@@ -237,10 +235,9 @@ const CanvasInner: React.FC = () => {
   const activeEntities = useAppStore((s) => s.getActiveProject()?.entities);
   const projectTags = useAppStore((s) => s.getActiveProject()?.tags);
   const canvasMediaHealth = useAppStore((s) =>
-    activeProjectId && activeCanvasId
-      ? s.canvasMediaHealth[`${activeProjectId}:${activeCanvasId}`]
-      : undefined,
+    activeProjectId && activeCanvasId ? s.canvasMediaHealth[`${activeProjectId}:${activeCanvasId}`] : undefined,
   );
+  const hasActiveAgentTurn = useAppStore((s) => hasActiveCanvasAgentTurn(s, activeProjectId, activeCanvasId));
   const selectedNodeIds = useAppStore((s) => s.selectedNodeIds);
   const selectedNodeId = useAppStore((s) => s.selectedNodeId);
   const selectedEdgeIds = useAppStore((s) => s.selectedEdgeIds);
@@ -443,16 +440,8 @@ const CanvasInner: React.FC = () => {
   // Rebind unsupported template models without changing the authored graph.
   const autoReboundRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (
-      !bootstrapped ||
-      accountStatus === null ||
-      providers.length === 0 ||
-      !activeProjectId ||
-      !activeCanvasId ||
-      !modelsLoaded ||
-      modelsStatus === 'loading' ||
-      modelsStatus === 'error'
-    ) {
+    if (hasActiveAgentTurn || !bootstrapped || accountStatus === null || providers.length === 0 ||
+        !activeProjectId || !activeCanvasId || !modelsLoaded || modelsStatus === 'loading' || modelsStatus === 'error') {
       return;
     }
     if (!canvas || useAppStore.getState().getActiveCanvas() !== canvas) return;
@@ -473,7 +462,7 @@ const CanvasInner: React.FC = () => {
       return { ...node, data: { ...node.data, ...patch } };
     });
     if (changed) setNodes(nodes);
-  }, [bootstrapped, accountStatus, activeProjectId, activeCanvasId, canvas, models, providers, modelsLoaded, modelsStatus, modelWarnings, setNodes]);
+  }, [hasActiveAgentTurn, bootstrapped, accountStatus, activeProjectId, activeCanvasId, canvas, models, providers, modelsLoaded, modelsStatus, modelWarnings, setNodes]);
 
   const schedule = useScopedTimeout();
 

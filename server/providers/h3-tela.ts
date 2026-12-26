@@ -1,4 +1,5 @@
 import { localImageFetch } from './local-image.ts';
+import { readLocalImageOutputs } from './local-image-output.ts';
 import { localModelCount } from './local-probe.ts';
 import { localResponseError } from './local-diagnostics.ts';
 import { localVideoJobState } from './local-video-job.ts';
@@ -497,27 +498,18 @@ export async function generateViaTelaImage(
     signal: withTimeout(opts.signal, 120_000),
   });
 
-  const json = (await res.json()) as { data?: Array<{ b64_json?: string; url?: string }> };
-  const outputs: TelaMediaOutput[] = [];
-  for (const item of json.data ?? []) {
-    if (item.b64_json) {
-      outputs.push({ buffer: Buffer.from(item.b64_json, 'base64'), mimeType: 'image/png' });
-    } else if (item.url) {
-      const dlUrl = new URL(item.url, `${rootUrl}/`).toString();
-      const dl = await fetch(dlUrl, {
-        headers: buildHeaders(opts.apiKey),
-        signal: withTimeout(opts.signal, 60_000),
-      });
-      if (!dl.ok) throw localResponseError(dl.status, `Failed to download Tela image (${dl.status})`, 'output');
-      outputs.push({
-        buffer: Buffer.from(await dl.arrayBuffer()),
-        mimeType: dl.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png',
-        sourceUrl: dlUrl,
-      });
-    }
-  }
-  if (!outputs.length) {
-    throw new Error('Tela image endpoint returned no images');
-  }
+  const outputs = await readLocalImageOutputs(res, async url => {
+    const dlUrl = new URL(url, `${rootUrl}/`).toString();
+    const dl = await fetch(dlUrl, {
+      headers: buildHeaders(opts.apiKey),
+      signal: withTimeout(opts.signal, 60_000),
+    });
+    if (!dl.ok) throw localResponseError(dl.status, `Failed to download Tela image (${dl.status})`, 'output');
+    return {
+      buffer: Buffer.from(await dl.arrayBuffer()),
+      mimeType: dl.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png',
+      sourceUrl: dlUrl,
+    };
+  });
   return { outputs };
 }

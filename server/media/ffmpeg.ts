@@ -3,6 +3,8 @@ import { renderCaptions } from './appkit-captions.ts';
 import { incomingTransition, transitionDurationSec } from '../../shared/editor-transition.ts';
 import type { SubtitleStyleKind } from '../../shared/types.ts';
 import { editorAss } from './editor-captions.ts';
+import { probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
+import { hasCompleteStillImage, type StillImageDemuxer } from './image-integrity.ts';
 import { runCommand as execFileAsync } from '../child-processes.ts';
 import { existsSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
@@ -259,17 +261,18 @@ export async function probeMedia(filePath: string, signal?: AbortSignal, allowed
   }
   const fileStat = await stat(filePath);
   const ext = path.extname(filePath).toLowerCase();
+  // Scope the -f override to remakeFormats.image so animated WebP/GIF probing stays intact.
+  const demuxer = allowedFormats === remakeFormats.image ? await stillImageDemuxer(filePath) : undefined;
+  if (demuxer && !await hasCompleteStillImage(filePath, demuxer, fileStat.size, signal)) {
+    throw new Error('Incomplete or truncated image container');
+  }
 
   const { stdout } = await execFileAsync(
     ffprobe,
     [
-      '-v',
-      'quiet',
-      '-print_format',
-      'json',
-      '-show_format',
-      '-show_streams',
+      '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams',
       ...(allowedFormats ? ['-protocol_whitelist', 'file', '-format_whitelist', allowedFormats] : []),
+      ...(demuxer ? ['-f', demuxer] : []),
       filePath,
     ],
     { signal, timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
@@ -298,7 +301,7 @@ export async function probeMedia(filePath: string, signal?: AbortSignal, allowed
     Number(audioStream?.duration) ||
     0;
 
-  const durationSec = !IMAGE_EXTENSIONS.has(ext) && Number.isFinite(rawDuration)
+  const durationSec = !IMAGE_EXTENSIONS.has(ext) && !demuxer && Number.isFinite(rawDuration)
     ? Number(rawDuration.toFixed(3))
     : 0;
 
@@ -331,33 +334,7 @@ async function runFfmpeg(ffmpegBin: string, args: string[], timeout = 300_000, s
   }
 }
 
-const encoders = new Map<string, Promise<string>>();
-
-async function probeEncoder(ffmpeg: string): Promise<string> {
-  const stdout = await runFfmpeg(ffmpeg, ['-hide_banner', '-encoders'], 15_000);
-  if (/\blibx264\b/.test(stdout)) return 'libx264';
-  if (/\blibopenh264\b/.test(stdout)) return 'libopenh264';
-  throw new Error('FFmpeg needs libopenh264 or libx264 to export H.264 video');
-}
-
-export async function videoEncoderArgs(ffmpeg: string, width: number, height: number, fps: number): Promise<string[]> {
-  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0) || !Number.isFinite(fps) || fps <= 0) {
-    throw new Error('Expected positive integer width and height and a positive finite frame rate');
-  }
-  // Share concurrent probes, but allow a retry after a timeout or transient failure.
-  let probe = encoders.get(ffmpeg);
-  if (!probe) {
-    probe = probeEncoder(ffmpeg).catch(error => {
-      encoders.delete(ffmpeg);
-      throw error;
-    });
-    encoders.set(ffmpeg, probe);
-  }
-  const encoder = await probe;
-  if (encoder === 'libx264') return ['-c:v', encoder, '-preset', 'fast', '-crf', '20'];
-  const bitrate = Math.min(50_000_000, Math.max(500_000, Math.round(width * height * fps * 0.15)));
-  return ['-c:v', encoder, '-b:v', String(bitrate)];
-}
+export { probeEncoder, videoEncoderArgs };
 
 // Older libass builds cannot wrap CJK text without spaces. Balance the
 // lines and prefer a natural pause, without modifying the sidecar SRT.
@@ -1147,7 +1124,13 @@ export async function convertRemakePortrait(input: string, output: string) {
   const { ffmpeg } = await resolveMediaBinaries();
   if (!ffmpeg) throw new Error('FFmpeg unavailable');
   await probeRemakeInput(input, 'image');
-  await runFfmpeg(ffmpeg, ['-y', '-i', input, '-frames:v', '1', output]);
+  const demuxer = await stillImageDemuxer(input);
+  await runFfmpeg(ffmpeg, [
+    '-y', '-xerror', '-err_detect', 'explode',
+    '-protocol_whitelist', 'file', '-format_whitelist', remakeFormats.image,
+    ...(demuxer ? ['-f', demuxer] : []),
+    '-i', input, '-frames:v', '1', output,
+  ]);
 }
 
 export async function trimRemakeSource(input: string, output: string, start: number, duration: number) {
@@ -1557,15 +1540,16 @@ export async function renderStillKenBurnsClip(
 
 // Pin known stills to single-file demuxers. Auto-probing can choose image2
 // (and interpret literal %d filenames as sequences), even for ordinary JPEGs.
-export async function stillImageDemuxer(file: string) {
+export async function stillImageDemuxer(file: string): Promise<StillImageDemuxer | undefined> {
   const handle = await open(file, 'r');
   try {
     const header = Buffer.alloc(12);
-    await handle.read(header, 0, header.length, 0);
-    if (header.readUIntBE(0, 3) === 0xffd8ff) return 'jpeg_pipe';
-    if (header.readUInt32BE() === 0x89504e47) return 'png_pipe';
-    if (header.toString('latin1', 0, 2) === 'BM') return 'bmp_pipe';
-    if (header.toString('latin1', 0, 4) === 'RIFF' && header.toString('latin1', 8) === 'WEBP') return 'webp_pipe';
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead >= 3 && header.readUIntBE(0, 3) === 0xffd8ff) return 'jpeg_pipe';
+    if (bytesRead >= 4 && header.readUInt32BE() === 0x89504e47) return 'png_pipe';
+    if (bytesRead >= 2 && header.toString('latin1', 0, 2) === 'BM') return 'bmp_pipe';
+    if (bytesRead >= 6 && /^GIF8[79]a$/.test(header.toString('latin1', 0, 6))) return 'gif';
+    if (bytesRead >= 12 && header.toString('latin1', 0, 4) === 'RIFF' && header.toString('latin1', 8) === 'WEBP') return 'webp_pipe';
   } finally {
     await handle.close();
   }

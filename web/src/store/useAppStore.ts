@@ -1211,6 +1211,7 @@ function createAppStore(
   let accountLifetime = new AbortController();
   let setupLifetime = new AbortController();
   const sessionLoadSeq = new Map<string, number>();
+  const inFlightSessionLoads = new Map<string, number>();
 
   function bumpSessionLoadSeq(key: string): number {
     const next = (sessionLoadSeq.get(key) ?? 0) + 1;
@@ -4153,52 +4154,52 @@ function createAppStore(
     const targetCanvasId = canvasId?.trim() || undefined;
     const beforeTasks = get().agentTasks;
     const projectName = get().projects.find((p) => p.id === projectId)?.name;
+    inFlightSessionLoads.set(projectId, (inFlightSessionLoads.get(projectId) ?? 0) + 1);
+    const settleSessionLoad = () => {
+      if (lifetime.signal.aborted) return;
+      const remaining = Math.max(0, (inFlightSessionLoads.get(projectId) ?? 1) - 1);
+      if (remaining === 0) {
+        inFlightSessionLoads.delete(projectId);
+        set((state) => (state.sessions[projectId] === undefined ? { sessions: { ...state.sessions, [projectId]: [] } } : state));
+      } else {
+        inFlightSessionLoads.set(projectId, remaining);
+      }
+    };
+    const seqKey = targetCanvasId ? canvasKey(projectId, targetCanvasId) : `project:${projectId}`;
+    const seq = bumpSessionLoadSeq(seqKey);
     if (targetCanvasId) {
-      const key = canvasKey(projectId, targetCanvasId);
-      const seq = bumpSessionLoadSeq(key);
       try {
         const list = await api.listAgentSessions(projectId, targetCanvasId);
-        if (lifetime.signal.aborted || sessionLoadSeq.get(key) !== seq) return;
+        if (lifetime.signal.aborted || sessionLoadSeq.get(seqKey) !== seq) return;
         set((state) => {
           const proj = state.projects.find((p) => p.id === projectId);
           const legacyCanvasId = resolveLegacyCanvasId(proj?.canvases);
-          const merged = mergeProjectSessionsForCanvas(
-            state.sessions[projectId] ?? [],
-            list,
-            targetCanvasId,
-            legacyCanvasId,
-          );
-          const curActive = state.activeSessionId[key];
+          const merged = mergeProjectSessionsForCanvas(state.sessions[projectId] ?? [], list, targetCanvasId, legacyCanvasId);
+          const curActive = state.activeSessionId[seqKey];
           const nextActive = curActive && list.some((s) => s.id === curActive) ? curActive : list[0]?.id ?? '';
           return {
             sessions: { ...state.sessions, [projectId]: merged },
             agentTasks: mergeAgentSnapshot(beforeTasks, state.agentTasks, [
               ...list.map((session) => summarizeAgentSession(session, proj?.name ?? projectName)),
-              ...state.agentTasks.filter(
-                (task) => !(task.projectId === projectId && sessionBelongsToCanvas(task, targetCanvasId, legacyCanvasId)),
-              ),
+              ...state.agentTasks.filter((task) => !(task.projectId === projectId && sessionBelongsToCanvas(task, targetCanvasId, legacyCanvasId))),
             ]),
-            activeSessionId: {
-              ...state.activeSessionId,
-              [key]: nextActive,
-            },
+            activeSessionId: { ...state.activeSessionId, [seqKey]: nextActive },
           };
         });
       } catch {
-        // ignore
+        // Transient failure still releases hydration in finally so auto-rebind is not blocked forever.
+      } finally {
+        settleSessionLoad();
       }
       return;
     }
 
     const before = get().sessions[projectId] ?? [];
-    const projSeqKey = `project:${projectId}`;
-    bumpSessionLoadSeq(projSeqKey);
     try {
       const list = await api.listAgentSessions(projectId);
       if (lifetime.signal.aborted) return;
       set((state) => {
         const nextList = mergeAgentSnapshot(before, state.sessions[projectId] ?? [], list);
-
         const proj = state.projects.find((p) => p.id === projectId);
         const legacyCanvasId = resolveLegacyCanvasId(proj?.canvases);
         const nextActive = { ...state.activeSessionId };
@@ -4206,13 +4207,8 @@ function createAppStore(
         for (const [key, sid] of Object.entries(nextActive)) {
           if (!key.startsWith(prefix) || !sid) continue;
           const cid = key.slice(prefix.length);
-          const stillValid = nextList.some(
-            (s) => s.id === sid && sessionBelongsToCanvas(s, cid, legacyCanvasId),
-          );
-          if (!stillValid) {
-            nextActive[key] =
-              nextList.find((s) => sessionBelongsToCanvas(s, cid, legacyCanvasId))?.id ?? '';
-          }
+          const stillValid = nextList.some((s) => s.id === sid && sessionBelongsToCanvas(s, cid, legacyCanvasId));
+          if (!stillValid) nextActive[key] = nextList.find((s) => sessionBelongsToCanvas(s, cid, legacyCanvasId))?.id ?? '';
         }
         return {
           sessions: { ...state.sessions, [projectId]: nextList },
@@ -4224,7 +4220,9 @@ function createAppStore(
         };
       });
     } catch {
-      // ignore
+      // Transient failure still releases hydration in finally so auto-rebind is not blocked forever.
+    } finally {
+      settleSessionLoad();
     }
   },
 
@@ -4996,7 +4994,7 @@ function createAppStore(
         setupLifetime = new AbortController();
       }
       pendingSelections.clear();
-      blockingAgentSessions.clear();
+      blockingAgentSessions.clear(); inFlightSessionLoads.clear();
       store.setState({
         sessions: {}, activeSessionId: {}, agentTasks: [], rejectedTurns: {}, fundingWaits: undefined, pendingAgentMention: null,
         // Signing in via provider setup still requires an explicit Continue.

@@ -9,13 +9,22 @@ import { importProjectZip } from '../server/projects/archive.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 
 const root = join(import.meta.dirname, '..');
-const readmes = ['README.md', 'README.zh-CN.md', 'README.ja.md', 'README.ko.md', 'README.id.md', 'README.th.md', 'README.tr.md', 'README.es.md', 'README.de.md'];
+const readmes = ['README.md', 'README.zh-CN.md', 'README.zh-TW.md', 'README.ja.md', 'README.ko.md', 'README.id.md', 'README.th.md', 'README.tr.md', 'README.es.md', 'README.de.md'];
 
 test('the contributor guide clones the current fork and enters its default directory', async () => {
   const guide = await readFile(join(root, 'CONTRIBUTING.md'), 'utf8');
   const [, repo] = BRAND.repositorySlug.split('/');
   const commands = guide.match(/^git clone [^\r\n]+\r?\ncd [^\r\n]+/m)?.[0].split(/\r?\n/);
   assert.deepEqual(commands, [`git clone https://github.com/<your-handle>/${repo}.git`, `cd ${repo}`]);
+});
+
+test('each README links to every other language above the Quick Start', async () => {
+  for (const file of readmes) {
+    const header = (await readFile(join(root, file), 'utf8')).split('<a id="quick-start"></a>')[0];
+    for (const target of readmes) {
+      if (target !== file) assert.ok(header.includes('](' + target + ')'), file + ' is missing ' + target);
+    }
+  }
 });
 
 test('each Quick Start links to stable desktop installers before the GitHub fallback', async () => {
