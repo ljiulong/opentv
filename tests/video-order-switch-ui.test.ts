@@ -264,51 +264,75 @@ for (const both of [true, false]) {
   });
 }
 
-test('runNode preserves pending order take specs only while inputs remain unchanged', async t => {
+test('runNode keeps video settings downgrade confirmation for stale pending receipts and blocks submission when declined', async t => {
   const { store, api } = await loadUi(t);
   const calls: string[] = [];
-  const kling = {
-    id: 'opendesign:kling-video-v4', name: 'kling-video-v4', displayName: 'Kling V4',
+  const happywanLite = {
+    id: 'opendesign:happywan-lite', name: 'happywan-lite', displayName: 'HappyWan Lite',
     providerId: 'opendesign-account', providerKind: 'opendesign-account', modality: 'video',
     available: true, categories: ['TEXT-TO-VIDEO'], costTier: 'standard', supportedModes: ['text-to-video'],
-    capabilities: { durations: [8, 10], defaultDuration: 10, resolutions: ['1080p'], defaultResolution: '1080p', aspectRatios: ['16:9'], defaultAspectRatio: '16:9' },
+    capabilities: { durations: [4], defaultDuration: 4, resolutions: ['480p'], defaultResolution: '480p', aspectRatios: ['9:16'], defaultAspectRatio: '9:16' },
   };
-  const baseNode = film(kling.id, { mode: undefined, durationSec: undefined, resolution: undefined, aspectRatio: undefined });
-  seed(store, baseNode, calls);
+  const downgradeNode = film(happywanLite.id, { mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '9:16' });
+  seed(store, downgradeNode, calls);
   let dispatchedArgs: unknown[] | undefined;
-  api.runNode = async (...args: unknown[]) => { dispatchedArgs = args; return { canvas: canvasOf(baseNode) }; };
+  let runCalls = 0;
+  api.runNode = async (...args: unknown[]) => {
+    runCalls += 1;
+    dispatchedArgs = args;
+    return { canvas: canvasOf(downgradeNode) };
+  };
   const [current] = store.getState().projects as ProjectMetadata[];
+  // Studio still holds a pending receipt (serialized without take specs) that the server may have already marked failed.
+  const staleReceipt = order({
+    id: 'ord-stale-hw',
+    waitTimedOut: undefined,
+    inputKey: videoOrderInputKey(project, canvasOf(downgradeNode), downgradeNode),
+    take: { id: 't0', createdAt: '', prompt: 'neon rain', modelId: happywanLite.id },
+  });
   store.setState({
-    models: [kling],
+    locale: 'en-US',
+    models: [happywanLite],
     providers: [{ id: 'opendesign-account', kind: 'opendesign-account', name: 'OpenDesign', enabled: true, hasApiKey: true }],
-    projects: [{
-      ...current,
-      videoOrders: [order({
-        id: 'ord-same', waitTimedOut: undefined,
-        inputKey: videoOrderInputKey(project, canvasOf(baseNode), baseNode),
-        take: { id: 't0', createdAt: '', prompt: 'neon rain', modelId: kling.id, mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '16:9' },
-      })],
-    }],
+    projects: [{ ...current, videoOrders: [staleReceipt] }],
+    requestConfirmation: async (message: string) => {
+      calls.push('confirm:' + message);
+      return false;
+    },
   });
-  await store.getState().runNode('film');
-  assert.deepEqual({ ...(dispatchedArgs?.[6] as Record<string, unknown>) }, { film: { durationSec: 8, resolution: '1080p' } });
-  assert.ok(!calls.some(c => /video settings|视频规格/.test(c)), calls.join('\n'));
 
-  const changedNode = film(kling.id, { mode: undefined, durationSec: 10, resolution: undefined, aspectRatio: undefined });
-  const prior8sNode = film(kling.id, { mode: undefined, durationSec: 8, resolution: undefined, aspectRatio: undefined });
+  // Declining the downgrade confirmation prevents submission even with the stale pending receipt.
+  await store.getState().runNode('film');
+  assert.equal(runCalls, 0);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /video settings/i);
+  assert.match(calls[0], /8s 1080p → 4s 480p/);
+
+  // Accepting the downgrade confirmation followed by the generic charge warning submits with resolved specs.
+  calls.length = 0;
   store.setState({
-    canvases: { 'p:c': canvasOf(changedNode) },
-    projects: [{
-      ...current,
-      videoOrders: [order({
-        id: 'ord-changed', waitTimedOut: undefined,
-        inputKey: videoOrderInputKey(project, canvasOf(prior8sNode), prior8sNode),
-        take: { id: 't1', createdAt: '', prompt: 'neon rain', modelId: kling.id, mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '16:9' },
-      })],
-    }],
+    requestConfirmation: async (message: string) => {
+      calls.push('confirm:' + message);
+      return true;
+    },
   });
   await store.getState().runNode('film');
-  assert.deepEqual({ ...(dispatchedArgs?.[6] as Record<string, unknown>) }, { film: { durationSec: 10, resolution: '1080p' } });
+  assert.equal(runCalls, 1);
+  assert.equal(calls.length, 2, calls.join('\n'));
+  assert.match(calls[0], /8s 1080p → 4s 480p/);
+  assert.deepEqual({ ...(dispatchedArgs?.[6] as Record<string, unknown>) }, { film: { durationSec: 4, resolution: '480p' } });
+
+  // Guaranteed recovery-only orders (e.g. waitTimedOut unchanged receipt) still recover directly without prompting.
+  calls.length = 0;
+  const recovered: string[] = [];
+  store.setState({
+    projects: [{ ...current, videoOrders: [{ ...staleReceipt, id: 'ord-recover-only', waitTimedOut: 'needs_reconciliation' }] }],
+    recoverVideoOrder: async (id: string) => { recovered.push(id); },
+  });
+  await store.getState().runNode('film');
+  assert.deepEqual(recovered, ['ord-recover-only']);
+  assert.equal(runCalls, 1);
+  assert.deepEqual(calls, []);
 });
 
 test('transient loadSessions failures release unhydrated auto-rebind guard without clearing hydrated sessions or dropping concurrent SSE loads', async t => {

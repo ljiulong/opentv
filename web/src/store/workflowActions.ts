@@ -96,7 +96,6 @@ export async function runNode(
   const activeEntities = get().getActiveProject()?.entities;
   const mediaHealth = get().canvasMediaHealth[canvasKey(activeProjectId, activeCanvasId)];
   const requestedNode = targetNode ? applyNodeOverrides(targetNode, overrides) : targetNode;
-  const preservingExistingOrder = Boolean(lastOrder && !changed && !supersede && (lastOrder.status === 'pending' || lastOrder.status === 'succeeded'));
   const needsReview = Boolean(!recoveringMedia && currentCanvas && targetNode && !Object.keys(overrides ?? {}).length &&
     reviewRow(currentCanvas, targetNode, models, new Set([nodeId]), activeProject?.aspectRatio).state !== 'run');
   if (targetNode && !recoveringMedia) {
@@ -178,13 +177,8 @@ export async function runNode(
       return;
     }
     if (availability.videoSpec) {
-      expectedVideoSpecs[nodeId] = preservingExistingOrder && lastOrder?.take
-        ? {
-            durationSec: lastOrder.take.durationSec ?? availability.videoSpec.durationSec,
-            resolution: lastOrder.take.resolution ?? availability.videoSpec.resolution,
-          }
-        : availability.videoSpec;
-      if (!needsReview && !preservingExistingOrder && !await confirmVideoSettings([requestedNode], expectedVideoSpecs, locale === 'zh-CN', get().requestConfirmation, { models, providers })) return;
+      expectedVideoSpecs[nodeId] = availability.videoSpec;
+      if (!needsReview && !await confirmVideoSettings([requestedNode], expectedVideoSpecs, locale === 'zh-CN', get().requestConfirmation, { models, providers })) return;
     }
   }
 
