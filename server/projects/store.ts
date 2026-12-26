@@ -437,7 +437,7 @@ export class ProjectStore {
     this.imageBatches = this.mediaBatches;
     this.settingsLocale = options.settingsLocale;
     this.hosted = options.hosted ?? false;
-    this.library = new LibraryWriter(requireProjectsLocation(env, { projectsRoot }), env.OPENTV_PROJECTS_REVISION);
+    this.library = new LibraryWriter(requireProjectsLocation(env, { projectsRoot }), env.OPENTV_PROJECTS_REVISION, env);
   }
 
   private readonly files = projectFiles(() => this.library.assertCurrent());

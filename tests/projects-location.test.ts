@@ -869,3 +869,72 @@ test('unuse cannot rediscover a binding on another volume after a successful hea
   assert.equal(await readFile(file, 'utf8'), 'replacement');
   assert.equal(await readFile(path.join(old, '.opentv.json'), 'utf8'), 'original');
 });
+
+test('OPENTV_LIBRARY_LOCKS_DIR isolates library locks out of the home directory in test mode', async t => {
+  const { home } = await fixture(t);
+  const projectsDir = path.join(home, 'isolated-projects');
+  const emptyEnvDir = path.join(home, 'empty-env-projects');
+  const lockDir = path.join(home, 'isolated-locks');
+  const homeLockDir = path.join(home, '.opentv-library-locks');
+  const systemRoot = rawProcessEnv().SystemRoot;
+  const runProbe = (extraEnv: Record<string, string>, script: string, ...args: string[]) => spawnSync(
+    process.execPath,
+    ['--experimental-strip-types', '--input-type=module', '-e', script, ...args],
+    {
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        ...(systemRoot ? { SystemRoot: systemRoot } : {}),
+        OPENTV_TELEMETRY: '0',
+        OPENTV_PRISM_ENV: 'off',
+        ...extraEnv,
+      },
+      encoding: 'utf8',
+    },
+  );
+
+  const isolated = runProbe({ OPENTV_TEST_MODE: '1', OPENTV_LIBRARY_LOCKS_DIR: lockDir }, `
+    import assert from 'node:assert/strict';
+    import { ProjectStore } from './server/projects/store.ts';
+    import { identifyLibrary, LibraryWriter, withLibraryMaintenance } from './server/projects/library-lock.ts';
+    import { requireProjectsLocation } from './server/projects/location.ts';
+    const [dir, emptyDir] = process.argv.slice(1);
+    const store = new ProjectStore(dir, {}, process.env);
+    await store.library.run(() => store.createProject({ name: 'Isolated' }));
+    const emptyEnvStore = new ProjectStore(emptyDir, {}, {});
+    await emptyEnvStore.library.run(() => emptyEnvStore.createProject({ name: 'Empty Env' }));
+    const writer = new LibraryWriter(requireProjectsLocation({}, { projectsRoot: emptyDir }));
+    await withLibraryMaintenance([identifyLibrary(emptyDir)], {}, async () => {
+      assert.throws(() => writer.enter(), { code: 'library_busy' });
+    });
+  `, projectsDir, emptyEnvDir);
+  assert.equal(isolated.status, 0, isolated.stdout + isolated.stderr);
+  const lockFiles = await readdir(lockDir);
+  assert.equal(lockFiles.filter(name => name.endsWith('.gate')).length, 2);
+  assert.equal(lockFiles.filter(name => name.endsWith('.writers')).length, 2);
+  assert.equal(existsSync(homeLockDir), false);
+
+  const explicitOptOutDir = path.join(home, 'opt-out-projects');
+  const explicitOptOut = runProbe({ OPENTV_TEST_MODE: '1', OPENTV_LIBRARY_LOCKS_DIR: path.join(home, 'opt-out-locks') }, `
+    import { ProjectStore } from './server/projects/store.ts';
+    const dir = process.argv[1];
+    const optOut = new ProjectStore(dir, {}, { OPENTV_TEST_MODE: '0' });
+    await optOut.library.run(() => optOut.createProject({ name: 'Opt Out' }));
+    const cleared = new ProjectStore(dir, {}, { OPENTV_LIBRARY_LOCKS_DIR: '' });
+    await cleared.library.run(() => cleared.createProject({ name: 'Cleared' }));
+  `, explicitOptOutDir);
+  assert.equal(explicitOptOut.status, 0, explicitOptOut.stdout + explicitOptOut.stderr);
+  assert.equal(existsSync(path.join(home, 'opt-out-locks')), false);
+  assert.ok((await readdir(homeLockDir)).some(name => name.endsWith('.writers')));
+
+  await rm(homeLockDir, { recursive: true, force: true });
+  const nonTestLockDir = path.join(home, 'ignored-locks');
+  const nonTest = runProbe({ OPENTV_LIBRARY_LOCKS_DIR: nonTestLockDir }, `
+    import { ProjectStore } from './server/projects/store.ts';
+    const store = new ProjectStore(process.argv[1], {}, process.env);
+    await store.library.run(() => store.createProject({ name: 'Non Test' }));
+  `, projectsDir);
+  assert.equal(nonTest.status, 0, nonTest.stdout + nonTest.stderr);
+  assert.equal(existsSync(nonTestLockDir), false);
+  assert.ok((await readdir(homeLockDir)).some(name => name.endsWith('.writers')));
+});

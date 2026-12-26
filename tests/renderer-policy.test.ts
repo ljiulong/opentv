@@ -18,10 +18,28 @@ it('adds only the configured loopback ASR origin to connect-src', () => {
   const html = '<script data-otv-theme-boot>init()</script>';
   const base = rendererPolicy(html);
   const policy = (url: string) => rendererPolicy(html, undefined, false, url);
-  for (const origin of ['ws://localhost:9090', 'ws://127.0.0.1:8082']) {
+  for (const origin of ['ws://localhost:9090', 'ws://127.0.0.1:8082', 'ws://[::1]:8082']) {
     assert.equal(policy(origin + '/asr?lang=en'), base.replace(/connect-src [^;]+/, '$& ' + origin));
   }
-  for (const url of ['ws://localhost.example:8082', 'ws://127.0.0.1@outside.invalid', 'wss://localhost:8082', 'bad']) {
+  for (const url of [
+    'ws://localhost.example:8082',
+    'ws://127.0.0.1@outside.invalid',
+    'ws://user@[::1]:8082',
+    'wss://localhost:8082',
+    'wss://[::1]:8082',
+    'bad',
+  ]) {
     assert.equal(policy(url), base);
+  }
+});
+
+it('allows IPv6 loopback and HTTPS collector origins without credentials', () => {
+  const html = '<script data-otv-theme-boot>init()</script>';
+  const base = rendererPolicy(html);
+  for (const origin of ['http://[::1]:4318', 'https://collector.example']) {
+    assert.equal(rendererPolicy(html, origin + '/events'), base.replace(/connect-src [^;]+/, '$& ' + origin));
+  }
+  for (const url of ['http://evil.invalid/events', 'http://user@[::1]:4318/events', 'https://user@collector.example/events']) {
+    assert.equal(rendererPolicy(html, url), base);
   }
 });

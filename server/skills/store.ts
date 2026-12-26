@@ -864,13 +864,13 @@ export class SkillStore {
   }
 
   async readActiveGuide(skill: SkillRecord) {
-    if (skill.origin !== 'community') return (await this.readSkillFileBytes(skill.id)).bytes;
+    if (!skill.enabled) throw new SkillStoreError('SKILL_DISABLED', `Skill "${skill.id}" is disabled.`, 409);
+    if (skill.origin !== 'community') return (await this.readSkillFileBytes(skill.id, 'SKILL.md', { requireEnabled: true })).bytes;
     const { installedGuide } = await import('./marketplace.ts');
     const target = this.getInstallTargets().find(t => t.id === skill.installedHosts[0]);
     const dir = target && path.join(target.skillsDirectory, skill.id);
-    if (!skill.enabled || !dir || !await installedGuide(dir)) {
-      throw new SkillStoreError('SKILL_NOT_INSTALLED', 'Community skill is unavailable.', 409);
-    }
+    if ((await this.readDisabledIds()).has(skill.id)) throw new SkillStoreError('SKILL_DISABLED', `Skill "${skill.id}" is disabled.`, 409);
+    if (!dir || !await installedGuide(dir)) throw new SkillStoreError('SKILL_NOT_INSTALLED', 'Community skill is unavailable.', 409);
     return readSafeFileWithin(dir, 'SKILL.md');
   }
 
@@ -950,19 +950,15 @@ export class SkillStore {
   async readSkillFileBytes(
     idOrSlug: string,
     relPath = 'SKILL.md',
+    options?: { requireEnabled?: boolean },
   ): Promise<{ skill: SkillRecord; file: SkillFileManifestEntry; bytes: Buffer }> {
-    if (!isSafeSkillRelativePath(relPath)) {
-      throw new SkillStoreError('SKILL_PATH_UNSAFE', `Unsafe skill file path: ${relPath}`, 400);
-    }
+    if (!isSafeSkillRelativePath(relPath)) throw new SkillStoreError('SKILL_PATH_UNSAFE', `Unsafe skill file path: ${relPath}`, 400);
     const found = await this.findSkillWithBundle(idOrSlug);
-    if (!found) {
-      throw new SkillStoreError('SKILL_NOT_FOUND', `Skill not found: ${idOrSlug}`, 404);
-    }
+    if (!found) throw new SkillStoreError('SKILL_NOT_FOUND', `Skill not found: ${idOrSlug}`, 404);
     const { skill, bundle } = found;
+    if (options?.requireEnabled && !skill.enabled) throw new SkillStoreError('SKILL_DISABLED', `Skill "${skill.id}" is disabled.`, 409);
     const fileEntry = skill.files.find((f) => f.path === relPath);
-    if (!fileEntry) {
-      throw new SkillStoreError('SKILL_FILE_NOT_FOUND', `File "${relPath}" is not registered in skill "${skill.id}"`, 404);
-    }
+    if (!fileEntry) throw new SkillStoreError('SKILL_FILE_NOT_FOUND', `File "${relPath}" is not registered in skill "${skill.id}"`, 404);
     return this.readCatalogFile(skill, bundle, fileEntry);
   }
 

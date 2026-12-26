@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { AgentRuntime } from '../server/agents/runtime.ts';
+import { textProviderId } from '../server/agents/session-provider.ts';
 import { currentTextTarget, describeTextTarget } from '../server/agents/text-target.ts';
+import { agentModelRequest, agentProviderModelId } from '../shared/agent-model-id.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { generateAtlasText } from '../server/providers/atlascloud.ts';
 import { generateCompatibleText } from '../server/providers/compatible.ts';
@@ -205,4 +207,14 @@ test('account reauthorization keeps the recipient but never accepts a stale runt
   assert.equal(await currentTextTarget(providers, providerId, { ...resumed, workspaceId: 'studio-two' }), null);
   owner = 'B';
   assert.notEqual((await currentTextTarget(providers, providerId, resumed))?.id, original.id);
+});
+
+test('agentModelRequest decodes valid BYOK IDs and never throws on malformed percent-encoding', () => {
+  const encoded = agentProviderModelId('local:one', 'gpt-4o');
+  assert.deepEqual(agentModelRequest(encoded), { providerId: 'local:one', model: 'gpt-4o' });
+  assert.equal(textProviderId(encoded), 'local:one');
+  for (const malformed of ['byok:%E0%A4%A:gpt-4o', 'byok:bad%2:gpt-4o', 'byok:%:gpt-4o']) {
+    assert.deepEqual(agentModelRequest(malformed), { model: malformed });
+    assert.equal(textProviderId(malformed), undefined);
+  }
 });

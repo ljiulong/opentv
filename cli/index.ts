@@ -140,7 +140,7 @@ export async function runCli(
           binding = { filePath: binding.filePath };
         }
         if (localLibrary) {
-          writer = new LibraryWriter(location);
+          writer = new LibraryWriter(location, undefined, env);
           // A listening server already opened this library. Never initialize it again.
           if (reported) identifyLibrary(location.dir);
         }

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { resolveTestLibraryLocksDir } from '../config-path.ts';
 import { readPreference, sameProjectRoot, type ProjectsLocation } from './location.ts';
 
 type Failure = 'library_missing' | 'library_replaced' | 'library_stale' | 'library_busy' | 'library_unavailable';
@@ -62,19 +63,31 @@ function key(root: Root) {
   return createHash('sha256').update(root.volumeId + ':' + root.id).digest('hex');
 }
 
+const INITIAL_HOME_DIR = os.homedir();
+
+function testLockDirectory(env?: NodeJS.ProcessEnv): string | undefined {
+  return resolveTestLibraryLocksDir(env);
+}
+
+function lockDirectory(testLockDir?: string) {
+  const currentHome = os.homedir();
+  if (testLockDir && currentHome === INITIAL_HOME_DIR) return path.resolve(testLockDir);
+  return path.join(currentHome, '.opentv-library-locks');
+}
+
 // Publish the preference address under the same per-user gates as writers.
 // A crash needs no cleanup: only a still-pending preference for this identity
 // closes admission, even to a tool using a different profile or explicit path.
-function reservation(id: string) {
-  return path.join(os.homedir(), '.opentv-library-locks', id + '.pending');
+function reservation(id: string, testLockDir?: string) {
+  return path.join(lockDirectory(testLockDir), id + '.pending');
 }
 
-export function reservationPath(root: Root) {
-  return reservation(key(root));
+export function reservationPath(root: Root, env?: NodeJS.ProcessEnv) {
+  return reservation(key(root), testLockDirectory(env));
 }
 
-function checkReservation(id: string, owner?: string) {
-  const file = reservation(id);
+function checkReservation(id: string, owner?: string, testLockDir?: string) {
+  const file = reservation(id, testLockDir);
   const info = lstatSync(file, { throwIfNoEntry: false });
   if (!info) return;
   if (!info.isFile() || info.nlink !== 1) throw new LibraryError('library_unavailable');
@@ -89,10 +102,10 @@ function checkReservation(id: string, owner?: string) {
 // SQLite rollback-mode read transactions hold shared OS locks. No PID files,
 // lock stealing or timers that expire while a writer is suspended. Never unlink
 // these files. The per-user namespace is independent of the OpenTV profile.
-function lock(name: string, exclusive: boolean) {
+function lock(name: string, exclusive: boolean, testLockDir?: string) {
   let db: DatabaseSync | undefined;
   try {
-    const directory = path.join(os.homedir(), '.opentv-library-locks');
+    const directory = lockDirectory(testLockDir);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const file = path.join(directory, name);
     const info = lstatSync(file, { throwIfNoEntry: false });
@@ -141,14 +154,16 @@ function preferenceFor(location: ProjectsLocation) {
 export class LibraryWriter {
   readonly location: ProjectsLocation;
   private readonly preference: ProjectsLocation;
+  private readonly testLockDir?: string;
   private identity?: Root;
   private lockKey?: string;
 
-  constructor(location: ProjectsLocation, forwardedRevision?: string) {
+  constructor(location: ProjectsLocation, forwardedRevision?: string, env?: NodeJS.ProcessEnv) {
     if (forwardedRevision && (location.source === 'config' || location.source === 'default') &&
         String(location.revision) !== forwardedRevision) throw new LibraryError('library_stale');
     this.location = location;
     this.preference = preferenceFor(location);
+    this.testLockDir = testLockDirectory(env);
     const saved = verifyLibrary(this.preference, location.pendingList !== undefined);
     try {
       this.identity = saved ?? identifyLibrary(location.dir);
@@ -176,11 +191,11 @@ export class LibraryWriter {
     // An explicit writer may have been constructed before the switch.
     if (this.preference.source === 'explicit' || this.preference.source === 'env') preferenceFor(this.preference);
     const id = this.assertCurrent();
-    const gate = lock(id + '.gate', false);
+    const gate = lock(id + '.gate', false, this.testLockDir);
     try {
-      checkReservation(id);
+      checkReservation(id, undefined, this.testLockDir);
       this.assertCurrent();
-      return lock(id + '.writers', false);
+      return lock(id + '.writers', false, this.testLockDir);
     } finally {
       gate.close();
     }
@@ -206,21 +221,23 @@ export async function withLibraryMaintenance<T>(roots: Root[], options: {
   stop?: () => Promise<void>;
   timeoutMs?: number;
   recoveryConfig?: string;
+  env?: NodeJS.ProcessEnv;
 }, work: () => Promise<T>) {
   const keys = [...new Set(roots.map(key))].sort();
+  const testLockDir = testLockDirectory(options.env);
   const held: DatabaseSync[] = [];
   const { signal } = options;
   try {
     signal?.throwIfAborted();
-    for (const id of keys) held.push(lock(id + '.gate', true));
-    for (const id of keys) checkReservation(id, options.recoveryConfig);
+    for (const id of keys) held.push(lock(id + '.gate', true, testLockDir));
+    for (const id of keys) checkReservation(id, options.recoveryConfig, testLockDir);
     await options.stop?.();
     const until = performance.now() + (options.timeoutMs ?? 3000);
     for (const id of keys) {
       for (;;) {
         signal?.throwIfAborted();
         try {
-          held.push(lock(id + '.writers', true));
+          held.push(lock(id + '.writers', true, testLockDir));
           break;
         } catch (error) {
           if (!(error instanceof LibraryError) || error.code !== 'library_busy' || performance.now() >= until) throw error;

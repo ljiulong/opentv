@@ -3,7 +3,7 @@ import { renameSync } from 'node:fs';
 import files, { chmod, mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { identifyLibrary, withLibraryMaintenance } from '../server/projects/library-lock.ts';
-import { tmpdir } from 'node:os';
+import os, { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { normalizeProjectList } from '../shared/project-list.ts';
@@ -11,6 +11,7 @@ import { createServer } from './fixtures/server.ts';
 
 async function fixture(t: TestContext, canAccessProject?: (request: Request, id: string) => boolean) {
   const root = await mkdtemp(path.join(tmpdir(), 'opentv-list-'));
+  t.mock.method(os, 'homedir', () => root);
   const projectsDir = path.join(root, 'projects');
   const handle = await createServer({
     projectsDir, configPath: path.join(root, 'config.json'), enableWatcher: false, writeRuntimeState: false,

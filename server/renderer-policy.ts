@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { endpoints } from '../shared/api-environment.ts';
 import { DEFAULT_DSH_PORT } from '../shared/ports.ts';
+import { isAllowedTemplateOriginUrl, isLoopbackHostname } from '../shared/prism-templates.ts';
 
 // DSH may reuse a running Studio. Never derive allowed ancestors from the requesting page.
 function dshFrameAncestors(env: NodeJS.ProcessEnv): string {
@@ -22,12 +23,12 @@ export function rendererPolicy(
   const connections = new Set([assets, 'https://api.github.com']);
   if (collector && URL.canParse(collector)) {
     const url = new URL(collector);
-    if (url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
+    if (isAllowedTemplateOriginUrl(url)) {
       connections.add(url.origin);
     }
   }
   const asr = asrWsUrl && URL.parse(asrWsUrl);
-  if (asr && asr.protocol === 'ws:' && ['127.0.0.1', 'localhost'].includes(asr.hostname)) {
+  if (asr && asr.protocol === 'ws:' && !asr.username && !asr.password && isLoopbackHostname(asr.hostname)) {
     connections.add(asr.origin);
   }
   return [
