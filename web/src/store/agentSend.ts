@@ -5,6 +5,7 @@ import { isModelAvailable } from '@shared/model-capabilities';
 import type { AgentSession } from '@shared/types';
 import type { ProviderSetupPendingAction } from '../components/modals/ProviderSetupModal';
 import { api, ApiError } from '../api/client';
+import { stopAgentTurnByRequest } from '../api/agent-stop';
 import { selectTextModels } from '../platform/models';
 import { needsProviderSetupForAgent } from '../utils/providerReadiness';
 import { formatUserError } from '../utils/errorDisplay';
@@ -150,18 +151,24 @@ export function resolveAgentSend(
     context.prepareCanvas(projectId, canvasId));
 }
 
-class FundingCancelled extends Error {}
+class FundingCancelled extends Error {
+  readonly duplicate: boolean;
+  constructor(duplicate = false) {
+    super();
+    this.duplicate = duplicate;
+  }
+}
 
 async function withFundingWait<T>(store: StoreApi<AppState>, key: string | undefined, request: (signal?: AbortSignal) => Promise<T>) {
   if (!key) return request();
   const controller = new AbortController();
   const current = store.getState().fundingWaits;
-  if (current?.[key]) throw new FundingCancelled();
+  if (current?.[key]) throw new FundingCancelled(true);
   store.setState({ fundingWaits: { ...current, [key]: controller } });
   try {
     return await request(controller.signal);
   } catch (error) {
-    if (controller.signal.aborted) throw new FundingCancelled();
+    if (controller.signal.aborted) throw new FundingCancelled(false);
     throw error;
   } finally {
     const waits = { ...store.getState().fundingWaits };
@@ -354,14 +361,19 @@ export async function sendMessage(
   if (delivery === 'message') {
     blockingAgentSessions.set(sessionId, (blockingAgentSessions.get(sessionId) ?? 0) + 1);
   }
+  let turnRequestId: string | undefined;
   try {
     const before = get().sessions[projectId]?.find(item => item.id === sessionId);
-    const body = {
-      ...payload, expectedRevision: target.revision, locale: get().locale,
-      ...(get().standalone && get().accountStatus?.accountScope ? { expectedAccountScope: get().accountStatus?.accountScope } : {}),
-    };
     const waitKey = expected && !session.messages.length && session.agentId === 'opentv-native' && modelId.startsWith('opendesign:')
       ? agentDraftKey(projectId, targetCanvasId, session.id) : undefined;
+    turnRequestId = delivery === 'turn' && waitKey
+      ? (globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+      : undefined;
+    const body = {
+      ...payload, expectedRevision: target.revision, locale: get().locale,
+      ...(turnRequestId ? { requestId: turnRequestId } : {}),
+      ...(get().standalone && get().accountStatus?.accountScope ? { expectedAccountScope: get().accountStatus?.accountScope } : {}),
+    };
     const res = delivery === 'turn'
       ? await withFundingWait(store, waitKey, signal => api.startAgentTurn(projectId, session.id, body, signal))
       : await api.sendAgentMessage(projectId, sessionId, body, body.stagePrompt ? options.onSetupAccepted : undefined);
@@ -399,7 +411,25 @@ export async function sendMessage(
     void get().refreshProjectAssets(projectId);
   } catch (err) {
     if (context.signal.aborted) return false;
-    if (err instanceof FundingCancelled) return reject();
+    if (err instanceof FundingCancelled) {
+      if (!err.duplicate && expected && turnRequestId) {
+        try {
+          const stopped = await stopAgentTurnByRequest(projectId, sessionId, turnRequestId);
+          if (stopped.stopped) {
+            if (stopped.session) {
+              const nextSession = stopped.session;
+              set((state) => ({
+                sessions: { ...state.sessions, [projectId]: upsertSessionInList(state.sessions[projectId] ?? [], nextSession) },
+              }));
+            }
+            return false;
+          }
+        } catch (checkErr) {
+          console.warn('[agent-send] Failed to confirm cancelled turn state:', checkErr);
+        }
+      }
+      return reject();
+    }
     // Discovery may have replaced the startup catalog while the picker was open.
     // Read its cached result without re-running probes or replaying the user's turn.
     const code = err instanceof ApiError && (err.status === 400 || err.status === 409)

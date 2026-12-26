@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import { setImmediate as nextTask } from 'node:timers/promises';
@@ -185,3 +188,255 @@ for (const event of ['disconnect', 'account change', 'shutdown']) {
     t.mock.timers.reset();
   });
 }
+
+test('startTurn aborts before launching executeTurn when admission signal cancels during save', async t => {
+  const { createServer } = await import('./fixtures/server.ts');
+  const home = await mkdtemp(path.join(os.tmpdir(), 'turn-cancel-'));
+  t.mock.method(os, 'homedir', () => home);
+  const handle = await createServer({
+    projectsDir: path.join(home, 'projects'),
+    configPath: path.join(home, 'config.json'),
+    enableWatcher: false,
+    writeRuntimeState: false,
+  });
+  t.after(async () => {
+    await handle.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  const { project, canvas } = await handle.store.createProject({ name: 'Cancel window' });
+  const session = await handle.agentRuntime.createSession(project.id, { canvasId: canvas.id });
+  const controller = new AbortController();
+  let executed = 0;
+  const runtime = handle.agentRuntime as unknown as {
+    saveSession: (s: unknown) => Promise<void>;
+    executeTurn: () => Promise<unknown>;
+  };
+  session.messages.push({
+    id: 'msg-choice',
+    role: 'assistant',
+    content: 'Pick a style',
+    createdAt: new Date().toISOString(),
+    status: 'completed',
+    agentId: session.agentId,
+    canvasId: canvas.id,
+    choiceCard: {
+      id: 'card-1',
+      title: 'Style',
+      groups: [{
+        id: 'g1',
+        label: 'Look',
+        selectionMode: 'single',
+        options: [{ id: 'a', label: 'Noir' }],
+        defaultOptionIds: ['a'],
+      }],
+      defaultActionLabel: 'Default',
+    },
+  });
+  await runtime.saveSession(session);
+  const origSave = runtime.saveSession.bind(runtime);
+  let saveCalls = 0;
+  t.mock.method(runtime, 'saveSession', async (s: unknown) => {
+    await origSave(s);
+    if (++saveCalls === 1) controller.abort();
+  });
+  t.mock.method(runtime, 'executeTurn', async () => { executed++; return { session }; });
+  await assert.rejects(
+    handle.agentRuntime.startTurn(project.id, session.id, {
+      content: 'Hold on',
+      choiceCardResponse: { cardId: 'card-1', selections: { g1: ['a'] } },
+      fundingPreview: { signal: controller.signal },
+    }),
+    { name: 'AbortError' },
+  );
+  assert.equal(executed, 0);
+  assert.equal(handle.agentRuntime.hasActiveTurns, false);
+  const reloaded = await handle.agentRuntime.getSession(project.id, session.id);
+  assert.equal(reloaded?.state, 'idle');
+  assert.equal(reloaded?.messages.length, 1);
+  assert.equal(reloaded?.messages[0]?.choiceCardResponse, undefined);
+  assert.equal(reloaded?.messages[0]?.choiceCard?.submitted, undefined);
+});
+
+test('stopSession with expectedRequestId only stops the matching active run', async t => {
+  const { createServer } = await import('./fixtures/server.ts');
+  const home = await mkdtemp(path.join(os.tmpdir(), 'turn-req-stop-'));
+  t.mock.method(os, 'homedir', () => home);
+  const handle = await createServer({
+    projectsDir: path.join(home, 'projects'),
+    configPath: path.join(home, 'config.json'),
+    enableWatcher: false,
+    writeRuntimeState: false,
+  });
+  t.after(async () => {
+    await handle.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  const { project, canvas } = await handle.store.createProject({ name: 'Ownership' });
+  const session = await handle.agentRuntime.createSession(project.id, { canvasId: canvas.id });
+  const key = JSON.stringify([project.id, session.id]);
+  const runtimeAny = handle.agentRuntime as unknown as {
+    executeTurn: (s: unknown, i: unknown, p: unknown, t: number, ac: AbortController) => Promise<unknown>;
+    saveSession: (s: unknown) => Promise<void>;
+    activeRuns: Map<string, unknown>;
+    preparing: Map<string, Promise<void>>;
+  };
+  let onExecuteTurn: (ac: AbortController) => Promise<void> = async () => {};
+  t.mock.method(runtimeAny, 'executeTurn', async (_s: unknown, _i: unknown, _p: unknown, _t: number, ac: AbortController) => {
+    try {
+      await onExecuteTurn(ac);
+      return { session };
+    } finally {
+      runtimeAny.activeRuns.delete(key);
+    }
+  });
+  const gate = Promise.withResolvers<void>();
+  let aborted = false;
+  onExecuteTurn = async (ac) => {
+    ac.signal.addEventListener('abort', () => { aborted = true; gate.resolve(); }, { once: true });
+    await gate.promise;
+  };
+  await handle.agentRuntime.startTurn(project.id, session.id, { content: 'Run A', requestId: 'req-a' });
+  await handle.agentRuntime.startTurn(project.id, session.id, { content: 'Queued B', requestId: 'req-b' });
+  assert.equal((await handle.agentRuntime.getSession(project.id, session.id))?.queuedMessages?.length, 1);
+  assert.equal(await handle.agentRuntime.stopSession(project.id, session.id, 'req-b'), null);
+  assert.equal(aborted, false);
+  assert.equal((await handle.agentRuntime.getSession(project.id, session.id))?.queuedMessages?.length, 0);
+  const abortedB = new AbortController();
+  abortedB.abort();
+  await assert.rejects(
+    handle.agentRuntime.startTurn(project.id, session.id, {
+      content: 'Aborted B',
+      requestId: 'req-b2',
+      fundingPreview: { signal: abortedB.signal },
+    }),
+    { name: 'AbortError' },
+  );
+  assert.equal((await handle.agentRuntime.getSession(project.id, session.id))?.queuedMessages?.length, 0);
+  const stopped = await handle.agentRuntime.stopSession(project.id, session.id, 'req-a');
+  assert.equal(stopped?.state, 'cancelled');
+  assert.equal(aborted, true);
+
+  const gate2 = Promise.withResolvers<void>();
+  let aborted2 = false;
+  onExecuteTurn = async (ac) => {
+    ac.signal.addEventListener('abort', () => { aborted2 = true; gate2.resolve(); }, { once: true });
+    await gate2.promise;
+  };
+  await handle.agentRuntime.startTurn(project.id, session.id, { content: 'Run A2', requestId: 'req-a2' });
+  const origSave = runtimeAny.saveSession.bind(runtimeAny);
+  const saveCancel = new AbortController();
+  let interceptQueueSave = true;
+  const saveMock = t.mock.method(runtimeAny, 'saveSession', async (s: unknown) => {
+    await origSave(s);
+    if (interceptQueueSave) {
+      interceptQueueSave = false;
+      saveCancel.abort();
+    }
+  });
+  await assert.rejects(
+    handle.agentRuntime.startTurn(project.id, session.id, {
+      content: 'Saving B',
+      requestId: 'req-b-save',
+      fundingPreview: { signal: saveCancel.signal },
+    }),
+    { name: 'AbortError' },
+  );
+  saveMock.mock.restore();
+  assert.equal((await handle.agentRuntime.getSession(project.id, session.id))?.queuedMessages?.length, 0);
+
+  const failCancel = new AbortController();
+  let rollbackSaveAttempt = 0;
+  const failSaveMock = t.mock.method(runtimeAny, 'saveSession', async (s: unknown) => {
+    rollbackSaveAttempt++;
+    if (rollbackSaveAttempt === 1) {
+      await origSave(s);
+      failCancel.abort();
+      return;
+    }
+    throw new Error('rollback disk error');
+  });
+  await assert.rejects(
+    handle.agentRuntime.startTurn(project.id, session.id, {
+      content: 'Rollback fail B',
+      requestId: 'req-b-rollback-fail',
+      fundingPreview: { signal: failCancel.signal },
+    }),
+    /rollback disk error/,
+  );
+  failSaveMock.mock.restore();
+  assert.equal((await handle.agentRuntime.getSession(project.id, session.id))?.queuedMessages?.length, 1);
+  assert.equal(await handle.agentRuntime.stopSession(project.id, session.id, 'req-b-rollback-fail'), null);
+  assert.equal((await handle.agentRuntime.getSession(project.id, session.id))?.queuedMessages?.length, 0);
+
+  for (const invalidBody of [
+    '{bad',
+    'null',
+    '[]',
+    '123',
+    JSON.stringify({ requestId: '' }),
+    JSON.stringify({ requestId: '   ' }),
+    JSON.stringify({ requestId: 123 }),
+    JSON.stringify({ requestId: null }),
+    JSON.stringify({ requestId: 'x'.repeat(129) }),
+  ]) {
+    const res = await handle.app.request(`/api/projects/${project.id}/agent/sessions/${session.id}/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: invalidBody,
+    });
+    assert.equal(res.status, 400);
+  }
+  assert.equal(aborted2, false);
+
+  await handle.agentRuntime.stopSession(project.id, session.id, 'req-a2');
+  assert.equal(aborted2, true);
+
+  const promoGate = Promise.withResolvers<void>();
+  runtimeAny.preparing.set(key, promoGate.promise);
+  let promoAborted = false;
+  const promoRunGate = Promise.withResolvers<void>();
+  onExecuteTurn = async (ac) => {
+    ac.signal.addEventListener('abort', () => { promoAborted = true; promoRunGate.resolve(); }, { once: true });
+    await promoRunGate.promise;
+  };
+  let stopSettled = false;
+  const pendingStop = handle.agentRuntime.stopSession(project.id, ` ${session.id} `, 'req-promo').then((res) => {
+    stopSettled = true;
+    return res;
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(stopSettled, false);
+  runtimeAny.preparing.delete(key);
+  await handle.agentRuntime.startTurn(project.id, session.id, { content: 'Promoted B', requestId: 'req-promo' });
+  promoGate.resolve();
+  const stoppedPromo = await pendingStop;
+  assert.equal(stoppedPromo?.state, 'cancelled');
+  assert.equal(promoAborted, true);
+  assert.equal(await handle.agentRuntime.stopSession(project.id, '..', 'req-invalid'), null);
+
+  const badReq = await handle.app.request(`/api/projects/${project.id}/agent/sessions/${session.id}/turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: 'Too long id', requestId: 'x'.repeat(129) }),
+  });
+  assert.equal(badReq.status, 400);
+
+  const httpStopMiss = await handle.app.request(`/api/projects/${project.id}/agent/sessions/${session.id}/stop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestId: 'req-missing' }),
+  });
+  assert.equal(httpStopMiss.status, 200);
+  assert.deepEqual(await httpStopMiss.json(), { session: null, stopped: false });
+
+  const httpStopUnconditional = await handle.app.request(`/api/projects/${project.id}/agent/sessions/${session.id}/stop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  assert.equal(httpStopUnconditional.status, 200);
+  const unconditionalBody = await httpStopUnconditional.json() as { session: { state: string }; stopped: boolean };
+  assert.equal(unconditionalBody.stopped, true);
+  assert.equal(unconditionalBody.session.state, 'cancelled');
+});
