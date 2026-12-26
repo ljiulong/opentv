@@ -1,6 +1,7 @@
 import type { AgentQueuedMessage, AgentSession } from '../../shared/types.ts';
 import { sanitizeId } from '../projects/store.ts';
 import type { DirectorFunding } from './director-funding.ts';
+import { SessionProviderMismatchError } from './session-provider.ts';
 import { AgentSettingsConflict } from './turn-decisions.ts';
 
 export interface StoppableRunEntry {
@@ -21,6 +22,7 @@ export interface StopSessionHost {
   funding: DirectorFunding;
   starting: Map<string, Promise<void>>;
   preparing: Map<string, Promise<void>>;
+  selecting?: Map<string, Promise<void>>;
   activeRuns: Map<string, StoppableRunEntry>;
   queuedReports: Map<string, Map<string, unknown>>;
   runKey: (projectId: string, sessionId: string) => string;
@@ -91,52 +93,97 @@ export async function stopAgentSession(
   }
   const key = host.runKey(projectId, id);
   const rawKey = id === sessionId ? undefined : host.runKey(projectId, sessionId);
+  const normalizedRequestId = expectedRequestId?.trim();
   if (expectedRequestId !== undefined) {
-    for (;;) {
-      if (rawKey) await host.starting.get(rawKey);
-      await host.starting.get(key);
-      while (host.preparing.has(key)) await host.preparing.get(key);
-      const current = host.activeRuns.get(key);
-      if (current?.projectId === projectId && current.requestId === expectedRequestId) break;
-      try {
-        await host.withSessionEdit(projectId, id, async () => {
-          const mutable = await host.getMutableSession(projectId, id);
-          if (!mutable?.queuedMessages?.length) return;
-          const removed = mutable.queuedMessages.filter(q => q.requestId === expectedRequestId);
-          if (!removed.length) return;
-          mutable.queuedMessages = mutable.queuedMessages.filter(q => q.requestId !== expectedRequestId);
-          mutable.updatedAt = new Date().toISOString();
-          await host.saveSession(mutable);
-          const pendingReports = host.queuedReports.get(key);
-          if (pendingReports) {
-            for (const q of removed) pendingReports.delete(q.id);
+    if (!normalizedRequestId) return null;
+    let cancelledPending = false;
+    let conflictRetries = 0;
+    const releaseKey = host.funding.holdCancel(key, normalizedRequestId, () => { cancelledPending = true; });
+    const releaseRaw = rawKey ? host.funding.holdCancel(rawKey, normalizedRequestId, () => { cancelledPending = true; }) : undefined;
+    try {
+      for (;;) {
+        if (host.funding.cancel(key, normalizedRequestId) || (rawKey && host.funding.cancel(rawKey, normalizedRequestId))) {
+          cancelledPending = true;
+        } else if (host.funding.hasOtherPending(key, normalizedRequestId) || (rawKey && host.funding.hasOtherPending(rawKey, normalizedRequestId))) {
+          return null;
+        }
+        if (rawKey) await host.starting.get(rawKey);
+        await host.starting.get(key);
+        while (host.preparing.has(key) || host.selecting?.has(key) || (rawKey && host.selecting?.has(rawKey))) {
+          if (host.preparing.has(key)) await host.preparing.get(key);
+          if (host.selecting?.has(key)) await host.selecting.get(key);
+          if (rawKey && host.selecting?.has(rawKey)) await host.selecting.get(rawKey);
+        }
+        const current = host.activeRuns.get(key);
+        if (current?.projectId === projectId && current.requestId === normalizedRequestId) break;
+        if (cancelledPending) return host.getMutableSession(projectId, id);
+        let removedSession: AgentSession | null = null;
+        try {
+          removedSession = await host.withSessionEdit(projectId, id, async () => {
+            const mutable = await host.getMutableSession(projectId, id);
+            if (!mutable?.queuedMessages?.length) return null;
+            const removed = mutable.queuedMessages.filter(q => q.requestId === normalizedRequestId);
+            if (!removed.length) return null;
+            const previousQueue = mutable.queuedMessages;
+            const previousState = mutable.state;
+            const previousError = mutable.error;
+            const previousErrorCode = mutable.errorCode;
+            const previousUpdatedAt = mutable.updatedAt;
+            mutable.queuedMessages = mutable.queuedMessages.filter(q => q.requestId !== normalizedRequestId);
+            if (!mutable.queuedMessages.length && mutable.errorCode === 'QUEUE_BLOCKED') {
+              mutable.state = 'idle';
+              mutable.error = undefined;
+              mutable.errorCode = undefined;
+            }
+            mutable.updatedAt = new Date().toISOString();
+            try {
+              await host.saveSession(mutable);
+            } catch (err) {
+              mutable.queuedMessages = previousQueue;
+              mutable.state = previousState;
+              mutable.error = previousError;
+              mutable.errorCode = previousErrorCode;
+              mutable.updatedAt = previousUpdatedAt;
+              throw err;
+            }
+            const pendingReports = host.queuedReports.get(key);
+            if (pendingReports) {
+              for (const q of removed) pendingReports.delete(q.id);
+            }
+            host.emitSessionSnapshot(mutable, true);
+            return mutable;
+          });
+        } catch (error) {
+          if ((error instanceof AgentSettingsConflict || error instanceof SessionProviderMismatchError) && conflictRetries++ < 8) {
+            continue;
           }
-          host.emitSessionSnapshot(mutable, true);
-        });
-      } catch (error) {
-        if (error instanceof AgentSettingsConflict && host.preparing.has(key)) continue;
-        throw error;
+          throw error;
+        }
+        if (removedSession) return removedSession;
+        const promoted = host.activeRuns.get(key);
+        if (!promoted || promoted.projectId !== projectId || promoted.requestId !== normalizedRequestId) return null;
+        break;
       }
-      const promoted = host.activeRuns.get(key);
-      if (!promoted || promoted.projectId !== projectId || promoted.requestId !== expectedRequestId) return null;
-      break;
+    } finally {
+      releaseKey();
+      releaseRaw?.();
     }
   } else if (host.funding.cancel(key) || (rawKey && host.funding.cancel(rawKey))) {
     if (rawKey) await host.starting.get(rawKey);
     await host.starting.get(key);
   }
   const active = host.activeRuns.get(key);
-  if (expectedRequestId !== undefined && (!active || active.projectId !== projectId || active.requestId !== expectedRequestId)) {
+  if (normalizedRequestId !== undefined && (!active || active.projectId !== projectId || active.requestId !== normalizedRequestId)) {
     return null;
   }
   const check = host.getMutableSession(projectId, id);
   if (active) (active.stopChecks ??= new Set()).add(check);
   const session = await check;
   active?.stopChecks?.delete(check);
-  if (!session || session.state === 'failed') return session;
-  if (expectedRequestId !== undefined && host.activeRuns.get(key) && host.activeRuns.get(key) !== active) {
+  if (normalizedRequestId !== undefined && host.activeRuns.get(key) !== active) {
     return null;
   }
+  if (!session || session.state === 'failed') return session;
   if (active?.projectId === projectId) {
     active.guard.advanceQueue(active.session);
     active.stopped = true;

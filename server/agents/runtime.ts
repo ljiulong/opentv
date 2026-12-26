@@ -1176,7 +1176,7 @@ export class AgentRuntime {
   private readonly repoRoot: string;
   private readonly grants = new Map<string, Set<string>>();
   private grantLogin?: string;
-  private readonly selecting = new Set<string>();
+  private readonly selecting = new Map<string, Promise<void>>();
   private readonly starting = new Map<string, Promise<void>>();
   private readonly deleting = new Set<string>();
   private closing = false;
@@ -1572,11 +1572,13 @@ export class AgentRuntime {
     const key = runKey(projectId, sessionId);
     if (this.funding.cancel(key)) await this.starting.get(key);
     if (this.selecting.has(key) || this.starting.has(key) || this.preparing.has(key)) throw new SessionProviderMismatchError();
-    this.selecting.add(key);
+    const pending = Promise.withResolvers<void>();
+    this.selecting.set(key, pending.promise);
     try {
       return await this.applySessionPatch(projectId, sessionId, patch);
     } finally {
       this.selecting.delete(key);
+      pending.resolve();
     }
   }
 
@@ -4610,7 +4612,7 @@ ${choiceHint}
       const key = runKey(projectId, session.id);
       if (this.closing || this.deleting.has(key) || generation !== this.accountGeneration) throw new SessionProviderMismatchError();
       const preview = await this.funding.consume(key, this.providers, resolved.textModelOverride || session.modelId,
-        pi, input.fundingPreview.scope, input.signal, input.fundingPreview.signal);
+        pi, input.fundingPreview.scope, input.signal, input.fundingPreview.signal, input.requestId?.trim() || undefined);
       if (preview.blocked) throw new DirectorShortfallError('Insufficient balance.');
       selection = preview.selection;
     }
@@ -5390,12 +5392,8 @@ ${choiceHint}
 
   async stopSession(projectId: string, sessionId: string, expectedRequestId?: string): Promise<AgentSession | null> {
     return stopAgentSession({
-      funding: this.funding,
-      starting: this.starting,
-      preparing: this.preparing,
-      activeRuns: this.activeRuns,
-      queuedReports: this.queuedReports,
-      runKey,
+      funding: this.funding, starting: this.starting, preparing: this.preparing, selecting: this.selecting,
+      activeRuns: this.activeRuns, queuedReports: this.queuedReports, runKey,
       withSessionEdit: (p, s, edit) => this.withSessionEdit(p, s, edit),
       getMutableSession: (p, s) => this.getMutableSession(p, s),
       saveSession: s => this.saveSession(s),

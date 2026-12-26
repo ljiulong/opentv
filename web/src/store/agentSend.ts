@@ -362,11 +362,43 @@ export async function sendMessage(
     blockingAgentSessions.set(sessionId, (blockingAgentSessions.get(sessionId) ?? 0) + 1);
   }
   let turnRequestId: string | undefined;
+  let turnWaitKey: string | undefined;
+  const before = get().sessions[projectId]?.find(item => item.id === sessionId);
+  const rejectedKey = agentDraftKey(projectId, targetCanvasId, sessionId);
+  const rejectedBefore = get().rejectedTurns[rejectedKey];
+  const applySessionUpdate = (nextSession: AgentSession, requireExisting = false) => {
+    const isStale = (current: AgentSession | undefined) =>
+      (requireExisting && !current)
+      || Boolean(staleSessionResponse(current, nextSession, before))
+      || (requireExisting
+        && current?.state === 'running'
+        && current.updatedAt === nextSession.updatedAt
+        && current.messages.length === nextSession.messages.length
+        && (nextSession.state !== 'cancelled'
+          || !nextSession.messages.length
+          || current.messages.at(-1)?.id !== nextSession.messages.at(-1)?.id));
+    if (isStale(get().sessions[projectId]?.find((s) => s.id === nextSession.id))) return false;
+    invalidateLoads(nextSession.canvasId?.trim() || targetCanvasId);
+    const projectName = get().projects.find((p) => p.id === projectId)?.name;
+    let applied = false;
+    set((state) => {
+      const list = state.sessions[projectId] ?? [];
+      if (isStale(list.find((s) => s.id === nextSession.id))) return {};
+      applied = true;
+      return {
+        sessions: { ...state.sessions, [projectId]: upsertSessionInList(list, nextSession) },
+        agentTasks: sortTasksDesc([
+          summarizeAgentSession(nextSession, projectName),
+          ...state.agentTasks.filter((t) => t.id !== nextSession.id),
+        ]),
+      };
+    });
+    return applied;
+  };
   try {
-    const before = get().sessions[projectId]?.find(item => item.id === sessionId);
-    const waitKey = expected && !session.messages.length && session.agentId === 'opentv-native' && modelId.startsWith('opendesign:')
+    turnWaitKey = expected && !session.messages.length && session.agentId === 'opentv-native' && modelId.startsWith('opendesign:')
       ? agentDraftKey(projectId, targetCanvasId, session.id) : undefined;
-    turnRequestId = delivery === 'turn' && waitKey
+    turnRequestId = delivery === 'turn' && turnWaitKey
       ? (globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2)}`)
       : undefined;
     const body = {
@@ -375,25 +407,10 @@ export async function sendMessage(
       ...(get().standalone && get().accountStatus?.accountScope ? { expectedAccountScope: get().accountStatus?.accountScope } : {}),
     };
     const res = delivery === 'turn'
-      ? await withFundingWait(store, waitKey, signal => api.startAgentTurn(projectId, session.id, body, signal))
+      ? await withFundingWait(store, turnWaitKey, signal => api.startAgentTurn(projectId, session.id, body, signal))
       : await api.sendAgentMessage(projectId, sessionId, body, body.stagePrompt ? options.onSetupAccepted : undefined);
     if (context.signal.aborted) return false;
-    if (res.session) {
-      const session = res.session;
-      invalidateLoads(session.canvasId?.trim() || targetCanvasId);
-      const projectName = get().projects.find((p) => p.id === projectId)?.name;
-      set((state) => {
-        const list = state.sessions[projectId] ?? [];
-        if (staleSessionResponse(list.find((s) => s.id === session.id), session, before)) return {};
-        return {
-          sessions: { ...state.sessions, [projectId]: upsertSessionInList(list, session) },
-          agentTasks: sortTasksDesc([
-            summarizeAgentSession(session, projectName),
-            ...state.agentTasks.filter((t) => t.id !== session.id),
-          ]),
-        };
-      });
-    }
+    if (res.session) applySessionUpdate(res.session);
     if (delivery === 'turn') {
       // A home retry rebuilds the payload. Only retire the exact rejected
       // submission, never a later draft with identical content.
@@ -413,19 +430,27 @@ export async function sendMessage(
     if (context.signal.aborted) return false;
     if (err instanceof FundingCancelled) {
       if (!err.duplicate && expected && turnRequestId) {
+        let appliedStopSession = false;
         try {
           const stopped = await stopAgentTurnByRequest(projectId, sessionId, turnRequestId);
-          if (stopped.stopped) {
-            if (stopped.session) {
-              const nextSession = stopped.session;
-              set((state) => ({
-                sessions: { ...state.sessions, [projectId]: upsertSessionInList(state.sessions[projectId] ?? [], nextSession) },
-              }));
-            }
-            return false;
+          if (context.signal.aborted) return false;
+          if (stopped.stopped && stopped.session) {
+            if (!applySessionUpdate(stopped.session, true)) return false;
+            appliedStopSession = true;
           }
         } catch (checkErr) {
+          if (context.signal.aborted) return false;
           console.warn('[agent-send] Failed to confirm cancelled turn state:', checkErr);
+        }
+        const liveState = get();
+        const current = liveState.sessions[projectId]?.find((s) => s.id === sessionId);
+        if (!current
+          || liveState.rejectedTurns[rejectedKey] !== rejectedBefore
+          || (turnWaitKey && liveState.fundingWaits?.[turnWaitKey])
+          || (!appliedStopSession && current !== before
+            && (current.state === 'running'
+              || (before && (current.updatedAt > before.updatedAt || current.messages.length > before.messages.length))))) {
+          return false;
         }
       }
       return reject();

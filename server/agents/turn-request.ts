@@ -13,7 +13,7 @@ export function readAgentInput(raw: unknown, projectId: string): SendAgentMessag
     || (body.followUpMode !== undefined && !['queue', 'steer'].includes(body.followUpMode))
     || (body.canvasId !== undefined && (typeof body.canvasId !== 'string' || !body.canvasId.trim()))
     || (body.expectedRevision !== undefined && typeof body.expectedRevision !== 'string')
-    || (body.requestId !== undefined && (typeof body.requestId !== 'string' || body.requestId.length > 128))
+    || (body.requestId !== undefined && (typeof body.requestId !== 'string' || body.requestId.length > 128 || !body.requestId.trim()))
     || (body.attachments !== undefined && !Array.isArray(body.attachments))
     || (body.mentions !== undefined && !Array.isArray(body.mentions))
     || (body.skillIds !== undefined && (!Array.isArray(body.skillIds)
@@ -22,11 +22,13 @@ export function readAgentInput(raw: unknown, projectId: string): SendAgentMessag
     || (body.selectedNodeIds !== undefined && (!Array.isArray(body.selectedNodeIds)
       || body.selectedNodeIds.some(id => typeof id !== 'string' || !id.trim())))) return;
   const { content, agentId, modelId, reasoning, mode, permissionMode, followUpMode, mentions, skillIds,
-    selectedNodeIds, expectedRevision, explicitSettings, choiceCardResponse, canvasId, requestId } = body;
+    selectedNodeIds, expectedRevision, explicitSettings, choiceCardResponse, canvasId } = body;
+  const normalizedRequestId = body.requestId?.trim();
   return {
     content, locale: parseUiLocale(body.locale), singleReference: body.singleReference, agentId, modelId, reasoning, mode, permissionMode, followUpMode, mentions,
     ...(skillIds?.length ? { skillIds: skillIds.map(id => id.trim()) } : {}),
-    selectedNodeIds, expectedRevision, explicitSettings, choiceCardResponse, canvasId, requestId,
+    selectedNodeIds, expectedRevision, explicitSettings, choiceCardResponse, canvasId,
+    ...(normalizedRequestId ? { requestId: normalizedRequestId } : {}),
     attachments: body.attachments?.map(asset => storedAsset(asset, projectId)),
   };
 }

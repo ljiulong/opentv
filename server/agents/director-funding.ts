@@ -143,18 +143,47 @@ export async function consumeFirstTurn(
   return previewDirectorFunding(providers, true, requested, pi, scope, signal);
 }
 
+type PendingFundingCheck = { controller: AbortController; requestId?: string };
+type PendingCancelWaiter = { requestId: string; onCancel: () => void };
+
 export class DirectorFunding {
   readonly pending = new Map<string, FirstTurn>();
-  private readonly checks = new Map<string, AbortController>();
+  private readonly checks = new Map<string, PendingFundingCheck>();
+  private readonly cancelWaiters = new Map<string, Set<PendingCancelWaiter>>();
   private lifetime = new AbortController();
 
   get signal() { return this.lifetime.signal; }
 
-  cancel(key: string) {
-    this.pending.delete(key);
+  cancel(key: string, expectedRequestId?: string) {
     const check = this.checks.get(key);
-    check?.abort();
+    if (expectedRequestId !== undefined) {
+      if (!check || check.requestId !== expectedRequestId) return false;
+      this.pending.delete(key);
+      check.controller.abort();
+      return true;
+    }
+    this.pending.delete(key);
+    check?.controller.abort();
     return Boolean(check);
+  }
+
+  hasOtherPending(key: string, expectedRequestId: string) {
+    const check = this.checks.get(key);
+    return Boolean(check && check.requestId !== expectedRequestId);
+  }
+
+  holdCancel(key: string, requestId: string, onCancel: () => void) {
+    let waiters = this.cancelWaiters.get(key);
+    if (!waiters) {
+      waiters = new Set();
+      this.cancelWaiters.set(key, waiters);
+    }
+    const waiter: PendingCancelWaiter = { requestId, onCancel };
+    waiters.add(waiter);
+    return () => {
+      waiters.delete(waiter);
+      if (waiters.size === 0 && this.cancelWaiters.get(key) === waiters) this.cancelWaiters.delete(key);
+    };
   }
 
   reset(reason: Error) {
@@ -164,10 +193,28 @@ export class DirectorFunding {
   }
 
   async consume(key: string, providers: ProviderService, requested: string, pi: boolean, scope: string | undefined,
-    turn?: AbortSignal, connection?: AbortSignal) {
-    const check = new AbortController();
-    this.checks.set(key, check);
-    const signals = [this.signal, check.signal];
+    turn?: AbortSignal, connection?: AbortSignal, requestId?: string) {
+    const controller = new AbortController();
+    const normalizedRequestId = requestId?.trim() || undefined;
+    if (normalizedRequestId) {
+      const waiters = this.cancelWaiters.get(key);
+      let cancelled = false;
+      if (waiters) {
+        for (const waiter of waiters) {
+          if (waiter.requestId !== normalizedRequestId) continue;
+          cancelled = true;
+          waiter.onCancel();
+        }
+      }
+      if (cancelled) {
+        this.pending.delete(key);
+        controller.abort();
+        controller.signal.throwIfAborted();
+      }
+    }
+    const entry: PendingFundingCheck = { controller, requestId: normalizedRequestId };
+    this.checks.set(key, entry);
+    const signals = [this.signal, controller.signal];
     if (turn) signals.push(turn);
     if (connection) signals.push(connection);
     const signal = AbortSignal.any(signals);
@@ -176,7 +223,7 @@ export class DirectorFunding {
       signal.throwIfAborted();
       return preview;
     } finally {
-      this.checks.delete(key);
+      if (this.checks.get(key) === entry) this.checks.delete(key);
     }
   }
 }
