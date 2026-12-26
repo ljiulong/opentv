@@ -1637,7 +1637,7 @@ export class AdaptService {
           label: `${sTag} ${names.video} · ${shot.title}`,
           nodeType: 'video',
           status: 'idle',
-          model: videoModel,
+          model: videoModel, mode: 'image-to-video',
           aspectRatio,
           durationSec: shot.durationSec,
           prompt: shot.motionPrompt,

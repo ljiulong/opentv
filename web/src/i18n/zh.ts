@@ -580,5 +580,14 @@ export const zh = {
       ],
     },
   },
+  dockAudio: {
+    musicDuration: '配乐时长',
+    sfxDuration: '音频时长',
+    trackRoleTitle: '剪辑音轨用途',
+    trackRoleHint: '仅用于成片剪辑混音归类，切换生成能力请使用上方模式菜单',
+    trackVoiceover: '人声对白轨',
+    trackBgm: '背景音乐轨',
+    trackSfx: '场景音效轨',
+  },
   voiceCompanion: voiceCompanionZh, openskydive: openskydiveZh, telemetry: zhTelemetry,
 } as const;
