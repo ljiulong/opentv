@@ -4,10 +4,25 @@ import type { DirectorFunding, FundingQueueReconciliation } from './director-fun
 import { SessionProviderMismatchError } from './session-provider.ts';
 import { AgentSettingsConflict } from './turn-decisions.ts';
 
+export class TurnRollbackError extends Error {
+  constructor(cause: unknown) {
+    super('Failed to persist turn rollback.', { cause });
+    this.name = 'TurnRollbackError';
+  }
+}
+
+function findRollbackError(error: unknown): TurnRollbackError | undefined {
+  if (error instanceof TurnRollbackError) return error;
+  if (error instanceof Error && error.cause instanceof TurnRollbackError) return error.cause;
+  return undefined;
+}
+
 interface PendingStartEntry {
   requestId?: string;
+  autoDrain?: boolean;
   controller: AbortController;
   done: Promise<void>;
+  cancelError?: unknown;
 }
 
 async function raceWithAbortSignals(
@@ -42,15 +57,50 @@ export async function waitWhileBusy(
   }
 }
 
+export async function runAfterPreparing(
+  gates: Map<string, Promise<void>>,
+  key: string,
+  signal: AbortSignal,
+  run: () => Promise<void>,
+): Promise<void> {
+  for (let retries = 0; ; retries++) {
+    await waitWhileBusy(gates, key, signal);
+    if (signal.aborted) return;
+    try {
+      await run();
+      return;
+    } catch (error) {
+      if (error instanceof AgentSettingsConflict && !signal.aborted && retries < 16) continue;
+      throw error;
+    }
+  }
+}
+
 export interface CancelPendingStartsResult {
-  done: Promise<void>;
+  settled: Promise<void>;
+  readonly done: Promise<void>;
   cancelledWaiting: boolean;
   cancelledRunning: boolean;
+  cancelledAutoDrain: boolean;
 }
 
 export class PendingTurnStarts {
   private readonly waiting = new Map<string, Set<PendingStartEntry>>();
   private readonly running = new Map<string, Set<PendingStartEntry>>();
+  private readonly unconditionalStops = new Map<string, number>();
+
+  beginUnconditionalStop(key: string): () => void {
+    this.unconditionalStops.set(key, (this.unconditionalStops.get(key) ?? 0) + 1);
+    return () => {
+      const next = (this.unconditionalStops.get(key) ?? 1) - 1;
+      if (next <= 0) this.unconditionalStops.delete(key);
+      else this.unconditionalStops.set(key, next);
+    };
+  }
+
+  hasUnconditionalStop(key: string): boolean {
+    return (this.unconditionalStops.get(key) ?? 0) > 0;
+  }
 
   private addEntry(store: Map<string, Set<PendingStartEntry>>, key: string, entry: PendingStartEntry): void {
     let set = store.get(key);
@@ -122,6 +172,10 @@ export class PendingTurnStarts {
       this.addEntry(this.running, waitKey, entry);
       if (controller.signal.aborted) throw onStoppedError();
       return await run(controller.signal);
+    } catch (error) {
+      const rollbackErr = controller.signal.aborted ? findRollbackError(error) : undefined;
+      if (rollbackErr) entry.cancelError = rollbackErr;
+      throw error;
     } finally {
       this.removeEntry(this.running, waitKey, entry);
       if (gate) {
@@ -136,28 +190,56 @@ export class PendingTurnStarts {
     key: string,
     funding: DirectorFunding,
     run: (startSignal: AbortSignal, setRequestId: (id?: string) => boolean) => Promise<T>,
+    autoDrain = false,
   ): Promise<T> {
     const controller = new AbortController();
     const done = Promise.withResolvers<void>();
-    const entry: PendingStartEntry = { controller, done: done.promise };
+    const entry: PendingStartEntry = { autoDrain, controller, done: done.promise };
     this.addEntry(this.running, key, entry);
     try {
       return await run(controller.signal, id => {
         const normalized = id?.trim() || undefined;
         entry.requestId = normalized;
-        if (normalized && funding.consumeCancelHold(key, normalized)) controller.abort();
+        if (normalized && funding.consumeCancelHold(key, normalized, autoDrain)) controller.abort();
         return controller.signal.aborted;
       });
+    } catch (error) {
+      const rollbackErr = controller.signal.aborted ? findRollbackError(error) : undefined;
+      if (rollbackErr) entry.cancelError = rollbackErr;
+      throw error;
     } finally {
       this.removeEntry(this.running, key, entry);
       done.resolve();
     }
   }
 
+  hasOtherRunning(key: string, expectedRequestId?: string): boolean {
+    const set = this.running.get(key);
+    if (!set?.size) return false;
+    for (const entry of set) {
+      if (entry.controller.signal.aborted) continue;
+      if (expectedRequestId === undefined || entry.requestId !== expectedRequestId) return true;
+    }
+    return false;
+  }
+
+  hasActive(key: string): boolean {
+    const live = (store: Map<string, Set<PendingStartEntry>>) => {
+      const set = store.get(key);
+      if (!set?.size) return false;
+      for (const entry of set) {
+        if (!entry.controller.signal.aborted) return true;
+      }
+      return false;
+    };
+    return live(this.waiting) || live(this.running);
+  }
+
   cancel(key: string, expectedRequestId?: string, excludeSignal?: AbortSignal): CancelPendingStartsResult | undefined {
     const matched: PendingStartEntry[] = [];
     let cancelledWaiting = false;
     let cancelledRunning = false;
+    let cancelledAutoDrain = false;
     const collect = (store: Map<string, Set<PendingStartEntry>>, isRunning: boolean) => {
       const set = store.get(key);
       if (!set?.size) return;
@@ -167,16 +249,25 @@ export class PendingTurnStarts {
         matched.push(entry);
         if (isRunning) cancelledRunning = true;
         else cancelledWaiting = true;
+        if (entry.autoDrain) cancelledAutoDrain = true;
       }
     };
     collect(this.waiting, false);
     collect(this.running, true);
     if (!matched.length) return undefined;
     for (const entry of matched) entry.controller.abort();
+    const settled = Promise.all(matched.map(entry => entry.done)).then(() => undefined);
     return {
-      done: Promise.all(matched.map(entry => entry.done)).then(() => undefined),
+      settled,
+      get done() {
+        return settled.then(() => {
+          const err = matched.find(entry => entry.cancelError !== undefined)?.cancelError;
+          if (err !== undefined) throw err;
+        });
+      },
       cancelledWaiting,
       cancelledRunning,
+      cancelledAutoDrain,
     };
   }
 }
@@ -228,6 +319,7 @@ export interface StopSessionHost {
   saveSession: (session: AgentSession) => Promise<unknown>;
   emitSessionSnapshot: (session: AgentSession, force?: boolean) => void;
   resolveStoppedLabel: () => Promise<string>;
+  scheduleQueueDrain?: (projectId: string, sessionId: string, session: AgentSession) => void;
 }
 
 export function isTurnAbortError(
@@ -263,7 +355,11 @@ export async function throwIfPrepareAborted(
     session.turnActivity = undefined;
     session.approvals = undefined;
     session.updatedAt = new Date().toISOString();
-    await saveSession(session);
+    try {
+      await saveSession(session);
+    } catch (err) {
+      throw new TurnRollbackError(err);
+    }
     emitSessionSnapshot(session, true);
   } else if (rollbackSnapshot) {
     await rollbackAbortedTurn(session, rollbackSnapshot, saveSession, emitSessionSnapshot);
@@ -278,7 +374,11 @@ export async function rollbackAbortedTurn(
   emitSessionSnapshot: (session: AgentSession, force?: boolean) => void,
 ): Promise<void> {
   const restored: AgentSession = { ...snapshot, updatedAt: new Date().toISOString() };
-  await saveSession(restored);
+  try {
+    await saveSession(restored);
+  } catch (err) {
+    throw new TurnRollbackError(err);
+  }
   for (const key of Object.keys(session)) {
     if (!(key in restored)) Reflect.deleteProperty(session, key);
   }
@@ -301,7 +401,7 @@ export async function rollbackAbortedQueuedTurn(
   } catch (err) {
     session.queuedMessages = previousQueue;
     session.updatedAt = previousUpdatedAt;
-    throw err;
+    throw new TurnRollbackError(err);
   }
   emitSessionSnapshot(session, true);
 }
@@ -366,6 +466,11 @@ export async function stopAgentSession(
   const key = host.runKey(projectId, id);
   const rawKey = id === sessionId ? undefined : host.runKey(projectId, sessionId);
   const normalizedRequestId = expectedRequestId?.trim();
+  const releaseUnconditional = expectedRequestId === undefined ? host.waitingStarts.beginUnconditionalStop(key) : undefined;
+  const releaseRawUnconditional = expectedRequestId === undefined && rawKey
+    ? host.waitingStarts.beginUnconditionalStop(rawKey)
+    : undefined;
+  try {
   const drainUnconditionalPending = async () => {
     for (;;) {
       const cancelledFunding = host.funding.cancel(key) || Boolean(rawKey && host.funding.cancel(rawKey));
@@ -385,9 +490,15 @@ export async function stopAgentSession(
   if (expectedRequestId !== undefined) {
     if (!normalizedRequestId) return null;
     let cancelledPending = false;
+    let cancelledAutoDrain = false;
+    let resumeSnap: AgentSession | null = null;
     let conflictRetries = 0;
-    const releaseKey = host.funding.holdCancel(key, normalizedRequestId, () => { cancelledPending = true; });
-    const releaseRaw = rawKey ? host.funding.holdCancel(rawKey, normalizedRequestId, () => { cancelledPending = true; }) : undefined;
+    const onHoldCancel = (autoDrain?: boolean) => {
+      cancelledPending = true;
+      if (autoDrain) cancelledAutoDrain = true;
+    };
+    const releaseKey = host.funding.holdCancel(key, normalizedRequestId, onHoldCancel);
+    const releaseRaw = rawKey ? host.funding.holdCancel(rawKey, normalizedRequestId, onHoldCancel) : undefined;
     try {
       for (;;) {
         let cancelledWaiting = false;
@@ -401,11 +512,13 @@ export async function stopAgentSession(
           await waitCancel.done;
           cancelledWaiting ||= waitCancel.cancelledWaiting;
           cancelledRunning ||= waitCancel.cancelledRunning;
+          cancelledAutoDrain ||= waitCancel.cancelledAutoDrain;
         }
         if (rawWaitCancel) {
           await rawWaitCancel.done;
           cancelledWaiting ||= rawWaitCancel.cancelledWaiting;
           cancelledRunning ||= rawWaitCancel.cancelledRunning;
+          cancelledAutoDrain ||= rawWaitCancel.cancelledAutoDrain;
         }
         if (cancelledRunning) cancelledPending = true;
         if (!cancelledFunding && !cancelledRunning) {
@@ -438,7 +551,10 @@ export async function stopAgentSession(
         if (current?.projectId === projectId && current.requestId === normalizedRequestId) break;
         if (cancelledPending) {
           const snapshot = await host.getMutableSession(projectId, id);
-          if (!snapshot?.queuedMessages?.some(q => q.requestId === normalizedRequestId)) return snapshot;
+          if (!snapshot?.queuedMessages?.some(q => q.requestId === normalizedRequestId)) {
+            resumeSnap = snapshot;
+            return snapshot;
+          }
         }
         let removedSession: AgentSession | null = null;
         try {
@@ -452,8 +568,14 @@ export async function stopAgentSession(
           }
           throw error;
         }
-        if (removedSession) return removedSession;
-        if (cancelledPending) return host.getMutableSession(projectId, id);
+        if (removedSession) {
+          resumeSnap = removedSession;
+          return removedSession;
+        }
+        if (cancelledPending) {
+          resumeSnap = await host.getMutableSession(projectId, id);
+          return resumeSnap;
+        }
         const promoted = host.activeRuns.get(key);
         if (!promoted || promoted.projectId !== projectId || promoted.requestId !== normalizedRequestId) return null;
         break;
@@ -461,6 +583,12 @@ export async function stopAgentSession(
     } finally {
       releaseKey();
       releaseRaw?.();
+      if (cancelledAutoDrain && resumeSnap?.state === 'idle' && resumeSnap.queuedMessages?.length
+        && !host.activeRuns.has(key) && !host.starting.has(key)
+        && !host.waitingStarts.hasActive(key) && !host.waitingStarts.hasUnconditionalStop(key)
+        && !(rawKey && (host.starting.has(rawKey) || host.waitingStarts.hasActive(rawKey) || host.waitingStarts.hasUnconditionalStop(rawKey)))) {
+        host.scheduleQueueDrain?.(projectId, id, resumeSnap);
+      }
     }
   } else {
     await drainUnconditionalPending();
@@ -473,7 +601,7 @@ export async function stopAgentSession(
   if (active) (active.stopChecks ??= new Set()).add(check);
   const session = await check;
   active?.stopChecks?.delete(check);
-  if (normalizedRequestId !== undefined && host.activeRuns.get(key) !== active) {
+  if (normalizedRequestId !== undefined && (host.activeRuns.get(key) !== active || active?.session.state === 'idle')) {
     return null;
   }
   if (!session || session.state === 'failed') return session;
@@ -486,6 +614,17 @@ export async function stopAgentSession(
     await active.promise.catch(() => {
       // fail-open: executeTurn persists errors on the session before settling.
     });
+  }
+  const hasOtherTurn = () => {
+    const live = host.activeRuns.get(key);
+    if (live && live !== active) return true;
+    if (host.starting.has(key) || (rawKey && host.starting.has(rawKey))) return true;
+    return host.waitingStarts.hasOtherRunning(key, normalizedRequestId)
+      || Boolean(rawKey && host.waitingStarts.hasOtherRunning(rawKey, normalizedRequestId));
+  };
+  if (normalizedRequestId !== undefined && active) {
+    if (active.session.state === 'idle') return null;
+    if (hasOtherTurn()) return active.session.state === 'cancelled' ? active.session : null;
   }
 
   let stoppedLabel = active?.language.copy.stopped;
@@ -515,6 +654,12 @@ export async function stopAgentSession(
   }
   try {
     const target = (await host.getMutableSession(projectId, id)) ?? session;
+    if (normalizedRequestId !== undefined && active) {
+      if (active.session.state === 'idle') return null;
+      if (hasOtherTurn() || (active.session.state === 'cancelled' && target.state !== 'cancelled')) {
+        return active.session.state === 'cancelled' ? active.session : null;
+      }
+    }
     if (target.state === 'failed') return target;
     target.state = 'cancelled';
     target.error = stoppedLabel;
@@ -538,6 +683,10 @@ export async function stopAgentSession(
       if (host.preparing.get(key) === saveGate.promise) host.preparing.delete(key);
       saveGate.resolve();
     }
+  }
+  } finally {
+    releaseUnconditional?.();
+    releaseRawUnconditional?.();
   }
 }
 

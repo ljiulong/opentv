@@ -10,6 +10,8 @@ import { fundingFixture } from './director-funding-fixture.ts';
 import { canvasFixture, loadUi, sessionFixture } from './helpers/agent-context-fixture.ts';
 
 const modelId = 'opendesign:director';
+const postJson = (base: string, pid: string, sid: string, ep: string, body: unknown) =>
+  fetch(`${base}/api/projects/${pid}/agent/sessions/${sid}/${ep}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
 for (const [balance, mode, delay, blocked, budget] of [
   ['0', 'empty', 700, true, 3000],
@@ -365,7 +367,7 @@ test('stopSession with expectedRequestId only stops the matching active run', as
       requestId: 'req-b-rollback-fail',
       fundingPreview: { signal: failCancel.signal },
     }),
-    /rollback disk error/,
+    (err: unknown) => err instanceof Error && err.name === 'TurnRollbackError' && /rollback disk error/.test(String(err.cause)),
   );
   failSaveMock.mock.restore();
   assert.equal((await handle.agentRuntime.getSession(project.id, session.id))?.queuedMessages?.length, 1);
@@ -715,10 +717,6 @@ test('scoped stop cancels only the matching pending funding admission while pres
 });
 
 test('acknowledged stop during funding queue-edit settling issues zero provider requests', { timeout: 30000 }, async t => {
-  const postJson = (base: string, projectId: string, sessionId: string, endpoint: string, body: unknown) =>
-    fetch(`${base}/api/projects/${projectId}/agent/sessions/${sessionId}/${endpoint}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    });
 
   for (const stopScope of ['unconditional', 'scoped-a'] as const) {
     await t.test(`deterministic ${stopScope} stop while queued removal finishes after funding release`, async t => {
@@ -826,10 +824,6 @@ test('acknowledged stop during funding queue-edit settling issues zero provider 
 });
 
 test('stop after funding completes during prepareTurn cancels before executeTurn with zero provider requests', { timeout: 30000 }, async t => {
-  const postJson = (base: string, projectId: string, sessionId: string, endpoint: string, body: unknown) =>
-    fetch(`${base}/api/projects/${projectId}/agent/sessions/${sessionId}/${endpoint}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    });
 
   for (const mode of ['save-unconditional', 'skills-scoped'] as const) {
     await t.test(`post-funding ${mode} stop cancels before executeTurn with zero completions`, async t => {
@@ -1367,4 +1361,138 @@ test('delayed funding-cancel stop response cannot hide a newer running turn or r
   sseSwitchCase.fetchMock.mock.restore();
   assert.equal(store.getState().sessions.p?.length ?? 0, 0);
   assert.deepEqual(store.getState().rejectedTurns, {});
+});
+
+test('scoped stop during idle save, auto-drain, and rollback failure preserves active turns and queue progress', { timeout: 30000 }, async t => {
+  const waitSettled = async (runtime: { hasActiveTurns: boolean; getSession: (p: string, s: string) => Promise<{ state?: string; queuedMessages?: unknown[] } | null> }, pid: string, sid: string, expectIdle = true) => {
+    for (let i = 0; i < 400; i++) {
+      const s = await runtime.getSession(pid, sid);
+      if (!runtime.hasActiveTurns && (!expectIdle || (s?.state === 'idle' && !(s.queuedMessages?.length)))) return;
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.fail('timed out waiting for session settle');
+  };
+  const setupQueued = async (st: typeof t, name: string, holdSecondChat = false) => {
+    const { handle, upstream, url } = await fundingFixture(st);
+    upstream.mode = 'funded';
+    const runtime = handle.agentRuntime, { project, canvas } = await handle.store.createProject({ name });
+    const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+    const origFetch = globalThis.fetch;
+    let completionN = 0;
+    const aChatStarted = Promise.withResolvers<void>(), releaseAChat = Promise.withResolvers<void>(), bChatStarted = Promise.withResolvers<void>(), releaseBChat = Promise.withResolvers<void>();
+    const fetchMock = st.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+      if (String(input).includes('/v1/chat/completions')) {
+        const n = ++completionN;
+        if (n === 1) { aChatStarted.resolve(); await releaseAChat.promise; }
+        if (holdSecondChat && n === 2) { bChatStarted.resolve(); await releaseBChat.promise; }
+      }
+      return await origFetch(input as Parameters<typeof origFetch>[0], init);
+    });
+    assert.equal((await postJson(url, project.id, session.id, 'turn', { content: 'Turn A', requestId: 'req-a' })).status, 200);
+    await aChatStarted.promise;
+    for (const [content, requestId] of [['Turn B', 'req-b'], ['Turn C', 'req-c']]) assert.equal((await postJson(url, project.id, session.id, 'queue', { content, requestId })).status, 200);
+    const sendStop = (body: unknown) => {
+      const origStop = runtime.stopSession.bind(runtime), entered = Promise.withResolvers<void>();
+      const mock = st.mock.method(runtime, 'stopSession', (...args: Parameters<typeof origStop>) => { entered.resolve(); return origStop(...args); });
+      return { promise: postJson(url, project.id, session.id, 'stop', body).finally(() => mock.mock.restore()), entered: entered.promise };
+    };
+    return { runtime, upstream, project, session, releaseAChat, bChatStarted, releaseBChat, sendStop, restoreFetch: () => fetchMock.mock.restore() };
+  };
+
+  // (1) Scoped stop for A during A's final idle save returns stopped:false and leaves running B untouched.
+  await t.test('stopping A during final idle save does not cancel running B', async st => {
+    const ctx = await setupQueued(st, 'Idle Save Race', true);
+    const rt = ctx.runtime as unknown as { saveSession: (s: { state: string; messages: unknown[] }) => Promise<unknown> };
+    const origSave = rt.saveSession.bind(rt), aIdleSave = Promise.withResolvers<void>(), releaseAIdleSave = Promise.withResolvers<void>();
+    let paused = false;
+    const saveMock = st.mock.method(rt, 'saveSession', async (s: { state: string; messages: unknown[] }) => {
+      if (!paused && s.state === 'idle' && s.messages.length >= 2) { paused = true; aIdleSave.resolve(); await releaseAIdleSave.promise; }
+      return await origSave(s);
+    });
+    ctx.releaseAChat.resolve(); await aIdleSave.promise;
+    const stopA = ctx.sendStop({ requestId: 'req-a' });
+    await stopA.entered; releaseAIdleSave.resolve();
+    const stopARes = await stopA.promise;
+    assert.equal(stopARes.status, 200); assert.equal((await stopARes.json() as { stopped: boolean }).stopped, false);
+    await ctx.bChatStarted.promise;
+    assert.equal((await ctx.runtime.getSession(ctx.project.id, ctx.session.id))?.state, 'running');
+    ctx.releaseBChat.resolve(); await waitSettled(ctx.runtime, ctx.project.id, ctx.session.id);
+    saveMock.mock.restore(); ctx.restoreFetch();
+    const done = await ctx.runtime.getSession(ctx.project.id, ctx.session.id);
+    assert.equal(ctx.upstream.completions, 3); assert.equal(done?.state, 'idle');
+    assert.deepEqual(done?.messages.filter(m => m.role === 'user').map(m => m.content), ['Turn A', 'Turn B', 'Turn C']);
+  });
+
+  // (2) Scoped stop for B during auto-drain continues C (incl. duplicate stop), while unconditional stop (alone or racing) halts C.
+  for (const mode of ['no-delay', 'mid-prepare', 'duplicate', 'unconditional', 'unconditional-race'] as const) {
+    await t.test(`auto-drain stop (${mode})`, async st => {
+      const ctx = await setupQueued(st, `Drain ${mode}`);
+      const rt = ctx.runtime as unknown as {
+        saveSession: (s: { state: string; messages: Array<{ content: string }> }) => Promise<unknown>;
+        getSession: (p: string, s: string) => Promise<Awaited<ReturnType<typeof ctx.runtime.getSession>>>;
+      };
+      const drainHook = Promise.withResolvers<void>(), releaseHook = Promise.withResolvers<void>();
+      let hooked = false;
+      const origGet = rt.getSession.bind(rt), origSave = rt.saveSession.bind(rt);
+      const hookMock = mode === 'no-delay'
+        ? st.mock.method(rt, 'getSession', async (p: string, s: string) => {
+          const snap = await origGet(p, s);
+          if (!hooked && snap?.state === 'idle' && snap.queuedMessages?.[0]?.requestId === 'req-b') { hooked = true; drainHook.resolve(); }
+          return snap;
+        })
+        : st.mock.method(rt, 'saveSession', async (s: { state: string; messages: Array<{ content: string }> }) => {
+          if (!hooked && s.state === 'running' && s.messages.some(m => m.content === 'Turn B')) { hooked = true; drainHook.resolve(); await releaseHook.promise; }
+          return await origSave(s);
+        });
+      ctx.releaseAChat.resolve(); await drainHook.promise;
+      const isUncond = mode === 'unconditional' || mode === 'unconditional-race';
+      const stop1 = ctx.sendStop(isUncond ? {} : { requestId: 'req-b' });
+      const stop2 = mode === 'duplicate' || mode === 'unconditional-race' ? ctx.sendStop({ requestId: 'req-b' }) : undefined;
+      if (mode !== 'no-delay') { await Promise.all([stop1.entered, stop2?.entered]); releaseHook.resolve(); }
+      const [stopRes, stop2Res] = await Promise.all([stop1.promise, stop2?.promise]);
+      hookMock.mock.restore(); ctx.restoreFetch();
+      assert.equal(stopRes.status, 200); assert.equal((await stopRes.json() as { stopped: boolean }).stopped, true);
+      if (stop2Res) assert.equal(stop2Res.status, 200);
+      await waitSettled(ctx.runtime, ctx.project.id, ctx.session.id, !isUncond);
+      const done = await ctx.runtime.getSession(ctx.project.id, ctx.session.id);
+      if (isUncond) { assert.equal(ctx.upstream.completions, 1); assert.equal(done?.state, 'cancelled'); } else {
+        assert.equal(ctx.upstream.completions, 2); assert.equal(done?.state, 'idle');
+        assert.deepEqual(done?.messages.filter(m => m.role === 'user').map(m => m.content), ['Turn A', 'Turn C']);
+      }
+    });
+  }
+
+  // (3) Rollback write failure during auto-drain returns safe HTTP 500 to /stop and produces no unhandledRejection on deleteSession.
+  for (const action of ['stop', 'delete'] as const) {
+    await t.test(`rollback write failure during auto-drain (${action})`, async st => {
+      const ctx = await setupQueued(st, `Drain Rollback ${action}`);
+      const rt = ctx.runtime as unknown as { saveSession: (s: { state: string; messages: Array<{ content: string }> }) => Promise<unknown> };
+      const origSave = rt.saveSession.bind(rt), bSaveDone = Promise.withResolvers<void>(), releaseBSave = Promise.withResolvers<void>();
+      let step = 0;
+      const saveMock = st.mock.method(rt, 'saveSession', async (s: { state: string; messages: Array<{ content: string }> }) => {
+        if (step === 0 && s.state === 'running' && s.messages.some(m => m.content === 'Turn B')) {
+          step = 1; await origSave(s); bSaveDone.resolve(); await releaseBSave.promise; return;
+        }
+        if (step === 1) { step = 2; throw new Error("EACCES: permission denied, open '/Users/example/Invalid/session.json'"); }
+        return await origSave(s);
+      });
+      const unhandled: unknown[] = [];
+      const onUnhandled = (err: unknown) => { unhandled.push(err); };
+      process.on('unhandledRejection', onUnhandled); st.after(() => process.off('unhandledRejection', onUnhandled));
+      ctx.releaseAChat.resolve(); await bSaveDone.promise;
+      if (action === 'stop') {
+        const stopB = ctx.sendStop({ requestId: 'req-b' });
+        await stopB.entered; releaseBSave.resolve();
+        const stopBRes = await stopB.promise, body = await stopBRes.text();
+        assert.equal(stopBRes.status, 500);
+        assert.match(body, /Failed to persist turn rollback/); assert.doesNotMatch(body, /\/Users\/example/);
+      } else {
+        const del = ctx.runtime.deleteSession(ctx.project.id, ctx.session.id);
+        await nextTask(); releaseBSave.resolve();
+        assert.equal(await del, true); await nextTask();
+      }
+      saveMock.mock.restore(); ctx.restoreFetch();
+      assert.equal(ctx.upstream.completions, 1); assert.deepEqual(unhandled, []);
+    });
+  }
 });

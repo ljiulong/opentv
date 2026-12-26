@@ -155,7 +155,7 @@ type PendingFundingCheck = {
   edits: Promise<void>;
   reconciliation: FundingQueueReconciliation;
 };
-type PendingCancelWaiter = { requestId: string; onCancel: () => void };
+type PendingCancelWaiter = { requestId: string; onCancel: (autoDrain?: boolean) => void };
 
 export class DirectorFunding {
   readonly pending = new Map<string, FirstTurn>();
@@ -183,7 +183,7 @@ export class DirectorFunding {
     return Boolean(check && !check.settling && check.requestId !== expectedRequestId);
   }
 
-  consumeCancelHold(key: string, requestId?: string): boolean {
+  consumeCancelHold(key: string, requestId?: string, autoDrain?: boolean): boolean {
     const normalized = requestId?.trim();
     if (!normalized) return false;
     const waiters = this.cancelWaiters.get(key);
@@ -192,7 +192,7 @@ export class DirectorFunding {
     for (const waiter of waiters) {
       if (waiter.requestId !== normalized) continue;
       cancelled = true;
-      waiter.onCancel();
+      waiter.onCancel(autoDrain);
     }
     return cancelled;
   }
@@ -219,7 +219,7 @@ export class DirectorFunding {
     return { ran: true, value: await next };
   }
 
-  holdCancel(key: string, requestId: string, onCancel: () => void) {
+  holdCancel(key: string, requestId: string, onCancel: (autoDrain?: boolean) => void) {
     let waiters = this.cancelWaiters.get(key);
     if (!waiters) {
       waiters = new Set();

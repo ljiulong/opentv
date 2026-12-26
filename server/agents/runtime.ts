@@ -117,7 +117,7 @@ import {
 import { AgentSettingsConflict, compactDecisions, resolveTurnDecisions } from './turn-decisions.ts';
 import {
   combineAdmissionSignal, combineTurnSignals, isTurnAbortError, PendingTurnStarts, reconcileFundingQueueRemovals,
-  rollbackAbortedQueuedTurn, stopAgentSession, stopCanvasActiveSessions, throwIfPrepareAborted, waitWhileBusy,
+  rollbackAbortedQueuedTurn, runAfterPreparing, stopAgentSession, stopCanvasActiveSessions, throwIfPrepareAborted, TurnRollbackError,
 } from './turn-cancellation.ts';
 import { canvasWrites, computeStructuralCanvasRevision, TurnGuard } from './turn-guard.ts';
 import { portraitChecks, summarizeNode } from './model-context.ts';
@@ -1654,8 +1654,9 @@ export class AgentRuntime {
     const key = runKey(projectId, sessionId);
     this.deleting.add(key);
     this.funding.cancel(key);
-    this.waitingStarts.cancel(key);
+    const pendingCancel = this.waitingStarts.cancel(key);
     try {
+      await pendingCancel?.settled;
       await this.starting.get(key);
       await this.preparing.get(key);
       if (this.activeRuns.has(key)) await this.stopSession(projectId, sessionId);
@@ -4149,16 +4150,13 @@ ${choiceHint}
   private async drainNextQueuedMessage(projectId: string, sessionId: string): Promise<void> {
     const key = runKey(projectId, sanitizeId(sessionId));
     await this.waitingStarts.trackRunning(key, this.funding, async (startSignal, setRequestId) => {
-      // The last queued edit can still be saving as the preceding turn finishes.
-      await waitWhileBusy(this.preparing, key, startSignal);
-      if (startSignal.aborted) return;
-      await this.withSessionEdit(projectId, sessionId, async id => {
-        if (startSignal.aborted || this.activeRuns.has(runKey(projectId, id))) return;
+      await runAfterPreparing(this.preparing, key, startSignal, () => this.withSessionEdit(projectId, sessionId, async id => {
+        if (startSignal.aborted || this.waitingStarts.hasUnconditionalStop(key) || this.activeRuns.has(runKey(projectId, id))) return;
         const session = await this.getSession(projectId, id);
-        if (startSignal.aborted || session?.state !== 'idle' || !session.queuedMessages?.length || setRequestId(session.queuedMessages[0].requestId)) return;
+        if (startSignal.aborted || this.waitingStarts.hasUnconditionalStop(key) || session?.state !== 'idle' || !session.queuedMessages?.length || setRequestId(session.queuedMessages[0].requestId)) return;
         await this.dispatchQueued(session, session.queuedMessages[0], false, startSignal);
-      });
-    });
+      }));
+    }, true);
   }
 
   private async dispatchQueued(session: AgentSession, item: AgentQueuedMessage, manual: boolean, startSignal: AbortSignal) {
@@ -4177,6 +4175,7 @@ ${choiceHint}
     } catch (error) {
       if (startSignal.aborted) {
         if (manual) throw new AgentTurnNotSavedError('Could not send the queued message.', { cause: error });
+        if (error instanceof TurnRollbackError) throw error;
         return { session, queued: true };
       }
       // The failed preparation used a detached snapshot. Keep the original
@@ -5401,10 +5400,9 @@ ${choiceHint}
       funding: this.funding, waitingStarts: this.waitingStarts, starting: this.starting, preparing: this.preparing, selecting: this.selecting,
       activeRuns: this.activeRuns, queuedReports: this.queuedReports, runKey,
       withSessionEdit: (p, s, edit) => this.withSessionEdit(p, s, edit),
-      getMutableSession: (p, s) => this.getMutableSession(p, s),
-      saveSession: s => this.saveSession(s),
-      emitSessionSnapshot: (s, f) => this.emitSessionSnapshot(s, f),
-      resolveStoppedLabel: async () => (await this.resolveLanguage()).copy.stopped,
+      getMutableSession: (p, s) => this.getMutableSession(p, s), saveSession: s => this.saveSession(s),
+      emitSessionSnapshot: (s, f) => this.emitSessionSnapshot(s, f), resolveStoppedLabel: async () => (await this.resolveLanguage()).copy.stopped,
+      scheduleQueueDrain: (p, s, snap) => { void this.drainNextQueuedMessage(p, s).catch(() => this.reportQueueSaveFailure(snap)); },
     }, projectId, sessionId, expectedRequestId, excludeStartSignal);
   }
 
