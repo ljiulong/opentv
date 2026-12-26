@@ -265,6 +265,44 @@ async function prepareAgentSend(
 
 class FundingDenied extends Error {}
 
+function matchesSessionSnapshot(current: AgentSession | undefined, incoming: AgentSession): boolean {
+  if (!current || current.id !== incoming.id) return false;
+  if (current.state !== incoming.state
+    || current.updatedAt !== incoming.updatedAt
+    || current.errorCode !== incoming.errorCode
+    || current.error !== incoming.error
+    || current.agentId !== incoming.agentId
+    || current.modelId !== incoming.modelId
+    || current.canvasId !== incoming.canvasId
+    || current.mode !== incoming.mode
+    || current.permissionMode !== incoming.permissionMode
+    || current.reasoning !== incoming.reasoning
+    || current.accountOwner !== incoming.accountOwner
+    || Boolean(current.turnActivity) !== Boolean(incoming.turnActivity)
+    || current.messages.length !== incoming.messages.length) {
+    return false;
+  }
+  for (let i = 0; i < current.messages.length; i++) {
+    const a = current.messages[i];
+    const b = incoming.messages[i];
+    if (a.id !== b.id || a.role !== b.role || a.status !== b.status
+      || Boolean(a.streaming) !== Boolean(b.streaming)) {
+      return false;
+    }
+  }
+  const curQueue = current.queuedMessages ?? [];
+  const incQueue = incoming.queuedMessages ?? [];
+  if (curQueue.length !== incQueue.length) return false;
+  for (let i = 0; i < curQueue.length; i++) {
+    if (curQueue[i].id !== incQueue[i].id
+      || curQueue[i].requestId !== incQueue[i].requestId
+      || curQueue[i].updatedAt !== incQueue[i].updatedAt) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function sendMessage(
   context: AgentContext, projectId: string, targetCanvasId: string,
   expected: AgentSession | undefined, pending: PendingSelection | undefined, draft: Draft,
@@ -435,7 +473,10 @@ export async function sendMessage(
           const stopped = await stopAgentTurnByRequest(projectId, sessionId, turnRequestId);
           if (context.signal.aborted) return false;
           if (stopped.stopped && stopped.session) {
-            if (!applySessionUpdate(stopped.session, true)) return false;
+            if (!applySessionUpdate(stopped.session, true)) {
+              const live = get().sessions[projectId]?.find((s) => s.id === sessionId);
+              if (!matchesSessionSnapshot(live, stopped.session)) return false;
+            }
             appliedStopSession = true;
           }
         } catch (checkErr) {

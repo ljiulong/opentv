@@ -116,8 +116,8 @@ import {
 } from './discovery.ts';
 import { AgentSettingsConflict, compactDecisions, resolveTurnDecisions } from './turn-decisions.ts';
 import {
-  combineAdmissionSignal, isTurnAbortError, rollbackAbortedQueuedTurn, rollbackAbortedTurn,
-  stopAgentSession, stopCanvasActiveSessions,
+  combineAdmissionSignal, isTurnAbortError, PendingTurnStarts, reconcileFundingQueueRemovals,
+  rollbackAbortedQueuedTurn, rollbackAbortedTurn, stopAgentSession, stopCanvasActiveSessions,
 } from './turn-cancellation.ts';
 import { canvasWrites, computeStructuralCanvasRevision, TurnGuard } from './turn-guard.ts';
 import { portraitChecks, summarizeNode } from './model-context.ts';
@@ -1178,6 +1178,7 @@ export class AgentRuntime {
   private grantLogin?: string;
   private readonly selecting = new Map<string, Promise<void>>();
   private readonly starting = new Map<string, Promise<void>>();
+  private readonly waitingStarts = new PendingTurnStarts();
   private readonly deleting = new Set<string>();
   private closing = false;
   // Direct tool chains can follow a template without moving the persisted conversation.
@@ -4507,19 +4508,15 @@ ${choiceHint}
     projectId: string, sessionId: string, input: SendAgentMessageInput,
   ) {
     const key = runKey(projectId, sessionId);
-    while (this.starting.has(key)) await this.starting.get(key);
-    if (this.selecting.has(key)) throw new SessionProviderMismatchError();
-    if (this.closing || this.deleting.has(key) || (input.receiptId && this.activeRuns.has(key))) {
-      throw new TurnInProgressError('Agent session is busy or closing');
-    }
-    const gate = Promise.withResolvers<void>();
-    this.starting.set(key, gate.promise);
-    try {
-      return await this.beginTurn(projectId, sessionId, input);
-    } finally {
-      this.starting.delete(key);
-      gate.resolve();
-    }
+    return this.waitingStarts.runWithGate(runKey, projectId, sessionId, key, this.starting, this.funding, input,
+      () => new AgentTurnNotSavedError('Could not load the target canvas or save the message.'),
+      () => {
+        if (this.selecting.has(key)) throw new SessionProviderMismatchError();
+        if (this.closing || this.deleting.has(key) || (input.receiptId && this.activeRuns.has(key))) {
+          throw new TurnInProgressError('Agent session is busy or closing');
+        }
+      },
+      () => this.beginTurn(projectId, sessionId, input));
   }
 
   private async beginTurn(
@@ -4613,6 +4610,7 @@ ${choiceHint}
       if (this.closing || this.deleting.has(key) || generation !== this.accountGeneration) throw new SessionProviderMismatchError();
       const preview = await this.funding.consume(key, this.providers, resolved.textModelOverride || session.modelId,
         pi, input.fundingPreview.scope, input.signal, input.fundingPreview.signal, input.requestId?.trim() || undefined);
+      reconcileFundingQueueRemovals(session, rollbackSnapshot, preview.queueReconciliation);
       if (preview.blocked) throw new DirectorShortfallError('Insufficient balance.');
       selection = preview.selection;
     }
@@ -5392,7 +5390,7 @@ ${choiceHint}
 
   async stopSession(projectId: string, sessionId: string, expectedRequestId?: string): Promise<AgentSession | null> {
     return stopAgentSession({
-      funding: this.funding, starting: this.starting, preparing: this.preparing, selecting: this.selecting,
+      funding: this.funding, waitingStarts: this.waitingStarts, starting: this.starting, preparing: this.preparing, selecting: this.selecting,
       activeRuns: this.activeRuns, queuedReports: this.queuedReports, runKey,
       withSessionEdit: (p, s, edit) => this.withSessionEdit(p, s, edit),
       getMutableSession: (p, s) => this.getMutableSession(p, s),

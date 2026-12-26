@@ -551,6 +551,167 @@ test('scoped stop cancels only the matching pending funding admission while pres
     const reloaded = await runtime.getSession(project.id, session.id);
     assert.ok((reloaded?.messages.length ?? 0) >= 1);
   });
+
+  await t.test('stopping a queued follow-up while turn A waits on funding cancels only B and runs only A', async t => {
+    const { handle, upstream, funding, url } = await fundingFixture(t);
+    const runtime = handle.agentRuntime;
+    const { project, canvas } = await handle.store.createProject({ name: 'Scoped Funding Queued Follow-up' });
+    const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+    const queueRes = await fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/queue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Follow-up B queued', requestId: 'req-queued-b' }),
+    });
+    assert.equal(queueRes.status, 200);
+    assert.equal((await runtime.getSession(project.id, session.id))?.queuedMessages?.length, 1);
+
+    const release = Promise.withResolvers<void>();
+    funding.hold = release.promise;
+    upstream.mode = 'funded';
+    const turnAPromise = fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/turn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Turn A', requestId: 'req-turn-a' }),
+    });
+    await funding.started.promise;
+    let closedEarly = false;
+    void funding.closed.promise.then(() => { closedEarly = true; });
+
+    const stopRes = await fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: 'req-queued-b' }),
+    });
+    assert.equal(stopRes.status, 200);
+    const stopBody = await stopRes.json() as { session: { id: string; queuedMessages?: unknown[] } | null; stopped: boolean };
+    assert.equal(stopBody.stopped, true);
+    assert.equal(stopBody.session?.id, session.id);
+    assert.equal(stopBody.session?.queuedMessages?.length, 0);
+    await nextTask();
+    assert.equal(closedEarly, false);
+    assert.equal(runtime.hasActiveTurns, true);
+
+    release.resolve();
+    const turnARes = await turnAPromise;
+    assert.equal(turnARes.status, 200);
+    const active = (runtime as unknown as { activeRuns: Map<string, { promise: Promise<unknown> }> }).activeRuns
+      .get(JSON.stringify([project.id, session.id]));
+    if (active) await active.promise;
+    while (runtime.hasActiveTurns) await nextTask();
+    assert.equal(upstream.completions, 1);
+    const reloaded = await runtime.getSession(project.id, session.id);
+    assert.equal(reloaded?.queuedMessages?.length ?? 0, 0);
+    assert.ok(reloaded?.messages.some(m => m.content === 'Turn A'));
+    assert.equal(reloaded?.messages.some(m => m.content === 'Follow-up B queued'), false);
+  });
+
+  await t.test('stopping a follow-up waiting to start while turn A waits on funding cancels only B and runs only A', async t => {
+    const { handle, upstream, funding, url } = await fundingFixture(t);
+    const runtime = handle.agentRuntime;
+    const { project, canvas } = await handle.store.createProject({ name: 'Scoped Funding Waiting Follow-up' });
+    const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+    const key = JSON.stringify([project.id, session.id]);
+    const release = Promise.withResolvers<void>();
+    funding.hold = release.promise;
+    upstream.mode = 'funded';
+    const turnAPromise = fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/turn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Turn A', requestId: 'req-turn-a2' }),
+    });
+    await funding.started.promise;
+    let closedEarly = false;
+    void funding.closed.promise.then(() => { closedEarly = true; });
+
+    const turnBPromise = fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/turn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Follow-up B waiting', requestId: 'req-waiting-b' }),
+    });
+    const waitingMap = (runtime as unknown as { waitingStarts: { waiting: Map<string, Set<unknown>> } }).waitingStarts.waiting;
+    while (!waitingMap.get(key)?.size) await nextTask();
+
+    const stopRes = await fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: 'req-waiting-b' }),
+    });
+    assert.equal(stopRes.status, 200);
+    const stopBody = await stopRes.json() as { session: { id: string } | null; stopped: boolean };
+    assert.equal(stopBody.stopped, true);
+    assert.equal(stopBody.session?.id, session.id);
+    const turnBRes = await turnBPromise;
+    assert.equal(turnBRes.status, 409);
+    await nextTask();
+    assert.equal(closedEarly, false);
+    assert.equal(runtime.hasActiveTurns, true);
+
+    release.resolve();
+    const turnARes = await turnAPromise;
+    assert.equal(turnARes.status, 200);
+    const active = (runtime as unknown as { activeRuns: Map<string, { promise: Promise<unknown> }> }).activeRuns.get(key);
+    if (active) await active.promise;
+    while (runtime.hasActiveTurns) await nextTask();
+    assert.equal(upstream.completions, 1);
+    const reloaded = await runtime.getSession(project.id, session.id);
+    assert.equal(reloaded?.queuedMessages?.length ?? 0, 0);
+    assert.ok(reloaded?.messages.some(m => m.content === 'Turn A'));
+    assert.equal(reloaded?.messages.some(m => m.content === 'Follow-up B waiting'), false);
+  });
+
+  await t.test('multiple follow-ups waiting behind a funding check serialize without lock collision when one is cancelled', async t => {
+    const { handle, upstream, funding, url } = await fundingFixture(t);
+    const runtime = handle.agentRuntime;
+    const { project, canvas } = await handle.store.createProject({ name: 'Scoped Funding Multi Waiters' });
+    const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+    const key = JSON.stringify([project.id, session.id]);
+    const release = Promise.withResolvers<void>();
+    funding.hold = release.promise;
+    upstream.mode = 'funded';
+    const turnAPromise = fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/turn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Turn A', requestId: 'req-multi-a' }),
+    });
+    await funding.started.promise;
+    const waitingMap = (runtime as unknown as { waitingStarts: { waiting: Map<string, Set<unknown>> } }).waitingStarts.waiting;
+    const postTurn = (content: string, requestId: string) =>
+      fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, requestId }),
+      });
+    const turnBPromise = postTurn('Follow-up B cancelled', 'req-multi-b');
+    const turnCPromise = postTurn('Follow-up C kept', 'req-multi-c');
+    const turnDPromise = postTurn('Follow-up D kept', 'req-multi-d');
+    while ((waitingMap.get(key)?.size ?? 0) < 3) await nextTask();
+
+    const stopB = await fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id + '/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: 'req-multi-b' }),
+    });
+    assert.equal(stopB.status, 200);
+    assert.equal((await stopB.json() as { stopped: boolean }).stopped, true);
+    assert.equal((await turnBPromise).status, 409);
+
+    release.resolve();
+    const [resA, resC, resD] = await Promise.all([turnAPromise, turnCPromise, turnDPromise]);
+    assert.equal(resA.status, 200);
+    assert.equal(resC.status, 200);
+    assert.equal(resD.status, 200);
+    const activeRuns = (runtime as unknown as { activeRuns: Map<string, { promise: Promise<unknown> }> }).activeRuns;
+    while (runtime.hasActiveTurns || (await runtime.getSession(project.id, session.id))?.queuedMessages?.length) {
+      const active = activeRuns.get(key);
+      if (active) await active.promise;
+      await nextTask();
+    }
+    assert.equal(upstream.completions, 3);
+    const reloaded = await runtime.getSession(project.id, session.id);
+    assert.equal(reloaded?.messages.some(m => m.content === 'Follow-up B cancelled'), false);
+    assert.ok(reloaded?.messages.some(m => m.content === 'Follow-up C kept'));
+    assert.ok(reloaded?.messages.some(m => m.content === 'Follow-up D kept'));
+  });
 });
 
 test('scoped stop clears QUEUE_BLOCKED, retries selecting conflicts, and skips already-completed runs', async t => {
@@ -812,5 +973,62 @@ test('delayed funding-cancel stop response cannot hide a newer running turn or r
   errorClearedCase.stopReply.reject(new Error('network error'));
   assert.equal(await pending6, false);
   errorClearedCase.fetchMock.mock.restore();
+  assert.deepEqual(store.getState().rejectedTurns, {});
+
+  // (6) Cancellation SSE arriving before the identical HTTP /stop response restores explicitSettings and clears shortfall.
+  const cancelledSnapshot = {
+    ...baseSession,
+    state: 'cancelled' as const,
+    errorCode: 'ABORTED',
+    updatedAt: '2026-01-01T00:00:01.000Z',
+    messages: [{ id: 'm1', role: 'user' as const, content: 'Sunrise scene', createdAt: '2026-01-01T00:00:01.000Z' }],
+  };
+  const sseFirstCase = setupFundingCancel({ '["p","a","s"]': { ...draft, shortfall: true } });
+  const pending7 = store.getState().startAgentTurn('p', 's', draft);
+  await sseFirstCase.turnStarted.promise;
+  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
+  await sseFirstCase.stopCalled.promise;
+  store.setState({
+    sessions: { p: [structuredClone(cancelledSnapshot)] },
+    agentTasks: [{ id: 's', projectId: 'p', state: 'cancelled', updatedAt: cancelledSnapshot.updatedAt }],
+  });
+  sseFirstCase.stopReply.resolve(Response.json({ stopped: true, session: structuredClone(cancelledSnapshot) }));
+  assert.equal(await pending7, false);
+  sseFirstCase.fetchMock.mock.restore();
+  assert.equal(store.getState().sessions.p[0].state, 'cancelled');
+  assert.deepEqual(store.getState().rejectedTurns['["p","a","s"]'], draft);
+  assert.equal(store.getState().rejectedTurns['["p","a","s"]']?.shortfall, undefined);
+
+  // (6b) SSE-first ordering still preserves newer draft edits made before the identical HTTP /stop response settles.
+  const sseNewerEditCase = setupFundingCancel({ '["p","a","s"]': { ...draft, shortfall: true } });
+  const pending8 = store.getState().startAgentTurn('p', 's', draft);
+  await sseNewerEditCase.turnStarted.promise;
+  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
+  await sseNewerEditCase.stopCalled.promise;
+  store.setState({
+    sessions: { p: [structuredClone(cancelledSnapshot)] },
+    agentTasks: [{ id: 's', projectId: 'p', state: 'cancelled', updatedAt: cancelledSnapshot.updatedAt }],
+    rejectedTurns: { '["p","a","s"]': newerDraft },
+  });
+  sseNewerEditCase.stopReply.resolve(Response.json({ stopped: true, session: structuredClone(cancelledSnapshot) }));
+  assert.equal(await pending8, false);
+  sseNewerEditCase.fetchMock.mock.restore();
+  assert.deepEqual(store.getState().rejectedTurns['["p","a","s"]'], newerDraft);
+
+  // (6c) SSE-first ordering still blocks restoration after an account/workspace switch before HTTP /stop settles.
+  const sseSwitchCase = setupFundingCancel({ '["p","a","s"]': { ...draft, shortfall: true } });
+  const pending9 = store.getState().startAgentTurn('p', 's', draft);
+  await sseSwitchCase.turnStarted.promise;
+  store.getState().fundingWaits?.['["p","a","s"]']?.abort();
+  await sseSwitchCase.stopCalled.promise;
+  store.setState({
+    sessions: { p: [structuredClone(cancelledSnapshot)] },
+    agentTasks: [{ id: 's', projectId: 'p', state: 'cancelled', updatedAt: cancelledSnapshot.updatedAt }],
+  });
+  store.setState({ accountStatus: { ...accountA, workspaceId: 'two', accountScope: 'second' } });
+  sseSwitchCase.stopReply.resolve(Response.json({ stopped: true, session: structuredClone(cancelledSnapshot) }));
+  assert.equal(await pending9, false);
+  sseSwitchCase.fetchMock.mock.restore();
+  assert.equal(store.getState().sessions.p?.length ?? 0, 0);
   assert.deepEqual(store.getState().rejectedTurns, {});
 });
