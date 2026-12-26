@@ -54,9 +54,13 @@ export function createWheelClassifier() {
       return lastKind === 'mouse' ? 'zoom' : 'pan';
     }
 
+    const strongTrackpad =
+      isPixelMode &&
+      (absX >= 0.5 || (absY > 0 && (!Number.isInteger(e.deltaY) || absY < 40)));
+
     if (withinBurst && lastKind) {
       if (lastKind === 'mouse') {
-        if (isPixelMode && (absX >= 2 || (absX > 0 && absY > 0) || (absY > 0 && !Number.isInteger(e.deltaY)))) {
+        if (strongTrackpad || (isPixelMode && absX > 0 && absY > 0)) {
           lastKind = 'trackpad';
           lastTimestamp = now;
           return 'pan';
@@ -78,10 +82,6 @@ export function createWheelClassifier() {
       lastTimestamp = now;
       return 'pan';
     }
-
-    const strongTrackpad =
-      isPixelMode &&
-      (absX >= 0.5 || (absY > 0 && (!Number.isInteger(e.deltaY) || absY < 40)));
 
     const strongMouse =
       !isPixelMode ||

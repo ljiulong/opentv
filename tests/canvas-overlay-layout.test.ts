@@ -191,11 +191,27 @@ test('canvas errors, notifications and navigation leave adjacent controls clear'
         const before = counts();
         setTimeout(() => resolve(counts() === before), 500);
       }), { timeout: 15_000 });
+      const readVp = () => page.$eval('.react-flow__viewport', el => {
+        const m = new DOMMatrix(getComputedStyle(el).transform);
+        return { x: m.e, y: m.f, zoom: m.a };
+      });
+      const beforeVp = await readVp();
       const beforeRenders = await renderCounts();
       await page.mouse.move(100, 200);
       await page.mouse.wheel({ deltaX: 1 });
+      await page.waitForFunction(
+        prevX => {
+          const el = document.querySelector('.react-flow__viewport');
+          return Boolean(el && new DOMMatrix(getComputedStyle(el).transform).e !== prevX);
+        },
+        {},
+        beforeVp.x,
+      );
       await page.waitForSelector('[data-testid="canvas-scrollbar-y"].visible');
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      const afterVp = await readVp();
+      assert.notEqual(afterVp.x, beforeVp.x);
+      assert.equal(afterVp.zoom, beforeVp.zoom);
       assert.ok(beforeRenders.canvas! > 1 && beforeRenders.toolbar! > 0, JSON.stringify(beforeRenders));
       assert.deepEqual(await renderCounts(), beforeRenders);
     }
@@ -342,13 +358,25 @@ test('dock anchor only refits when panning cannot make room', () => {
 });
 
 test('wheel classifier transitions between mouse zoom and trackpad pan', () => {
-  const classify = createWheelClassifier();
   const wheel = (over: Partial<WheelEvent>) => ({
     deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, shiftKey: false, timeStamp: 1000, ...over,
   });
+  for (const platform of ['darwin', 'win32'] as const) {
+    const classify = createWheelClassifier();
+    assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1000 }), 'auto', platform), 'zoom');
+    assert.deepEqual(
+      [2, 4, 6, 8].map((deltaY, i) => classify(wheel({ deltaY, timeStamp: 1316 + i * 16 }), 'auto', platform)),
+      ['pan', 'pan', 'pan', 'pan'],
+    );
+  }
+  const classify = createWheelClassifier();
   assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1000 }), 'auto', 'darwin'), 'zoom');
-  assert.equal(classify(wheel({ deltaY: 1.5, timeStamp: 1100 }), 'auto', 'darwin'), 'pan');
-  assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1250 }), 'auto', 'darwin'), 'zoom');
-  assert.equal(classify(wheel({ deltaY: 1.5, timeStamp: 1300 }), 'mouse', 'darwin'), 'zoom');
-  assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1350 }), 'trackpad', 'darwin'), 'pan');
+  assert.deepEqual(
+    [1050, 1100, 1150].map(timeStamp => classify(wheel({ deltaX: 1, deltaY: 0, timeStamp }), 'auto', 'darwin')),
+    ['pan', 'pan', 'pan'],
+  );
+  assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1300 }), 'auto', 'darwin'), 'zoom');
+  assert.equal(classify(wheel({ deltaY: 1.5, timeStamp: 1350 }), 'auto', 'darwin'), 'pan');
+  assert.equal(classify(wheel({ deltaY: 1.5, timeStamp: 1400 }), 'mouse', 'darwin'), 'zoom');
+  assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1450 }), 'trackpad', 'darwin'), 'pan');
 });
