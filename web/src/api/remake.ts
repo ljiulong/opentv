@@ -14,7 +14,7 @@ import {
   stripImageMetaFields,
   stripImageSyncMetaFields,
   withLegacyDraftFallback,
-} from '../../../shared/adapt-production.ts';
+} from '../../../shared/adapt-draft-meta.ts';
 import { ApiError, apiRequest } from './client';
 import { detectClientSurface, getTrackingRequestHeaders, shouldSuppressServerTracking } from '../tracking/tracert';
 
