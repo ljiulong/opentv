@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { describe, it, type TestContext } from 'node:test';
 import { createServer } from './fixtures/server.ts';
 import { callOpenTvMcpTool } from '../server/mcp/tools.ts';
-import { resolveMediaBinaries, videoEncoderArgs } from '../server/media/ffmpeg.ts';
+import { probeMedia, probeRemakeInput, remakeFormats, resolveMediaBinaries, stillImageDemuxer, videoEncoderArgs } from '../server/media/ffmpeg.ts';
 import { validateMediaFile, validateProviderMediaInput } from '../server/media/validate-media.ts';
 import {
   clearAtlasCloudCaches,
@@ -1296,5 +1296,39 @@ describe('OPEND-7239: media input preflight blocks empty and corrupt files befor
       return buf;
     })());
     await expectCheck('header-only RIFF WAVE as audio', wavHeaderOnlyPath, 'audio', 'corrupt');
+  });
+
+  it('probes mismatched-extension and extensionless still images via magic-byte -f demuxer and rejects non-whitelisted media', async (t) => {
+    const { ffprobe } = await resolveMediaBinaries();
+    assert.ok(ffprobe, 'ffprobe must be available');
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'opentv-still-probe-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const webp1x1 = Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=', 'base64');
+    const cases = [
+      { name: 'jpeg-in-png.png', bytes: makeValidJpeg(3), demuxer: 'jpeg_pipe' },
+      { name: 'png-in-jpg.jpg', bytes: makeValidPng(12, 34, 56), demuxer: 'png_pipe' },
+      { name: 'webp-in-png.png', bytes: webp1x1, demuxer: 'webp_pipe' },
+      { name: 'extensionless-jpeg', bytes: makeValidJpeg(5), demuxer: 'jpeg_pipe' },
+    ] as const;
+    for (const item of cases) {
+      const file = path.join(dir, item.name);
+      await writeFile(file, item.bytes);
+      assert.equal(await stillImageDemuxer(file), item.demuxer);
+      const probed = await probeRemakeInput(file, 'image');
+      assert.equal(probed.hasVideo, true, item.name);
+      assert.ok(probed.width > 0 && probed.height > 0, item.name);
+      assert.equal((await probeMedia(file, undefined, remakeFormats.image)).durationSec, 0);
+    }
+    const gifInPng = path.join(dir, 'gif-in-png.png');
+    await writeFile(gifInPng, Buffer.from('47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b', 'hex'));
+    assert.equal(await stillImageDemuxer(gifInPng), 'gif');
+    await assert.rejects(probeRemakeInput(gifInPng, 'image'));
+    const mp4InPng = path.join(dir, 'mp4-in-png.png');
+    await writeFile(mp4InPng, VALID_MP4_BUFFER);
+    assert.equal(await stillImageDemuxer(mp4InPng), undefined);
+    await assert.rejects(probeRemakeInput(mp4InPng, 'image'));
+    const tiny = path.join(dir, 'tiny.bin');
+    await writeFile(tiny, Buffer.from([0x42]));
+    assert.equal(await stillImageDemuxer(tiny), undefined);
   });
 });
