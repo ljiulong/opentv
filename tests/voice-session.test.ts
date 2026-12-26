@@ -45,11 +45,49 @@ runpy.run_path(sys.argv[0], run_name='__main__')
   assert.equal((await fetch(origin + '/v1/models', { headers })).status, 200);
 });
 
-test('streaming speech is offered only for WebSocket origins allowed by Studio CSP', async () => {
+test('streaming speech is offered only for WebSocket origins allowed by Studio CSP', async t => {
+  const { Hono } = await import('hono');
+  const { mountLazyVoice } = await import('../server/lazy-voice.ts');
+  const { rendererPolicy } = await import('../server/renderer-policy.ts');
   const { voiceServices } = await import('../server/voice-services.ts');
   const service = (url: string) => voiceServices({ OPENTV_VOICE_STREAMING_ASR_URL: url }).streaming;
-  for (const url of ['http://localhost:9080/asr', 'http://127.0.0.1:8082']) assert.equal(service(url), url);
-  for (const url of ['https://example.org/asr', 'http://[::1]:8082', 'http://example.org']) assert.equal(service(url), undefined);
+  for (const url of ['http://localhost:9080/asr', 'http://127.0.0.1:8082', 'http://[::1]:8082', 'http://[::1]:8082/asr']) {
+    assert.equal(service(url), url);
+  }
+  for (const url of [
+    'https://example.org/asr',
+    'https://[::1]:8082',
+    'http://example.org',
+    'http://localhost.example:8082',
+    'http://user@[::1]:8082',
+    'http://user:pass@127.0.0.1:8082',
+    'ws://[::1]:8082',
+    'http://[::1]:8082#fragment',
+  ]) {
+    assert.equal(service(url), undefined);
+  }
+  const probed: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL) => {
+    probed.push(String(url));
+    return new Response(null, { status: 426 });
+  });
+  const app = new Hono();
+  const { asrWsUrl } = mountLazyVoice(app, {} as Parameters<typeof mountLazyVoice>[1], {
+    OPENTV_VOICE_STREAMING_ASR_URL: 'http://[::1]:8082',
+  });
+  assert.equal(asrWsUrl, 'ws://[::1]:8082');
+  const basePolicy = rendererPolicy('');
+  assert.equal(
+    rendererPolicy('', undefined, false, asrWsUrl),
+    basePolicy.replace(/connect-src [^;]+/, '$& ws://[::1]:8082'),
+  );
+  const status = await (await app.request('/api/voice-companion/status?speech=1')).json() as {
+    streamingAsrReady: boolean;
+    streamingAsrWsUrl?: string;
+  };
+  assert.equal(status.streamingAsrReady, true);
+  assert.equal(status.streamingAsrWsUrl, 'ws://[::1]:8082');
+  assert.deepEqual(probed, ['http://[::1]:8082/']);
 });
 
 test('explicit transcription servers can omit GET / while still accepting audio', async () => {

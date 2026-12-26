@@ -28,6 +28,7 @@ import { VALID_PNG_BUFFER } from './fixtures/media.ts';
 async function fixture(t: TestContext) {
   const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'projects location ')));
   const beforeRemove = cleanupServerHome(t, home, 3);
+  t.mock.method(os, 'homedir', () => home);
   const profile = path.join(home, '.opentv');
   await mkdir(profile);
   const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
@@ -69,7 +70,6 @@ test('missing preference keeps the legacy default and ignores runtime and layout
 test('an injected home isolates preferences and resolves the default to an absolute path', async t => {
   const { home, profile, file, active, config } = await fixture(t);
   await writeFile(file, JSON.stringify(config));
-  t.mock.method(os, 'homedir', () => home);
   const homeDir = path.relative(process.cwd(), path.join(home, 'injected'));
   const location = resolveProjectsLocation({}, { homeDir });
   assert.ok(location.ok);
