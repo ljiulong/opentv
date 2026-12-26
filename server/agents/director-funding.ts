@@ -266,9 +266,13 @@ export class DirectorFunding {
       signal.throwIfAborted();
     } finally {
       entry.settling = true;
-      if (this.checks.get(key) === entry) this.checks.delete(key);
-      await entry.edits;
+      try {
+        await entry.edits;
+      } finally {
+        if (this.checks.get(key) === entry) this.checks.delete(key);
+      }
     }
+    signal.throwIfAborted();
     return { ...preview, queueReconciliation: entry.reconciliation };
   }
 }

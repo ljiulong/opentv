@@ -714,6 +714,342 @@ test('scoped stop cancels only the matching pending funding admission while pres
   });
 });
 
+test('acknowledged stop during funding queue-edit settling issues zero provider requests', { timeout: 30000 }, async t => {
+  const postJson = (base: string, projectId: string, sessionId: string, endpoint: string, body: unknown) =>
+    fetch(`${base}/api/projects/${projectId}/agent/sessions/${sessionId}/${endpoint}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+
+  for (const stopScope of ['unconditional', 'scoped-a'] as const) {
+    await t.test(`deterministic ${stopScope} stop while queued removal finishes after funding release`, async t => {
+      const { handle, upstream, funding, url } = await fundingFixture(t);
+      const runtime = handle.agentRuntime;
+      const { project, canvas } = await handle.store.createProject({ name: `Funding Edit Stop ${stopScope}` });
+      const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+      assert.equal((await postJson(url, project.id, session.id, 'queue', { content: 'Queued B', requestId: 'req-edit-b' })).status, 200);
+
+      const releaseFunding = Promise.withResolvers<void>();
+      funding.hold = releaseFunding.promise;
+      upstream.mode = 'funded';
+      const turnAPromise = postJson(url, project.id, session.id, 'turn', { content: 'Turn A', requestId: 'req-edit-a' });
+      await funding.started.promise;
+
+      const runtimeAny = runtime as unknown as { saveSession: (s: unknown) => Promise<unknown> };
+      const origSave = runtimeAny.saveSession.bind(runtimeAny);
+      const bSaveStarted = Promise.withResolvers<void>();
+      const releaseBSave = Promise.withResolvers<void>();
+      let held = false;
+      const saveMock = t.mock.method(runtimeAny, 'saveSession', async (s: unknown) => {
+        if (!held) { held = true; bSaveStarted.resolve(); await releaseBSave.promise; }
+        return await origSave(s);
+      });
+
+      const stopBPromise = postJson(url, project.id, session.id, 'stop', { requestId: 'req-edit-b' });
+      await bSaveStarted.promise;
+
+      // Release A's funding check so consume() enters finally (settling=true, awaiting entry.edits).
+      releaseFunding.resolve();
+      await funding.closed.promise;
+      await nextTask();
+      await nextTask();
+
+      const origStop = runtime.stopSession.bind(runtime);
+      const stopEntered = Promise.withResolvers<void>();
+      const stopMock = t.mock.method(runtime, 'stopSession', (...args: Parameters<typeof origStop>) => {
+        const res = origStop(...args); stopEntered.resolve(); return res;
+      });
+      const stopAPromise = postJson(url, project.id, session.id, 'stop', stopScope === 'unconditional' ? {} : { requestId: 'req-edit-a' });
+      await stopEntered.promise;
+      releaseBSave.resolve();
+
+      const [stopBRes, stopARes, turnARes] = await Promise.all([stopBPromise, stopAPromise, turnAPromise]);
+      stopMock.mock.restore();
+      saveMock.mock.restore();
+      assert.equal(stopBRes.status, 200);
+      assert.equal((await stopBRes.json() as { stopped: boolean }).stopped, true);
+      assert.equal(stopARes.status, 200);
+      const stopABody = await stopARes.json() as { session: { state: string; queuedMessages?: unknown[]; messages: unknown[] } | null; stopped: boolean };
+      assert.equal(stopABody.stopped, true);
+      assert.equal(stopABody.session?.queuedMessages?.length ?? 0, 0);
+      assert.equal(stopABody.session?.messages.length, 0);
+      assert.equal(turnARes.status, 409);
+      while (runtime.hasActiveTurns) await nextTask();
+      assert.equal(upstream.completions, 0);
+      const reloaded = await runtime.getSession(project.id, session.id);
+      assert.equal(reloaded?.queuedMessages?.length ?? 0, 0);
+      assert.equal(reloaded?.messages.length, 0);
+      assert.equal(reloaded?.state, stopScope === 'unconditional' ? 'cancelled' : 'idle');
+    });
+  }
+
+  await t.test('unconditional stop with real disk save (no artificial delay) issues zero provider requests', async t => {
+    const { handle, upstream, funding, url } = await fundingFixture(t);
+    const runtime = handle.agentRuntime;
+    const { project, canvas } = await handle.store.createProject({ name: 'Funding Edit Real Disk Stop' });
+    const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+    assert.equal((await postJson(url, project.id, session.id, 'queue', { content: 'Queued B real', requestId: 'req-real-b' })).status, 200);
+
+    const releaseFunding = Promise.withResolvers<void>();
+    funding.hold = releaseFunding.promise;
+    upstream.mode = 'funded';
+    const turnAPromise = postJson(url, project.id, session.id, 'turn', { content: 'Turn A real', requestId: 'req-real-a' });
+    await funding.started.promise;
+
+    const runtimeAny = runtime as unknown as { saveSession: (s: unknown) => Promise<unknown> };
+    const origSave = runtimeAny.saveSession.bind(runtimeAny);
+    const bSaveEntered = Promise.withResolvers<void>();
+    let observed = false;
+    const saveMock = t.mock.method(runtimeAny, 'saveSession', (s: unknown) => {
+      if (!observed) { observed = true; bSaveEntered.resolve(); }
+      return origSave(s);
+    });
+
+    const stopBPromise = postJson(url, project.id, session.id, 'stop', { requestId: 'req-real-b' });
+    await bSaveEntered.promise;
+    releaseFunding.resolve();
+    await nextTask();
+    const stopAllPromise = runtime.stopSession(project.id, session.id);
+
+    const [stopBRes, stopAllSession, turnARes] = await Promise.all([stopBPromise, stopAllPromise, turnAPromise]);
+    saveMock.mock.restore();
+    assert.equal(stopBRes.status, 200);
+    assert.equal((await stopBRes.json() as { stopped: boolean }).stopped, true);
+    assert.equal(stopAllSession?.state, 'cancelled');
+    assert.equal(turnARes.status, 409);
+    while (runtime.hasActiveTurns) await nextTask();
+    assert.equal(upstream.completions, 0);
+    const reloaded = await runtime.getSession(project.id, session.id);
+    assert.equal(reloaded?.queuedMessages?.length ?? 0, 0);
+    assert.equal(reloaded?.messages.length, 0);
+    assert.equal(reloaded?.state, 'cancelled');
+  });
+});
+
+test('stop after funding completes during prepareTurn cancels before executeTurn with zero provider requests', { timeout: 30000 }, async t => {
+  const postJson = (base: string, projectId: string, sessionId: string, endpoint: string, body: unknown) =>
+    fetch(`${base}/api/projects/${projectId}/agent/sessions/${sessionId}/${endpoint}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+
+  for (const mode of ['save-unconditional', 'skills-scoped'] as const) {
+    await t.test(`post-funding ${mode} stop cancels before executeTurn with zero completions`, async t => {
+      const { handle, upstream, url } = await fundingFixture(t);
+      const runtime = handle.agentRuntime;
+      const { project, canvas } = await handle.store.createProject({ name: `Post-Funding ${mode}` });
+      const session = await runtime.createSession(project.id, { canvasId: canvas.id, modelId });
+      upstream.mode = 'funded';
+
+      const gateEntered = Promise.withResolvers<void>();
+      const releaseGate = Promise.withResolvers<void>();
+      let paused = false;
+      const hookTarget = mode === 'save-unconditional'
+        ? (runtime as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)
+        : (runtime as unknown as { skillStore: Record<string, (...a: unknown[]) => Promise<unknown>> }).skillStore;
+      const hookName = mode === 'save-unconditional' ? 'saveSession' : 'buildMountedSkillsContext';
+      const origFn = hookTarget[hookName].bind(hookTarget);
+      const hookMock = t.mock.method(hookTarget, hookName, async (...args: unknown[]) => {
+        if (!paused) { paused = true; gateEntered.resolve(); await releaseGate.promise; }
+        return await origFn(...args);
+      });
+
+      const reqId = `req-${mode}`;
+      const turnPromise = postJson(url, project.id, session.id, 'turn', { content: `Post-funding ${mode}`, requestId: reqId });
+      await gateEntered.promise;
+
+      const origStop = runtime.stopSession.bind(runtime);
+      const stopEntered = Promise.withResolvers<void>();
+      const stopMock = t.mock.method(runtime, 'stopSession', (...args: Parameters<typeof origStop>) => {
+        const res = origStop(...args); stopEntered.resolve(); return res;
+      });
+      const stopPromise = postJson(url, project.id, session.id, 'stop', mode === 'save-unconditional' ? {} : { requestId: reqId });
+      await stopEntered.promise;
+      releaseGate.resolve();
+
+      const [stopRes, turnRes] = await Promise.all([stopPromise, turnPromise]);
+      stopMock.mock.restore();
+      hookMock.mock.restore();
+      assert.equal(stopRes.status, 200);
+      const expectedState = mode === 'save-unconditional' ? 'cancelled' : 'idle';
+      const stopBody = await stopRes.json() as { session: { state: string; messages: unknown[] } | null; stopped: boolean };
+      assert.equal(stopBody.stopped, true);
+      assert.equal(stopBody.session?.state, expectedState);
+      assert.equal(stopBody.session?.messages.length, 0);
+      assert.equal(turnRes.status, 409);
+      while (runtime.hasActiveTurns) await nextTask();
+      assert.equal(upstream.completions, 0);
+      const reloaded = await runtime.getSession(project.id, session.id);
+      assert.equal(reloaded?.state, expectedState);
+      assert.equal(reloaded?.messages.length, 0);
+    });
+  }
+
+  await t.test('stop covers queued auto-drain, committed stagePrompt preservation, and queue-delete write errors', async t => {
+    const { createServer } = await import('./fixtures/server.ts');
+    const home = await mkdtemp(path.join(os.tmpdir(), 'turn-stop-drain-'));
+    t.mock.method(os, 'homedir', () => home);
+    const handle = await createServer({
+      projectsDir: path.join(home, 'projects'), configPath: path.join(home, 'config.json'),
+      enableWatcher: false, writeRuntimeState: false,
+    });
+    t.after(async () => { await handle.close(); await rm(home, { recursive: true, force: true }); });
+    const { project, canvas } = await handle.store.createProject({ name: 'Drain & Stage Stop' });
+    const runtime = handle.agentRuntime;
+    const runtimeAny = runtime as unknown as {
+      getSession: (p: string, s: string) => Promise<Awaited<ReturnType<typeof runtime.getSession>>>;
+      saveSession: (s: unknown) => Promise<unknown>;
+      drainNextQueuedMessage: (p: string, s: string) => Promise<void>;
+      executeTurn: () => Promise<unknown>;
+      resolveLanguage: () => Promise<{ copy: { stopped: string } }>;
+      activeRuns: Map<string, unknown>;
+    };
+    const origSave = runtimeAny.saveSession.bind(runtimeAny);
+    let executions = 0;
+    t.mock.method(runtimeAny, 'executeTurn', async () => { executions++; return { session: null }; });
+    const pauseFirst = (
+      obj: Record<string, (...args: unknown[]) => Promise<unknown>>, key: string, afterCall = false,
+    ) => {
+      const orig = obj[key].bind(obj);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let paused = false;
+      const mock = t.mock.method(obj, key, async (...args: unknown[]) => {
+        if (afterCall) {
+          const out = await orig(...args);
+          if (!paused) { paused = true; entered.resolve(); await release.promise; }
+          return out;
+        }
+        if (!paused) { paused = true; entered.resolve(); await release.promise; }
+        return await orig(...args);
+      });
+      return { entered, release, restore: () => mock.mock.restore() };
+    };
+
+    // (1) Unconditional stop during drainNextQueuedMessage waiting on preparing prevents execution and stale idle overwrite.
+    const drainSession = await runtime.createSession(project.id, { canvasId: canvas.id });
+    const drainGate = pauseFirst(runtimeAny as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>, 'saveSession');
+    const enqueuePromise = runtime.enqueueMessage(project.id, drainSession.id, { content: 'Auto drain B', requestId: 'req-drain-b' });
+    await drainGate.entered.promise;
+    const drainPromise = runtimeAny.drainNextQueuedMessage(project.id, drainSession.id);
+    const stopDrainPromise = runtime.stopSession(project.id, drainSession.id);
+    drainGate.release.resolve();
+    const [, stoppedDrain] = await Promise.all([enqueuePromise, stopDrainPromise, drainPromise]);
+    drainGate.restore();
+    assert.equal(stoppedDrain?.state, 'cancelled');
+    assert.equal((await runtime.getSession(project.id, drainSession.id))?.state, 'cancelled');
+    assert.equal(executions, 0);
+
+    // (2) Stop after consumeStagePrompt persisted canvas keeps userMsg in cancelled session instead of losing it.
+    const stageSession = await runtime.createSession(project.id, { canvasId: canvas.id });
+    const { canvas: updatedCanvas } = await handle.store.mutateCanvas(project.id, canvas.id, doc => ({
+      patch: {
+        nodes: [...doc.nodes, {
+          id: 'stage-1', type: 'stage3d', position: { x: 0, y: 0 },
+          data: { nodeType: 'stage3d', status: 'idle', label: 'Stage', prompt: 'Hero shot' },
+        }],
+      },
+      meta: undefined,
+    }));
+    const stageGate = pauseFirst(handle.store as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>, 'updateNode', true);
+    const stageTurn = runtime.startTurn(project.id, stageSession.id, {
+      content: 'Hero shot', canvasId: canvas.id, expectedRevision: updatedCanvas.revision,
+      selectedNodeIds: ['stage-1'], stagePrompt: 'Hero shot', requestId: 'req-stage-stop',
+    });
+    await stageGate.entered.promise;
+    const stopStagePromise = runtime.stopSession(project.id, stageSession.id);
+    stageGate.release.resolve();
+    await assert.rejects(stageTurn);
+    const stoppedStage = await stopStagePromise;
+    stageGate.restore();
+    assert.equal(stoppedStage?.state, 'cancelled');
+    assert.equal(stoppedStage?.messages.some(m => m.content === 'Hero shot'), true);
+    assert.equal((await handle.store.getCanvas(project.id, canvas.id)).nodes.find(n => n.id === 'stage-1')?.data.prompt, '');
+    assert.equal(executions, 0);
+
+    // (3) Scoped stop must not swallow saveSession failure when removing a rolled-back queued dispatch.
+    const errSession = await runtime.createSession(project.id, { canvasId: canvas.id });
+    const queued = await runtime.enqueueMessage(project.id, errSession.id, { content: 'Keep on fail', requestId: 'req-err-b' });
+    const dispatchSaveEntered = Promise.withResolvers<void>();
+    const releaseDispatchSave = Promise.withResolvers<void>();
+    let saveStep = 0;
+    const errSaveMock = t.mock.method(runtimeAny, 'saveSession', async (s: unknown) => {
+      saveStep++;
+      if (saveStep === 1) { dispatchSaveEntered.resolve(); await releaseDispatchSave.promise; return await origSave(s); }
+      if (saveStep === 3) throw new Error('disk full');
+      return await origSave(s);
+    });
+    const sendNow = runtime.sendQueuedMessageNow(project.id, errSession.id, queued.queuedMessages![0].id);
+    await dispatchSaveEntered.promise;
+    const scopedFailStop = runtime.stopSession(project.id, errSession.id, 'req-err-b');
+    releaseDispatchSave.resolve();
+    await assert.rejects(sendNow);
+    await assert.rejects(scopedFailStop, /disk full/);
+    errSaveMock.mock.restore();
+    assert.equal((await runtime.getSession(project.id, errSession.id))?.queuedMessages?.some(q => q.requestId === 'req-err-b'), true);
+    assert.equal(executions, 0);
+
+    // (4) Concurrent updateQueuedMessage during resolveStoppedLabel cannot overwrite cancelled state with stale idle.
+    const editSession = await runtime.createSession(project.id, { canvasId: canvas.id });
+    const editQueued = await runtime.enqueueMessage(project.id, editSession.id, { content: 'Before edit', requestId: 'req-edit-race' });
+    const langGate = pauseFirst(runtimeAny as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>, 'resolveLanguage');
+    const stopDuringLang = runtime.stopSession(project.id, editSession.id);
+    await langGate.entered.promise;
+    const editSaveGate = pauseFirst(runtimeAny as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>, 'saveSession');
+    const updatePromise = runtime.updateQueuedMessage(project.id, editSession.id, editQueued.queuedMessages![0].id, 'After edit');
+    await editSaveGate.entered.promise;
+    langGate.release.resolve();
+    await nextTask();
+    editSaveGate.release.resolve();
+    const [stoppedEdit] = await Promise.all([stopDuringLang, updatePromise]);
+    langGate.restore();
+    editSaveGate.restore();
+    assert.equal(stoppedEdit?.state, 'cancelled');
+    const afterEdit = await runtime.getSession(project.id, editSession.id);
+    assert.equal(afterEdit?.state, 'cancelled');
+    assert.equal(afterEdit?.queuedMessages?.[0]?.content, 'After edit');
+
+    // (5) Unconditional stop cancels an auto-drain spawned while active.promise settles.
+    const postActiveSession = await runtime.createSession(project.id, { canvasId: canvas.id });
+    await runtime.enqueueMessage(project.id, postActiveSession.id, { content: 'Queued after active', requestId: 'req-post-active' });
+    const postKey = JSON.stringify([project.id, postActiveSession.id]);
+    const activeAc = new AbortController();
+    const drainEntered = Promise.withResolvers<void>();
+    const releaseDrain = Promise.withResolvers<void>();
+    const origGetPost = runtimeAny.getSession.bind(runtimeAny);
+    let pausedPostGet = false;
+    const postGetMock = t.mock.method(runtimeAny, 'getSession', async (p: string, s: string) => {
+      const snap = await origGetPost(p, s);
+      if (!pausedPostGet && s === postActiveSession.id && !runtimeAny.activeRuns.has(postKey)) {
+        pausedPostGet = true; drainEntered.resolve(); await releaseDrain.promise;
+      }
+      return snap;
+    });
+    let spawnedDrain: Promise<void> | undefined;
+    runtimeAny.activeRuns.set(postKey, {
+      projectId: project.id, sessionId: postActiveSession.id,
+      session: (await origGetPost(project.id, postActiveSession.id))!,
+      language: { copy: { stopped: 'Stopped' } }, guard: { advanceQueue() {} },
+      pendingApprovals: new Map(), abortController: activeAc, stopped: false,
+      promise: new Promise<void>(resolve => {
+        activeAc.signal.addEventListener('abort', () => {
+          setImmediate(() => {
+            runtimeAny.activeRuns.delete(postKey);
+            spawnedDrain = runtimeAny.drainNextQueuedMessage(project.id, postActiveSession.id);
+            resolve();
+          });
+        }, { once: true });
+      }),
+    });
+    const stopPostActive = runtime.stopSession(project.id, postActiveSession.id);
+    await drainEntered.promise;
+    releaseDrain.resolve();
+    const stoppedPost = await stopPostActive;
+    await spawnedDrain;
+    postGetMock.mock.restore();
+    assert.equal(stoppedPost?.state, 'cancelled');
+    assert.equal(executions, 0);
+  });
+});
+
 test('scoped stop clears QUEUE_BLOCKED, retries selecting conflicts, and skips already-completed runs', async t => {
   const { createServer } = await import('./fixtures/server.ts');
   const home = await mkdtemp(path.join(os.tmpdir(), 'turn-stop-edge-'));

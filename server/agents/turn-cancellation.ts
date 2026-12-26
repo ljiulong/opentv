@@ -30,8 +30,43 @@ async function raceWithAbortSignals(
   }
 }
 
+export async function waitWhileBusy(
+  gates: Map<string, Promise<void>>,
+  key: string,
+  signal: AbortSignal,
+): Promise<void> {
+  while (gates.has(key) && !signal.aborted) {
+    const gate = gates.get(key);
+    if (!gate) break;
+    await raceWithAbortSignals(gate, [signal]);
+  }
+}
+
+export interface CancelPendingStartsResult {
+  done: Promise<void>;
+  cancelledWaiting: boolean;
+  cancelledRunning: boolean;
+}
+
 export class PendingTurnStarts {
   private readonly waiting = new Map<string, Set<PendingStartEntry>>();
+  private readonly running = new Map<string, Set<PendingStartEntry>>();
+
+  private addEntry(store: Map<string, Set<PendingStartEntry>>, key: string, entry: PendingStartEntry): void {
+    let set = store.get(key);
+    if (!set) {
+      set = new Set();
+      store.set(key, set);
+    }
+    set.add(entry);
+  }
+
+  private removeEntry(store: Map<string, Set<PendingStartEntry>>, key: string, entry: PendingStartEntry): void {
+    const set = store.get(key);
+    if (!set) return;
+    set.delete(entry);
+    if (set.size === 0 && store.get(key) === set) store.delete(key);
+  }
 
   async runWithGate<T>(
     runKey: (projectId: string, sessionId: string) => string,
@@ -43,76 +78,106 @@ export class PendingTurnStarts {
     input: { requestId?: string; signal?: AbortSignal; fundingPreview?: { signal?: AbortSignal } },
     onStoppedError: () => Error,
     beforeAcquire: () => void,
-    run: () => Promise<T>,
+    run: (startSignal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     input.signal?.throwIfAborted();
     input.fundingPreview?.signal?.throwIfAborted();
-    let gate: PromiseWithResolvers<void>;
-    if (starting.has(startingKey)) {
-      let waitKey = startingKey;
-      try {
-        waitKey = runKey(projectId, sanitizeId(sessionId));
-      } catch {
-        // fail-open: invalid session IDs keep raw key so downstream validation reports the canonical error.
-      }
-      const requestId = input.requestId?.trim() || undefined;
-      if (requestId && (funding.consumeCancelHold(waitKey, requestId)
-        || (startingKey !== waitKey && funding.consumeCancelHold(startingKey, requestId)))) {
-        throw onStoppedError();
-      }
-      const controller = new AbortController();
-      const done = Promise.withResolvers<void>();
-      const entry: PendingStartEntry = { requestId, controller, done: done.promise };
-      let set = this.waiting.get(waitKey);
-      if (!set) {
-        set = new Set();
-        this.waiting.set(waitKey, set);
-      }
-      set.add(entry);
-      try {
-        while (starting.has(startingKey)) {
-          const activeGate = starting.get(startingKey);
-          if (!activeGate) break;
-          await raceWithAbortSignals(activeGate, [controller.signal, input.signal, input.fundingPreview?.signal]);
+    let waitKey = startingKey;
+    try {
+      waitKey = runKey(projectId, sanitizeId(sessionId));
+    } catch {
+      // fail-open: invalid session IDs keep raw key so downstream validation reports the canonical error.
+    }
+    const requestId = input.requestId?.trim() || undefined;
+    const controller = new AbortController();
+    const done = Promise.withResolvers<void>();
+    const entry: PendingStartEntry = { requestId, controller, done: done.promise };
+    let gate: PromiseWithResolvers<void> | undefined;
+    try {
+      if (starting.has(startingKey)) {
+        if (requestId && (funding.consumeCancelHold(waitKey, requestId)
+          || (startingKey !== waitKey && funding.consumeCancelHold(startingKey, requestId)))) {
+          throw onStoppedError();
+        }
+        this.addEntry(this.waiting, waitKey, entry);
+        try {
+          while (starting.has(startingKey)) {
+            const activeGate = starting.get(startingKey);
+            if (!activeGate) break;
+            await raceWithAbortSignals(activeGate, [controller.signal, input.signal, input.fundingPreview?.signal]);
+            input.signal?.throwIfAborted();
+            input.fundingPreview?.signal?.throwIfAborted();
+            if (controller.signal.aborted) throw onStoppedError();
+          }
           input.signal?.throwIfAborted();
           input.fundingPreview?.signal?.throwIfAborted();
           if (controller.signal.aborted) throw onStoppedError();
+        } finally {
+          this.removeEntry(this.waiting, waitKey, entry);
         }
-        input.signal?.throwIfAborted();
-        input.fundingPreview?.signal?.throwIfAborted();
-        if (controller.signal.aborted) throw onStoppedError();
-        beforeAcquire();
-        gate = Promise.withResolvers<void>();
-        starting.set(startingKey, gate.promise);
-      } finally {
-        set.delete(entry);
-        if (set.size === 0 && this.waiting.get(waitKey) === set) this.waiting.delete(waitKey);
-        done.resolve();
       }
-    } else {
       beforeAcquire();
       gate = Promise.withResolvers<void>();
       starting.set(startingKey, gate.promise);
-    }
-    try {
-      return await run();
+      this.addEntry(this.running, waitKey, entry);
+      if (controller.signal.aborted) throw onStoppedError();
+      return await run(controller.signal);
     } finally {
-      if (starting.get(startingKey) === gate.promise) starting.delete(startingKey);
-      gate.resolve();
+      this.removeEntry(this.running, waitKey, entry);
+      if (gate) {
+        if (starting.get(startingKey) === gate.promise) starting.delete(startingKey);
+        gate.resolve();
+      }
+      done.resolve();
     }
   }
 
-  cancel(key: string, expectedRequestId?: string): Promise<void> | undefined {
-    const set = this.waiting.get(key);
-    if (!set?.size) return undefined;
-    const matched: PendingStartEntry[] = [];
-    for (const entry of set) {
-      if (expectedRequestId !== undefined && entry.requestId !== expectedRequestId) continue;
-      matched.push(entry);
+  async trackRunning<T>(
+    key: string,
+    funding: DirectorFunding,
+    run: (startSignal: AbortSignal, setRequestId: (id?: string) => boolean) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const done = Promise.withResolvers<void>();
+    const entry: PendingStartEntry = { controller, done: done.promise };
+    this.addEntry(this.running, key, entry);
+    try {
+      return await run(controller.signal, id => {
+        const normalized = id?.trim() || undefined;
+        entry.requestId = normalized;
+        if (normalized && funding.consumeCancelHold(key, normalized)) controller.abort();
+        return controller.signal.aborted;
+      });
+    } finally {
+      this.removeEntry(this.running, key, entry);
+      done.resolve();
     }
+  }
+
+  cancel(key: string, expectedRequestId?: string, excludeSignal?: AbortSignal): CancelPendingStartsResult | undefined {
+    const matched: PendingStartEntry[] = [];
+    let cancelledWaiting = false;
+    let cancelledRunning = false;
+    const collect = (store: Map<string, Set<PendingStartEntry>>, isRunning: boolean) => {
+      const set = store.get(key);
+      if (!set?.size) return;
+      for (const entry of set) {
+        if (excludeSignal && entry.controller.signal === excludeSignal) continue;
+        if (expectedRequestId !== undefined && entry.requestId !== expectedRequestId) continue;
+        matched.push(entry);
+        if (isRunning) cancelledRunning = true;
+        else cancelledWaiting = true;
+      }
+    };
+    collect(this.waiting, false);
+    collect(this.running, true);
     if (!matched.length) return undefined;
     for (const entry of matched) entry.controller.abort();
-    return Promise.all(matched.map(entry => entry.done)).then(() => undefined);
+    return {
+      done: Promise.all(matched.map(entry => entry.done)).then(() => undefined),
+      cancelledWaiting,
+      cancelledRunning,
+    };
   }
 }
 
@@ -173,6 +238,37 @@ export function isTurnAbortError(
 
 export function combineAdmissionSignal(base: AbortSignal, admission?: AbortSignal): AbortSignal {
   return admission ? AbortSignal.any([base, admission]) : base;
+}
+
+export function combineTurnSignals(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+  const active = signals.filter((signal): signal is AbortSignal => Boolean(signal));
+  if (!active.length) return undefined;
+  return active.length === 1 ? active[0] : AbortSignal.any(active);
+}
+
+export async function throwIfPrepareAborted(
+  signal: AbortSignal | undefined,
+  session: AgentSession,
+  rollbackSnapshot: AgentSession | undefined,
+  saveSession: (session: AgentSession) => Promise<unknown>,
+  emitSessionSnapshot: (session: AgentSession, force?: boolean) => void,
+  committedStoppedLabel?: string,
+): Promise<void> {
+  if (!signal?.aborted) return;
+  if (committedStoppedLabel !== undefined) {
+    session.state = 'cancelled';
+    session.error = committedStoppedLabel;
+    session.errorCode = 'ABORTED';
+    session.billing = undefined;
+    session.turnActivity = undefined;
+    session.approvals = undefined;
+    session.updatedAt = new Date().toISOString();
+    await saveSession(session);
+    emitSessionSnapshot(session, true);
+  } else if (rollbackSnapshot) {
+    await rollbackAbortedTurn(session, rollbackSnapshot, saveSession, emitSessionSnapshot);
+  }
+  signal.throwIfAborted();
 }
 
 export async function rollbackAbortedTurn(
@@ -258,6 +354,7 @@ export async function stopAgentSession(
   projectId: string,
   sessionId: string,
   expectedRequestId?: string,
+  excludeStartSignal?: AbortSignal,
 ): Promise<AgentSession | null> {
   let id: string;
   try {
@@ -269,6 +366,22 @@ export async function stopAgentSession(
   const key = host.runKey(projectId, id);
   const rawKey = id === sessionId ? undefined : host.runKey(projectId, sessionId);
   const normalizedRequestId = expectedRequestId?.trim();
+  const drainUnconditionalPending = async () => {
+    for (;;) {
+      const cancelledFunding = host.funding.cancel(key) || Boolean(rawKey && host.funding.cancel(rawKey));
+      const waitCancel = host.waitingStarts.cancel(key, undefined, excludeStartSignal);
+      const rawWaitCancel = rawKey ? host.waitingStarts.cancel(rawKey, undefined, excludeStartSignal) : undefined;
+      if (waitCancel) await waitCancel.done;
+      if (rawWaitCancel) await rawWaitCancel.done;
+      const pendingRawStart = rawKey ? host.starting.get(rawKey) : undefined;
+      const pendingStart = host.starting.get(key);
+      const pendingPrepare = !excludeStartSignal ? host.preparing.get(key) : undefined;
+      if (pendingRawStart) await pendingRawStart;
+      if (pendingStart) await pendingStart;
+      if (pendingPrepare) await pendingPrepare;
+      if (!cancelledFunding && !waitCancel && !rawWaitCancel && !pendingRawStart && !pendingStart && !pendingPrepare) break;
+    }
+  };
   if (expectedRequestId !== undefined) {
     if (!normalizedRequestId) return null;
     let cancelledPending = false;
@@ -278,19 +391,24 @@ export async function stopAgentSession(
     try {
       for (;;) {
         let cancelledWaiting = false;
-        if (host.funding.cancel(key, normalizedRequestId) || (rawKey && host.funding.cancel(rawKey, normalizedRequestId))) {
-          cancelledPending = true;
-        } else {
-          const waitCancel = host.waitingStarts.cancel(key, normalizedRequestId);
-          const rawWaitCancel = rawKey ? host.waitingStarts.cancel(rawKey, normalizedRequestId) : undefined;
-          if (waitCancel) {
-            await waitCancel;
-            cancelledWaiting = true;
-          }
-          if (rawWaitCancel) {
-            await rawWaitCancel;
-            cancelledWaiting = true;
-          }
+        let cancelledRunning = false;
+        const cancelledFunding = host.funding.cancel(key, normalizedRequestId)
+          || Boolean(rawKey && host.funding.cancel(rawKey, normalizedRequestId));
+        if (cancelledFunding) cancelledPending = true;
+        const waitCancel = host.waitingStarts.cancel(key, normalizedRequestId);
+        const rawWaitCancel = rawKey ? host.waitingStarts.cancel(rawKey, normalizedRequestId) : undefined;
+        if (waitCancel) {
+          await waitCancel.done;
+          cancelledWaiting ||= waitCancel.cancelledWaiting;
+          cancelledRunning ||= waitCancel.cancelledRunning;
+        }
+        if (rawWaitCancel) {
+          await rawWaitCancel.done;
+          cancelledWaiting ||= rawWaitCancel.cancelledWaiting;
+          cancelledRunning ||= rawWaitCancel.cancelledRunning;
+        }
+        if (cancelledRunning) cancelledPending = true;
+        if (!cancelledFunding && !cancelledRunning) {
           const pendingFundingKey = host.funding.hasOtherPending(key, normalizedRequestId)
             ? key
             : (rawKey && host.funding.hasOtherPending(rawKey, normalizedRequestId) ? rawKey : undefined);
@@ -318,7 +436,10 @@ export async function stopAgentSession(
         }
         const current = host.activeRuns.get(key);
         if (current?.projectId === projectId && current.requestId === normalizedRequestId) break;
-        if (cancelledPending) return host.getMutableSession(projectId, id);
+        if (cancelledPending) {
+          const snapshot = await host.getMutableSession(projectId, id);
+          if (!snapshot?.queuedMessages?.some(q => q.requestId === normalizedRequestId)) return snapshot;
+        }
         let removedSession: AgentSession | null = null;
         try {
           removedSession = await host.withSessionEdit(projectId, id, async () => {
@@ -332,6 +453,7 @@ export async function stopAgentSession(
           throw error;
         }
         if (removedSession) return removedSession;
+        if (cancelledPending) return host.getMutableSession(projectId, id);
         const promoted = host.activeRuns.get(key);
         if (!promoted || promoted.projectId !== projectId || promoted.requestId !== normalizedRequestId) return null;
         break;
@@ -341,15 +463,7 @@ export async function stopAgentSession(
       releaseRaw?.();
     }
   } else {
-    const cancelledFunding = host.funding.cancel(key) || Boolean(rawKey && host.funding.cancel(rawKey));
-    const waitCancel = host.waitingStarts.cancel(key);
-    const rawWaitCancel = rawKey ? host.waitingStarts.cancel(rawKey) : undefined;
-    if (waitCancel) await waitCancel;
-    if (rawWaitCancel) await rawWaitCancel;
-    if (cancelledFunding || waitCancel || rawWaitCancel) {
-      if (rawKey) await host.starting.get(rawKey);
-      await host.starting.get(key);
-    }
+    await drainUnconditionalPending();
   }
   const active = host.activeRuns.get(key);
   if (normalizedRequestId !== undefined && (!active || active.projectId !== projectId || active.requestId !== normalizedRequestId)) {
@@ -374,23 +488,57 @@ export async function stopAgentSession(
     });
   }
 
-  session.state = 'cancelled';
-  session.error = active?.language.copy.stopped ?? (await host.resolveStoppedLabel());
-  session.errorCode = 'ABORTED';
-  session.billing = undefined;
-  session.turnActivity = undefined;
-  session.approvals = undefined;
-  session.messages = session.messages.map((m) => {
-    if (m.status === 'streaming' || m.streaming) return { ...m, status: 'completed', streaming: false };
-    if (m.toolEvent && m.toolEvent.status === 'running') {
-      return { ...m, toolEvent: { ...m.toolEvent, status: 'failed', finishedAt: Date.now() } };
+  let stoppedLabel = active?.language.copy.stopped;
+  if (expectedRequestId === undefined) {
+    if (stoppedLabel === undefined) stoppedLabel = await host.resolveStoppedLabel();
+    for (;;) {
+      await drainUnconditionalPending();
+      const late = host.activeRuns.get(key);
+      if (!late || late.projectId !== projectId) break;
+      late.guard.advanceQueue(late.session);
+      late.stopped = true;
+      for (const resolve of late.pendingApprovals.values()) resolve(false);
+      late.pendingApprovals.clear();
+      late.abortController.abort();
+      await late.promise.catch(() => {
+        // fail-open: executeTurn persists errors on the session before settling.
+      });
     }
-    return m;
-  });
-  session.updatedAt = new Date().toISOString();
-  await host.saveSession(session);
-  host.emitSessionSnapshot(session, true);
-  return session;
+  } else if (stoppedLabel === undefined) {
+    stoppedLabel = await host.resolveStoppedLabel();
+  }
+  let saveGate: PromiseWithResolvers<void> | undefined;
+  if (!excludeStartSignal) {
+    while (host.preparing.has(key)) await host.preparing.get(key);
+    saveGate = Promise.withResolvers<void>();
+    host.preparing.set(key, saveGate.promise);
+  }
+  try {
+    const target = (await host.getMutableSession(projectId, id)) ?? session;
+    if (target.state === 'failed') return target;
+    target.state = 'cancelled';
+    target.error = stoppedLabel;
+    target.errorCode = 'ABORTED';
+    target.billing = undefined;
+    target.turnActivity = undefined;
+    target.approvals = undefined;
+    target.messages = target.messages.map((m) => {
+      if (m.status === 'streaming' || m.streaming) return { ...m, status: 'completed', streaming: false };
+      if (m.toolEvent && m.toolEvent.status === 'running') {
+        return { ...m, toolEvent: { ...m.toolEvent, status: 'failed', finishedAt: Date.now() } };
+      }
+      return m;
+    });
+    target.updatedAt = new Date().toISOString();
+    await host.saveSession(target);
+    host.emitSessionSnapshot(target, true);
+    return target;
+  } finally {
+    if (saveGate) {
+      if (host.preparing.get(key) === saveGate.promise) host.preparing.delete(key);
+      saveGate.resolve();
+    }
+  }
 }
 
 export async function stopCanvasActiveSessions(
