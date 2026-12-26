@@ -51,8 +51,9 @@ export async function runNode(
   const get = store.getState;
   const set = store.setState;
 
-  const { activeProjectId, activeCanvasId, canvases, locale, accountStatus, providers, models, bootstrapped } = get();
+  const { activeProjectId, activeCanvasId, canvases, locale, accountStatus, providers, models, modelsLoaded, modelsStatus, modelWarnings, bootstrapped } = get();
   if (!activeProjectId || !activeCanvasId) return;
+  const isCompleteCatalog = modelsStatus === 'ready' && modelsLoaded && !modelWarnings.some(w => !w.modality || w.modality === 'video');
   const currentCanvas = canvases[canvasKey(activeProjectId, activeCanvasId)];
   const {
     applyNodeOverrides, validateCanvasNodeInputs, needsProviderSetupForNode, setupProvider, reviewRow, reviewBeforeRun,
@@ -75,7 +76,7 @@ export async function runNode(
   // and submits nothing new unless it failed or the user confirmed one new order.
   const { isVideoEditOrder, videoOrderInputsChanged } = await import('@shared/video-order-inputs');
   const changed = Boolean(lastOrder && targetNode && activeProject && currentCanvas &&
-    videoOrderInputsChanged(lastOrder, activeProject, currentCanvas, applyNodeOverrides(targetNode, overrides)));
+    videoOrderInputsChanged(lastOrder, activeProject, currentCanvas, applyNodeOverrides(targetNode, overrides), models));
   // If the order or settings changed since the choice, this is an ordinary run.
   const supersede = Boolean(supersedeOrderId && changed && lastOrder?.id === supersedeOrderId &&
     lastOrder.status === 'pending' && !lastOrder.supersededBy);
@@ -94,6 +95,8 @@ export async function runNode(
   // saving canvas, optimistic running state, or creating any job.
   const activeEntities = get().getActiveProject()?.entities;
   const mediaHealth = get().canvasMediaHealth[canvasKey(activeProjectId, activeCanvasId)];
+  const requestedNode = targetNode ? applyNodeOverrides(targetNode, overrides) : targetNode;
+  const preservingExistingOrder = Boolean(lastOrder && !changed && !supersede && (lastOrder.status === 'pending' || lastOrder.status === 'succeeded'));
   const needsReview = Boolean(!recoveringMedia && currentCanvas && targetNode && !Object.keys(overrides ?? {}).length &&
     reviewRow(currentCanvas, targetNode, models, new Set([nodeId]), activeProject?.aspectRatio).state !== 'run');
   if (targetNode && !recoveringMedia) {
@@ -102,6 +105,7 @@ export async function runNode(
       locale,
       entities: activeEntities,
       models,
+      completeCatalog: isCompleteCatalog,
       mediaHealth,
     });
     if (validationIssue && !(needsReview && validationIssue.code === 'image_reference_model_conflict')) {
@@ -119,8 +123,6 @@ export async function runNode(
       return;
     }
   }
-
-  const requestedNode = targetNode ? applyNodeOverrides(targetNode, overrides) : targetNode;
   const promptForProvider = (revision?: string, forceSetup = false, providerId?: string) => {
     set({
       modal: {
@@ -176,8 +178,13 @@ export async function runNode(
       return;
     }
     if (availability.videoSpec) {
-      expectedVideoSpecs[nodeId] = availability.videoSpec;
-      if (!needsReview && !await confirmVideoSettings([requestedNode], expectedVideoSpecs, locale === 'zh-CN', get().requestConfirmation, { models, providers })) return;
+      expectedVideoSpecs[nodeId] = preservingExistingOrder && lastOrder?.take
+        ? {
+            durationSec: lastOrder.take.durationSec ?? availability.videoSpec.durationSec,
+            resolution: lastOrder.take.resolution ?? availability.videoSpec.resolution,
+          }
+        : availability.videoSpec;
+      if (!needsReview && !preservingExistingOrder && !await confirmVideoSettings([requestedNode], expectedVideoSpecs, locale === 'zh-CN', get().requestConfirmation, { models, providers })) return;
     }
   }
 

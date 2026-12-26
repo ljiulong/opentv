@@ -263,3 +263,49 @@ for (const both of [true, false]) {
     assert.ok(!calls.some(c => c.startsWith('order-')));
   });
 }
+
+test('runNode preserves pending order take specs only while inputs remain unchanged', async t => {
+  const { store, api } = await loadUi(t);
+  const calls: string[] = [];
+  const kling = {
+    id: 'opendesign:kling-video-v4', name: 'kling-video-v4', displayName: 'Kling V4',
+    providerId: 'opendesign-account', providerKind: 'opendesign-account', modality: 'video',
+    available: true, categories: ['TEXT-TO-VIDEO'], costTier: 'standard', supportedModes: ['text-to-video'],
+    capabilities: { durations: [8, 10], defaultDuration: 10, resolutions: ['1080p'], defaultResolution: '1080p', aspectRatios: ['16:9'], defaultAspectRatio: '16:9' },
+  };
+  const baseNode = film(kling.id, { mode: undefined, durationSec: undefined, resolution: undefined, aspectRatio: undefined });
+  seed(store, baseNode, calls);
+  let dispatchedArgs: unknown[] | undefined;
+  api.runNode = async (...args: unknown[]) => { dispatchedArgs = args; return { canvas: canvasOf(baseNode) }; };
+  const [current] = store.getState().projects as ProjectMetadata[];
+  store.setState({
+    models: [kling],
+    providers: [{ id: 'opendesign-account', kind: 'opendesign-account', name: 'OpenDesign', enabled: true, hasApiKey: true }],
+    projects: [{
+      ...current,
+      videoOrders: [order({
+        id: 'ord-same', waitTimedOut: undefined,
+        inputKey: '["kling-video-v4","text-to-video",10,"1080p","16:9",[],false]',
+        take: { id: 't0', createdAt: '', prompt: 'neon rain', modelId: kling.id, mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '16:9' },
+      })],
+    }],
+  });
+  await store.getState().runNode('film');
+  assert.deepEqual({ ...(dispatchedArgs?.[6] as Record<string, unknown>) }, { film: { durationSec: 8, resolution: '1080p' } });
+  assert.ok(!calls.some(c => /video settings|视频规格/.test(c)), calls.join('\n'));
+
+  const changedNode = film(kling.id, { mode: undefined, durationSec: 10, resolution: undefined, aspectRatio: undefined });
+  store.setState({
+    canvases: { 'p:c': canvasOf(changedNode) },
+    projects: [{
+      ...current,
+      videoOrders: [order({
+        id: 'ord-changed', waitTimedOut: undefined,
+        inputKey: '["kling-video-v4","text-to-video",8,"1080p","16:9",[],false]',
+        take: { id: 't1', createdAt: '', prompt: 'neon rain', modelId: kling.id, mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '16:9' },
+      })],
+    }],
+  });
+  await store.getState().runNode('film');
+  assert.deepEqual({ ...(dispatchedArgs?.[6] as Record<string, unknown>) }, { film: { durationSec: 10, resolution: '1080p' } });
+});
