@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isLoopbackHostname } from '../shared/prism-templates.ts';
 import { loopbackFetch } from './loopback-fetch.ts';
 import type { ChildProcess } from 'node:child_process';
 
@@ -13,7 +12,7 @@ export function voiceServices(env: NodeJS.ProcessEnv) {
     const url = raw && URL.parse(raw);
     if (!url || url.username || url.password || url.hash) return;
     if (url.protocol === 'https:' || (url.protocol === 'http:' &&
-        isLoopbackHostname(url.hostname))) return raw?.trim();
+        ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))) return raw?.trim();
   };
   // Local env files are loaded after module imports. Resolve on access so
   // the UI CSP, speech routes and model inventory see the same settings.
@@ -21,7 +20,7 @@ export function voiceServices(env: NodeJS.ProcessEnv) {
     get streaming() {
       const raw = endpoint('OPENTV_VOICE_STREAMING_ASR_URL');
       const streaming = raw && new URL(raw);
-      return streaming && streaming.protocol === 'http:' && isLoopbackHostname(streaming.hostname)
+      return streaming && streaming.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(streaming.hostname)
         ? raw : undefined;
     },
     get sensevoice() { return endpoint('OPENTV_VOICE_SENSEVOICE_URL'); },
