@@ -23,12 +23,15 @@ export interface GenerateRemakeCastInput {
   name?: string;
   aspectRatio?: string;
   styleHint?: string;
+  imageProviderId?: string;
   imageModel?: string;
 }
 
 export interface GenerateRemakeCastResult {
   member: RemakeCastMember;
   item: RemakeLibraryItem;
+  providerId?: string;
+  model?: string;
   modelUsed: string;
 }
 
@@ -104,6 +107,7 @@ export interface BuildAdaptWorkflowRequest {
   targetStyle?: string;
   shotCount?: number;
   aspectRatio?: '9:16' | '16:9' | '1:1';
+  imageProviderId?: string;
   imageModel?: string;
   videoModel?: string;
   audioModel?: string;
@@ -195,6 +199,24 @@ function compact<T extends Record<string, unknown>>(value: T): Partial<T> {
   return out;
 }
 
+function isStrictInputError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 400 && remakeErrorCode(err) === 'INVALID_INPUT';
+}
+
+function hasImageMetaFields(draft?: AdaptDraft): boolean {
+  if (!draft) return false;
+  return draft.imageProviderId !== undefined || draft.imageModel !== undefined ||
+    draft.characters.some((c) => c.portraitProviderId !== undefined || c.portraitModel !== undefined);
+}
+
+function stripImageMetaFields(draft: AdaptDraft): AdaptDraft {
+  const { imageProviderId: _provider, imageModel: _model, ...rest } = draft;
+  return {
+    ...rest,
+    characters: draft.characters.map(({ portraitProviderId: _cp, portraitModel: _cm, ...c }) => c),
+  };
+}
+
 const adaptBase = '/api/remake/adapt';
 
 export const remakeApi = {
@@ -214,8 +236,14 @@ export const remakeApi = {
     return { items, total: data.total ?? items.length };
   },
 
-  generateCast(input: GenerateRemakeCastInput): Promise<GenerateRemakeCastResult> {
-    return postJson<GenerateRemakeCastResult>('/api/remake/cast/generate', compact({ ...input }));
+  async generateCast(input: GenerateRemakeCastInput): Promise<GenerateRemakeCastResult> {
+    try {
+      return await postJson<GenerateRemakeCastResult>('/api/remake/cast/generate', compact({ ...input }));
+    } catch (err) {
+      if (!input.imageProviderId || !isStrictInputError(err)) throw err;
+      const { imageProviderId: _provider, ...legacy } = input;
+      return postJson<GenerateRemakeCastResult>('/api/remake/cast/generate', compact({ ...legacy }));
+    }
   },
 
   async listAdaptSessions(): Promise<AdaptSessionSummary[]> {
@@ -249,12 +277,17 @@ export const remakeApi = {
   },
 
   async saveAdaptDraft(analysisId: string, draft: AdaptDraft): Promise<AdaptDraft> {
-    const data = await postJson<{ draft: AdaptDraft }>(
-      `/api/remake/adapt/${encodeURIComponent(analysisId)}/draft`,
-      draft as unknown as Record<string, unknown>,
-      'PATCH',
-    );
-    return data.draft;
+    const url = `/api/remake/adapt/${encodeURIComponent(analysisId)}/draft`;
+    try {
+      const data = await postJson<{ draft: AdaptDraft }>(url, draft as unknown as Record<string, unknown>, 'PATCH');
+      return data.draft;
+    } catch (err) {
+      if (!hasImageMetaFields(draft) || !isStrictInputError(err)) throw err;
+      const data = await postJson<{ draft: AdaptDraft }>(
+        url, stripImageMetaFields(draft) as unknown as Record<string, unknown>, 'PATCH',
+      );
+      return data.draft;
+    }
   },
 
   async duplicateAdaptRun(analysisId: string, runId: string): Promise<AdaptDraft> {
@@ -312,8 +345,16 @@ export const remakeApi = {
   },
 
   async replanAdaptDraft(input: { analysisId: string; runId: string; videoModel: string; draft: AdaptDraft }) {
-    const data = await postJson<{ draft: AdaptDraft }>('/api/remake/adapt/replan', input);
-    return data.draft;
+    try {
+      const data = await postJson<{ draft: AdaptDraft }>('/api/remake/adapt/replan', input);
+      return data.draft;
+    } catch (err) {
+      if (!hasImageMetaFields(input.draft) || !isStrictInputError(err)) throw err;
+      const data = await postJson<{ draft: AdaptDraft }>('/api/remake/adapt/replan', {
+        ...input, draft: stripImageMetaFields(input.draft),
+      });
+      return data.draft;
+    }
   },
 
   async uploadAdaptCastImage(analysisId: string, file: File): Promise<{ photoUrl: string }> {
@@ -333,11 +374,21 @@ export const remakeApi = {
   },
 
   async buildAdaptWorkflow(input: BuildAdaptWorkflowRequest): Promise<AdaptWorkflowResult> {
-    const data = await postJson<{ workflow: AdaptWorkflowResult }>(
-      '/api/remake/adapt/build-workflow',
-      compact(input as unknown as Record<string, unknown>),
-    );
-    return data.workflow;
+    try {
+      const data = await postJson<{ workflow: AdaptWorkflowResult }>(
+        '/api/remake/adapt/build-workflow',
+        compact(input as unknown as Record<string, unknown>),
+      );
+      return data.workflow;
+    } catch (err) {
+      if ((input.imageProviderId === undefined && !hasImageMetaFields(input.draft)) || !isStrictInputError(err)) throw err;
+      const { imageProviderId: _provider, draft, ...rest } = input;
+      const data = await postJson<{ workflow: AdaptWorkflowResult }>(
+        '/api/remake/adapt/build-workflow',
+        compact({ ...rest, ...(draft ? { draft: stripImageMetaFields(draft) } : {}) } as unknown as Record<string, unknown>),
+      );
+      return data.workflow;
+    }
   },
 };
 

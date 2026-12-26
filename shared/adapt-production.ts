@@ -1,6 +1,6 @@
 import { isPortraitRestricted } from './portrait-policy.ts';
-import type { AdaptDraft, AdaptedCharacterSpec, AdaptedSceneSpec, AdaptedShotSpec } from './remake-types.ts';
-import type { AdaptProductionSettings, CanvasEdge, CanvasNode, ModelDescriptor } from './types.ts';
+import type { AdaptDraft, AdaptProductionConfig, AdaptedCharacterSpec, AdaptedSceneSpec, AdaptedShotSpec } from './remake-types.ts';
+import type { CanvasEdge, CanvasNode, ModelDescriptor } from './types.ts';
 import { canonicalizeImageMode, canonicalizeVideoMode, getActiveImageProfiles } from './model-capabilities.ts';
 import { castVoices } from './speech-voices.ts';
 import { sceneSound } from './scene-dialogue.ts';
@@ -19,13 +19,46 @@ export function supportsCastPortrait(model: ModelDescriptor, aspectRatio?: strin
   return !aspectRatio || !profiles.length || profiles.some(p => p.aspectRatio === aspectRatio);
 }
 
+export function encodeImageModelChoice(model?: { id?: string; providerId?: string } | null): string {
+  if (!model?.id) return '';
+  return model.providerId ? `${model.providerId}::${model.id}` : model.id;
+}
+
+export function decodeImageModelChoice(choice?: string | null): { imageProviderId?: string; imageModel: string } {
+  const raw = choice?.trim() ?? '';
+  if (!raw) return { imageModel: '' };
+  const sep = raw.indexOf('::');
+  if (sep <= 0) return { imageModel: raw };
+  return { imageProviderId: raw.slice(0, sep), imageModel: raw.slice(sep + 2) };
+}
+
+export function findImageModel(
+  models: ModelDescriptor[],
+  imageModel?: string,
+  imageProviderId?: string,
+): ModelDescriptor | undefined {
+  if (!imageModel) return undefined;
+  if (imageProviderId) return models.find(m => m.id === imageModel && m.providerId === imageProviderId);
+  return models.find(m => m.id === imageModel);
+}
+
+export function preferredAdaptImageChoice(
+  models: ModelDescriptor[],
+  aspectRatio?: string,
+): { imageProviderId?: string; imageModel: string } {
+  const candidates = models.filter(m => supportsCastPortrait(m, aspectRatio));
+  const preferred = ['opendesign:nano-banana-3', 'opendesign:gpt-image-2', 'opendesign:gpt-image-2.6-flare', 'opendesign:seedream-5.5'];
+  const chosen = preferred.map(id => candidates.find(m => m.id === id)).find(Boolean) ??
+    candidates.find(m => m.id.startsWith('opendesign:')) ?? candidates[0];
+  return chosen
+    ? { ...(chosen.providerId ? { imageProviderId: chosen.providerId } : {}), imageModel: chosen.id }
+    : { imageModel: '' };
+}
+
 // Keep the studio and direct cast API consistent even when a workspace's
 // model catalog is reordered or the preferred model is unavailable.
 export function preferredAdaptImageModel(models: ModelDescriptor[], aspectRatio?: string) {
-  const candidates = models.filter(m => supportsCastPortrait(m, aspectRatio));
-  const preferred = ['opendesign:nano-banana-3', 'opendesign:gpt-image-2', 'opendesign:gpt-image-2.6-flare', 'opendesign:seedream-5.5'];
-  return preferred.find(id => candidates.some(m => m.id === id)) ??
-    candidates.find(m => m.id.startsWith('opendesign:'))?.id ?? candidates[0]?.id ?? '';
+  return preferredAdaptImageChoice(models, aspectRatio).imageModel;
 }
 
 export function adaptationModels(models: ModelDescriptor[]) {
@@ -92,13 +125,20 @@ export function recommendProductionVideo(models: ModelDescriptor[], constraints:
   return preferredSceneModel(pool) ?? pool.find(m => supportsTimedTakes(m)) ?? pool[0];
 }
 
-export function readProduction(nodes: CanvasNode[]): AdaptProductionSettings {
-  const saved = nodes.find(n => n.id === 'adapt-editor')?.data.adaptProduction;
+export function readProduction(nodes: CanvasNode[]): AdaptProductionConfig {
+  const saved = nodes.find(n => n.id === 'adapt-editor')?.data.adaptProduction as AdaptProductionConfig | undefined;
   if (saved) return saved;
-  const model = (type: string) => nodes.find(n => n.type === type && n.id.startsWith('adapt-'))?.data.model || '';
+  const pickNode = (type: string) => nodes.find(n => n.type === type && n.id.startsWith('adapt-'));
+  const img = pickNode('image');
   // Projects created before native dialogue used separate voices and soft subtitles.
-  return { imageModel: model('image'), videoModel: model('video'), audioModel: model('audio'),
-    audioSyncMode: 'tts', burnSubtitles: false };
+  return {
+    ...(img?.data.providerId ? { imageProviderId: img.data.providerId } : {}),
+    imageModel: img?.data.model || '',
+    videoModel: pickNode('video')?.data.model || '',
+    audioModel: pickNode('audio')?.data.model || '',
+    audioSyncMode: 'tts',
+    burnSubtitles: false,
+  };
 }
 
 export function audioModeLocked(nodes: CanvasNode[]) {
@@ -162,7 +202,7 @@ function dialoguePrompt(shot: AdaptedShotSpec, speaker: string, voice?: string) 
 export function configureProduction(
   graph: { nodes: CanvasNode[]; edges: CanvasEdge[] },
   story: Story,
-  settings: AdaptProductionSettings,
+  settings: AdaptProductionConfig,
   videoModel?: ModelDescriptor,
   voiceover = 'Voiceover',
 ) {
@@ -224,8 +264,26 @@ export function configureProduction(
     story.characters.find(c => c.id === s.characterIds[0])?.name.trim() || '旁白');
   const voices = castVoices(settings.audioModel, [...story.characters, ...speakers.map(name => ({ name }))]);
   for (const n of nodes) {
-    if (!n.id.startsWith('adapt-') || n.data.status === 'completed' || (direct && n.type === 'image')) continue;
-    const model = n.type === 'image' ? settings.imageModel : n.type === 'video' ? settings.videoModel :
+    const done = n.data.status === 'completed' || Boolean(n.data.outputAssets?.length);
+    if (!n.id.startsWith('adapt-') || done || (direct && n.type === 'image')) continue;
+    if (n.type === 'image') {
+      const modelChanged = Boolean(settings.imageModel && n.data.model !== settings.imageModel);
+      const providerChanged = settings.imageProviderId !== undefined
+        ? n.data.providerId !== settings.imageProviderId
+        : modelChanged && n.data.providerId !== undefined;
+      if (modelChanged || providerChanged) {
+        if (settings.imageModel) n.data.model = settings.imageModel;
+        if (settings.imageProviderId) n.data.providerId = settings.imageProviderId;
+        else delete n.data.providerId;
+        if (n.data.errorCode === 'tier_limit_exceeded') {
+          delete n.data.errorCode;
+          delete n.data.errorMessage;
+          if (n.data.status === 'error') n.data.status = 'idle';
+        }
+      }
+      continue;
+    }
+    const model = n.type === 'video' ? settings.videoModel :
       n.type === 'audio' ? settings.audioModel : undefined;
     if (model && n.data.model !== model) {
       n.data.model = model;
@@ -243,6 +301,9 @@ export function configureProduction(
     const video = nodes.find(n => n.id === key + '-vid');
     const spec = script.find(s => s.videoNodeId === video?.id);
     if (!video || !spec) return;
+    if (!direct && !changePath && !video.data.mode && edges.some(e => e.target === video.id && e.source === key + '-img')) {
+      video.data.mode = 'image-to-video';
+    }
     if (videoModel?.id === settings.videoModel && prev.videoModel !== settings.videoModel &&
         video.data.status !== 'completed' && !video.data.outputAssets?.length) {
       const { durationSec } = planShotTiming(shot, videoModel);
@@ -264,12 +325,12 @@ export function configureProduction(
       if (changePath) {
         if (direct) {
           const [edge] = edges.splice(edges.findIndex(e => e.target === video.id), 1);
-          video.data.adaptImageInput = { edge, mode: video.data.mode, prompt: video.data.prompt,
+          video.data.adaptImageInput = { edge, mode: video.data.mode ?? 'image-to-video', prompt: video.data.prompt,
             native: prev.audioSyncMode === 'native' };
           video.data.mode = 'text-to-video';
         } else if (saved) {
           edges.push(saved.edge);
-          video.data.mode = saved.mode;
+          video.data.mode = saved.mode ?? 'image-to-video';
           delete video.data.adaptImageInput;
         }
         video.data.status = 'idle';

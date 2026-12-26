@@ -4,8 +4,13 @@ import SlidersHorizontal from 'open-design-ui/icons/equalizer-line';
 import { Button } from 'open-design-ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from 'open-design-ui/popover';
 import { Tabs, TabsIndicator, TabsList, TabsTrigger } from 'open-design-ui/tabs';
-import type { AdaptProductionSettings, ModelDescriptor } from '@shared/types';
-import { adaptationModels, preferredAdaptImageModel, recommendProductionVideo, supportsDirectVideo } from '@shared/adapt-production';
+import { BRAND } from '@shared/brand';
+import type { AdaptProductionConfig } from '@shared/remake-types';
+import type { ModelDescriptor } from '@shared/types';
+import {
+  adaptationModels, decodeImageModelChoice, encodeImageModelChoice, findImageModel,
+  preferredAdaptImageChoice, recommendProductionVideo, supportsDirectVideo,
+} from '@shared/adapt-production';
 import { durationLabel, shootingDurations, supportsTimedTakes } from '@shared/adapt-timing';
 import { useAppStore } from '../../store/useAppStore';
 import { SelectDropdown } from '../common/SelectDropdown';
@@ -24,7 +29,8 @@ export function useProductionModels() {
     const catalog = adaptationModels(enabled);
     // The legacy catalog only contains models that can take reference frames.
     catalog.videoModel.push(...enabled.filter(requiresDirect));
-    return catalog;
+    const providerNames = new Map(providers.map(p => [p.id, p.kind === 'opendesign-account' ? BRAND.displayName : p.name]));
+    return { ...catalog, providerNames };
   }, [models, providers, signedIn]);
 }
 
@@ -33,12 +39,16 @@ export function requiresDirect(model?: ModelDescriptor) {
 }
 
 type Catalog = ReturnType<typeof useProductionModels>;
-export function productionDefaults(list: Catalog, recommendation?: string): AdaptProductionSettings {
+export function productionDefaults(list: Pick<Catalog, 'imageModel' | 'videoModel' | 'audioModel'>, recommendation?: string): AdaptProductionConfig {
   const pick = (models: ModelDescriptor[], id: string) => models.find(m => m.id === id) ?? models[0];
   const video = pick(list.videoModel, recommendation || 'opendesign:happywan');
+  const chosenImage = preferredAdaptImageChoice(list.imageModel, '3:4').imageModel
+    ? preferredAdaptImageChoice(list.imageModel, '3:4')
+    : preferredAdaptImageChoice(list.imageModel);
   return {
     videoModel: video?.id || recommendation || '',
-    imageModel: preferredAdaptImageModel(list.imageModel, '3:4') || preferredAdaptImageModel(list.imageModel),
+    ...(chosenImage.imageProviderId ? { imageProviderId: chosenImage.imageProviderId } : {}),
+    imageModel: chosenImage.imageModel,
     audioModel: pick(list.audioModel, 'opendesign:byteplus-tts-2')?.id || '',
     audioSyncMode: video?.supportsAudioOutput ? 'native' : 'tts',
     directVideo: requiresDirect(video) || undefined,
@@ -53,6 +63,23 @@ export function modelOption(m: ModelDescriptor) {
   const label = [m.displayName, requiresDirect(m) && '仅文生视频', duration, m.modality === 'video' && m.supportsAudioOutput && '支持原声', price]
     .filter(Boolean).join(' · ');
   return { value: m.id, shortLabel: m.displayName, label };
+}
+
+export function imageModelOption(
+  m: ModelDescriptor,
+  models: ModelDescriptor[],
+  providerNames?: ReadonlyMap<string, string>,
+) {
+  const base = modelOption(m);
+  const duplicate = models.some(
+    other => other !== m && other.providerId !== m.providerId && (other.id === m.id || other.displayName === m.displayName),
+  );
+  const suffix = duplicate ? (providerNames?.get(m.providerId) || m.providerId) : '';
+  return {
+    value: encodeImageModelChoice(m),
+    shortLabel: suffix ? `${base.shortLabel} (${suffix})` : base.shortLabel,
+    label: suffix ? `${base.label} · ${suffix}` : base.label,
+  };
 }
 
 const AUTO = '__adapt_auto__';
@@ -84,8 +111,8 @@ export function fitsScene(model: ModelDescriptor | undefined, durations: number[
 
 export function ProductionSettings({ list, value, onChange, locked, sourceLocked, busy, stage, sceneDurations, onOpenDraft, excluded, liveCast }: {
   list: Catalog;
-  value: AdaptProductionSettings;
-  onChange: (next: AdaptProductionSettings) => void;
+  value: AdaptProductionConfig;
+  onChange: (next: AdaptProductionConfig) => void;
   locked?: boolean;
   sourceLocked?: boolean;
   busy?: boolean;
@@ -116,14 +143,24 @@ export function ProductionSettings({ list, value, onChange, locked, sourceLocked
   // A paused auto plan may have a different recommendation. Leave both the
   // new recommendation and the current model available for explicit selection.
   const autoValue = recommended && recommended.id !== video?.id ? '' : AUTO;
-  const field = (key: keyof Catalog, title: string) => (
+  const selectedImg = findImageModel(list.imageModel, value.imageModel, value.imageProviderId);
+  const selectedImgValue = selectedImg
+    ? encodeImageModelChoice(selectedImg)
+    : encodeImageModelChoice({ id: value.imageModel, providerId: value.imageProviderId });
+  const defaultImgValue = encodeImageModelChoice({ id: defaults.imageModel, providerId: defaults.imageProviderId });
+  const field = (key: 'imageModel' | 'videoModel' | 'audioModel', title: string) => (
     <div className="adp-setting-line">
       <span>{title}</span>
-      <SelectDropdown size="sm" searchableModel={{ defaultId: key === 'videoModel' ? AUTO : defaults[key], historyKey: 'adapt-' + key }} ariaLabel={title}
+      <SelectDropdown size="sm" searchableModel={{
+        defaultId: key === 'videoModel' ? AUTO : key === 'imageModel' ? defaultImgValue : defaults[key],
+        historyKey: 'adapt-' + key,
+      }} ariaLabel={title}
         testId={`adapt-${stage}-${key.replace('Model', '')}-model`}
-        value={key === 'videoModel' && showAuto ? autoValue : value[key]} disabled={busy || !list[key].length}
+        value={key === 'videoModel' && showAuto ? autoValue : key === 'imageModel' ? selectedImgValue : value[key]}
+        disabled={busy || !list[key].length}
         placeholder={key === 'videoModel' && showAuto ? video.displayName : '暂无可用模型'}
         options={[...(key === 'videoModel' ? [autoOption(recommended)] : []), ...list[key].map(m => {
+          if (key === 'imageModel') return imageModelOption(m, list.imageModel, list.providerNames);
           const option = modelOption(m);
           if (key !== 'videoModel') return option;
           const replan = needsReplan(m);
@@ -135,7 +172,17 @@ export function ProductionSettings({ list, value, onChange, locked, sourceLocked
           };
         })]}
         onValueChange={id => {
-          const next = { ...value, [key]: id };
+          if (key === 'imageModel') {
+            const decoded = decodeImageModelChoice(id);
+            const picked = findImageModel(list.imageModel, decoded.imageModel, decoded.imageProviderId);
+            onChange({
+              ...value,
+              imageModel: picked?.id ?? decoded.imageModel,
+              imageProviderId: picked?.providerId ?? decoded.imageProviderId,
+            });
+            return;
+          }
+          const next: AdaptProductionConfig = { ...value, [key]: id };
           if (key === 'videoModel') {
             const model = id === AUTO ? recommended : list.videoModel.find(m => m.id === id);
             if (!model) return;

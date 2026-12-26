@@ -35,6 +35,7 @@ import type {
   AdaptBeatStage,
   AdaptCharacter,
   AdaptDraft,
+  AdaptProductionConfig,
   AdaptRelationship,
   AdaptRunSummary,
   AdaptSessionDetail,
@@ -44,13 +45,17 @@ import type {
   AdaptedShotSpec,
   RemakeLibraryItem,
 } from '@shared/remake-types';
+import { api } from '../../api/client';
 import { productMediaUrl } from '../../api/transport';
 import { formatCopy, localizedRemakeError, remakeApi, remakeErrorMessage } from '../../api/remake';
-import { editedPortraitRisk, hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, recommendProductionVideo, recommendScriptVideo, supportsCastPortrait } from '@shared/adapt-production';
+import {
+  configureProduction, decodeImageModelChoice, editedPortraitRisk, encodeImageModelChoice, findImageModel,
+  hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, readProduction, recommendProductionVideo,
+  recommendScriptVideo, supportsCastPortrait,
+} from '@shared/adapt-production';
 import {
   episodeLimitWarning, MAX_EPISODE_SEC, planShotTiming, runtimeSec, supportsTimedTakes, timingNote,
 } from '@shared/adapt-timing';
-import type { AdaptProductionSettings } from '@shared/types';
 import { buildAdaptStoryboardPath } from '../../router/paths';
 import { AnalysisFailure } from './AnalysisFailure';
 import { useI18n } from '../../store/useI18n';
@@ -68,11 +73,15 @@ import { useExampleReplacement } from '../common/useExampleReplacement';
 import { trackUiClick } from '../../tracking/tracert';
 import { SelectDropdown } from '../common/SelectDropdown';
 import { AdaptProductionStage } from './AdaptProductionStage';
-import { portraitError, runPortraitQueue } from './cast-portraits';
+import {
+  abortPortraitQueue, createDraftSaveQueue, draftScopeKey, mergeStageSettingsToWorkflow,
+  portraitError, resolveSessionPreferences, runPortraitQueue, shouldEnableModelRecast,
+  syncDraftAfterBuild, type PortraitQueueScope,
+} from './cast-portraits';
 import { ElapsedTime, sourceClock } from './ElapsedTime';
 import { directVideoNotice, reviewNotice } from './film-review';
 import {
-  fitsScene, modelOption, ProductionSettings, productionDefaults, requiresDirect, ScriptVideoModel, useProductionModels,
+  fitsScene, imageModelOption, ProductionSettings, productionDefaults, requiresDirect, ScriptVideoModel, useProductionModels,
 } from './ProductionSettings';
 
 type WorkspaceStep = 1 | 2 | 3;
@@ -110,11 +119,6 @@ const STAGE_LABEL: Record<AdaptBeatStage, string> = {
   climax: '情绪爆发',
   cliffhanger: '悬念收尾',
   resolution: '故事收束',
-};
-
-const RUN_STAGE_LABEL: Record<AdaptRunSummary['stage'], string> = {
-  drafted: '剧本草稿',
-  ready: '已开拍',
 };
 
 const DIRECTION_TAGS = [
@@ -869,10 +873,11 @@ export function AdaptStudio() {
   const [loadingRunId, setLoadingRunId] = useState<string | null>(null);
   const [duplicating, setDuplicating] = useState(false);
   const [activeShotIdx, setActiveShotIdx] = useState<number | null>(0);
-  const portraitLock = useRef<AbortController | null>(null);
-  const [activePortrait, setActivePortrait] = useState<{ id: string; progress?: string }>();
+  const portraitScope = useRef<PortraitQueueScope>({ current: null });
+  const [activePortraitIds, setActivePortraitIds] = useState<Set<string>>(() => new Set());
+  const [confirmRecastAll, setConfirmRecastAll] = useState(false);
   const [portraitErrors, setPortraitErrors] = useState(new Map<string, {
-    name: string; model: string; message: string; remaining: number;
+    name: string; model: string; message: string;
   }>());
   const [uploadingCharIds, setUploadingCharIds] = useState<Record<string, boolean>>({});
   const [openLibForCharId, setOpenLibForCharId] = useState<string | null>(null);
@@ -881,12 +886,13 @@ export function AdaptStudio() {
   const shotRefs = useRef(new Map<number, HTMLElement>());
 
   const [building, setBuilding] = useState(false);
+  const [syncingStage, setSyncingStage] = useState(false);
   const [buildError, setBuildError] = useState<string | null>(null);
   const [workflow, setWorkflow] = useState<AdaptWorkflowResult | null>(null);
   const [copiedBrief, setCopiedBrief] = useState(false);
   const [activeStep, setActiveStep] = useState<WorkspaceStep>(1);
 
-  const [preferences, setPreferences] = useState<AdaptProductionSettings | null>(null);
+  const [preferences, setPreferences] = useState<AdaptProductionConfig | null>(null);
   // A new script on the same source must never change the open production's settings.
   const [scriptModelId, setScriptModelId] = useState<string>();
 
@@ -894,36 +900,58 @@ export function AdaptStudio() {
   const [historyState, setHistoryState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
 
-  // The debounced draft save is cancelled when the draft is replaced, so leaving the
-  // workspace or switching adaptations has to flush an edit made in the last 800 ms itself.
-  const pendingSaveRef = useRef(false);
-  const latestDraftRef = useRef<AdaptDraft | null>(null);
-  latestDraftRef.current = draft;
-  // The draft exactly as the server last returned it. Saving bumps `updatedAt`, which decides
-  // which adaptation counts as the latest, so merely opening one must not save it.
-  const cleanDraftRef = useRef<AdaptDraft | null>(null);
+  const draftRef = useRef<AdaptDraft | null>(null);
+  const saveQueueRef = useRef<ReturnType<typeof createDraftSaveQueue<AdaptDraft>> | null>(null);
+  saveQueueRef.current ??= createDraftSaveQueue<AdaptDraft>({
+    save: (aid, payload) => remakeApi.saveAdaptDraft(aid, payload),
+  });
   const analysisIdRef = useRef<string | null>(null);
+  const workflowRef = useRef<AdaptWorkflowResult | null>(null);
   analysisIdRef.current = analysis?.id ?? null;
+  workflowRef.current = workflow;
   const sessionRequestRef = useRef(0);
   const nextVideoId = useRef(0);
   const hashRequestRef = useRef(0);
 
-  useEffect(() => () => portraitLock.current?.abort(), [activeStep]);
+  useEffect(() => () => {
+    abortPortraitQueue(portraitScope.current);
+    setActivePortraitIds(new Set());
+  }, [activeStep]);
 
   const adoptDraft = (next: AdaptDraft | null) => {
-    portraitLock.current?.abort();
+    abortPortraitQueue(portraitScope.current);
+    setActivePortraitIds(new Set());
+    setUploadingCharIds({});
+    setConfirmRecastAll(false);
     setPortraitErrors(new Map());
-    cleanDraftRef.current = next;
+    draftRef.current = next;
+    saveQueueRef.current!.adopt(next);
     setDraft(next);
   };
 
+  const mutateDraft = (updater: (prev: AdaptDraft) => AdaptDraft, opts?: { immediate?: boolean }) => {
+    const current = draftRef.current;
+    if (!current) return;
+    const next = updater(current);
+    if (next === current) return;
+    draftRef.current = next;
+    setDraft(next);
+    saveQueueRef.current!.enqueueDraftSave(next, opts);
+  };
+
+  const flushDraftSave = async (): Promise<boolean> => {
+    try { await saveQueueRef.current!.flushDraftSave(); return true; }
+    catch (err) {
+      const msg = remakeErrorMessage(err, t.openFailed);
+      setBuildError(msg);
+      pushToast(msg, 'error');
+      return false;
+    }
+  };
+
   const flushPendingSave = async (): Promise<boolean> => {
-    const pending = latestDraftRef.current;
-    if (!pendingSaveRef.current || !pending?.analysisId) return false;
-    pendingSaveRef.current = false;
-    cleanDraftRef.current = pending;
-    await remakeApi.saveAdaptDraft(pending.analysisId, pending).catch(() => {});
-    return true;
+    try { return await saveQueueRef.current!.flushDraftSave(); }
+    catch (err) { pushToast(remakeErrorMessage(err, t.openFailed), 'error'); return false; }
   };
 
   const syncSessionUrl = (id: string | null, runId: string | null) => {
@@ -987,11 +1015,7 @@ export function AdaptStudio() {
     if (state.analysis.aspectRatio === '16:9' || state.analysis.aspectRatio === '9:16') {
       setAspectRatio(state.analysis.aspectRatio);
     }
-    setPreferences(wf?.videoModel && wf.imageModel && wf.audioModel ? {
-      videoModelMode: wf.videoModelMode, imageModel: wf.imageModel, videoModel: wf.videoModel, audioModel: wf.audioModel,
-      audioSyncMode: wf.audioSyncMode ?? 'tts', burnSubtitles: wf.burnSubtitles ?? false,
-      directVideo: wf.directVideo, autoFilmReview: wf.autoFilmReview, autoRetake: wf.autoRetake,
-    } : null);
+    setPreferences(resolveSessionPreferences(state.draft, wf));
     setActiveShotIdx(0);
     setOpenLibForCharId(null);
     const toSource = landing === 'source' || (landing === 'auto' && state.runs.length >= 2);
@@ -1008,7 +1032,7 @@ export function AdaptStudio() {
     setDraftError(null);
     setBuildError(null);
     try {
-      await flushPendingSave();
+      await saveQueueRef.current!.flushDraftSave({ analysisId: id });
       const state = await remakeApi.getAdaptSession(id, opts.runId);
       if (request !== sessionRequestRef.current) return 'superseded';
       applySession(state, opts.landing);
@@ -1031,7 +1055,8 @@ export function AdaptStudio() {
   const openRun = async (run: AdaptRunSummary) => {
     if (!analysis || loadingRunId) return;
     if (run.runId === activeRunId && draft) {
-      setActiveStep(workflow ? 3 : 2);
+      if (workflow) void handleOpenProductionStage();
+      else setActiveStep(2);
       return;
     }
     setLoadingRunId(run.runId);
@@ -1095,21 +1120,6 @@ export function AdaptStudio() {
     syncSessionUrl(analysis.id, activeRunId);
     refreshHistory();
   }, [analysis?.id, activeRunId, draft?.adaptedTitle, workflow?.projectId]);
-
-  useEffect(() => {
-    if (!draft?.analysisId || draft === cleanDraftRef.current) {
-      pendingSaveRef.current = false;
-      return;
-    }
-    pendingSaveRef.current = true;
-    const timer = window.setTimeout(() => {
-      if (!pendingSaveRef.current) return;
-      pendingSaveRef.current = false;
-      cleanDraftRef.current = draft;
-      void remakeApi.saveAdaptDraft(draft.analysisId, draft).catch(() => {});
-    }, 800);
-    return () => window.clearTimeout(timer);
-  }, [draft]);
 
   const link = useMemo(() => extractFirstUrl(videoUrl), [videoUrl]);
   const allowPreview = !isApiMounted();
@@ -1206,9 +1216,12 @@ export function AdaptStudio() {
   const sceneDurations = draft?.shots.some(s => s.lines !== undefined)
     ? draft.shots.map(s => s.durationSec) : undefined;
   const defaults = productionDefaults(catalog, draft?.recommendedVideoModel);
+  const draftImgModel = draft?.imageModel || defaults.imageModel;
+  const draftImgProvider = draft?.imageModel ? draft.imageProviderId : defaults.imageProviderId;
   // Defaults are applied when creating a new draft. Older sessions didn't opt into video review.
-  const chosen = preferences ?? {
-    ...defaults, videoModelMode: draft?.videoModelMode, videoModel: draft?.recommendedVideoModel || defaults.videoModel,
+  const chosen: AdaptProductionConfig = preferences ?? {
+    ...defaults, imageProviderId: draftImgProvider, imageModel: draftImgModel,
+    videoModelMode: draft?.videoModelMode, videoModel: draft?.recommendedVideoModel || defaults.videoModel,
     autoFilmReview: workflow ? workflow.autoFilmReview === true : Boolean(draft?.videoModelMode),
     autoRetake: workflow?.autoFilmReview === true && workflow.autoRetake === true,
   };
@@ -1225,7 +1238,7 @@ export function AdaptStudio() {
         preferredId: chosen.videoModel,
       })
     : undefined;
-  const production: AdaptProductionSettings = {
+  const production: AdaptProductionConfig = {
     ...chosen, videoModel: resolvedAutoVideo?.id ?? chosen.videoModel,
     audioSyncMode: effectiveAudioSyncMode, directVideo: effectiveDirect,
   };
@@ -1395,25 +1408,20 @@ export function AdaptStudio() {
     }
   };
 
-  const updateDraftChar = (charId: string, patch: Partial<AdaptedCharacterSpec>) => {
+  const updateDraftChar = (charId: string, patch: Partial<AdaptedCharacterSpec>, immediate?: boolean) => {
     if (patch.photoUrl || patch.libraryItemId) setPortraitErrors(prev => {
       if (!prev.has(charId)) return prev;
       const next = new Map(prev);
       next.delete(charId);
       return next;
     });
-    setDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            characters: prev.characters.map((c) => (c.id === charId ? { ...c, ...patch } : c)),
-          }
-        : prev,
-    );
+    mutateDraft((prev) => ({
+      ...prev,
+      characters: prev.characters.map((c) => (c.id === charId ? { ...c, ...patch } : c)),
+    }), immediate ? { immediate: true } : undefined);
   };
   const handleAddCharacter = () => {
-    setDraft((prev) => {
-      if (!prev) return prev;
+    mutateDraft((prev) => {
       const nextNum = prev.characters.length + 1;
       const newChar: AdaptedCharacterSpec = {
         id: `c${Date.now().toString(36).slice(-4)}`,
@@ -1429,8 +1437,8 @@ export function AdaptStudio() {
   };
 
   const handleRemoveCharacter = (charId: string) => {
-    setDraft((prev) => {
-      if (!prev || prev.characters.length <= 1) return prev;
+    mutateDraft((prev) => {
+      if (prev.characters.length <= 1) return prev;
       const remaining = prev.characters.filter((c) => c.id !== charId);
       const fallbackId = remaining[0].id;
       return {
@@ -1439,83 +1447,116 @@ export function AdaptStudio() {
         shots: prev.shots.map((s, i) => {
           const affectsCut = s.characterIds.includes(charId) || prev.shots[i + 1]?.characterIds.includes(charId);
           const filtered = s.characterIds.filter((id) => id !== charId);
-          return { ...s, characterIds: filtered.length ? filtered : [fallbackId],
-            cutToNext: affectsCut ? undefined : s.cutToNext };
+          return { ...s, characterIds: filtered.length ? filtered : [fallbackId], cutToNext: affectsCut ? undefined : s.cutToNext };
         }),
       };
     });
   };
 
+  const selectImageModel = (imageModel: string, imageProviderId?: string) => {
+    setPreferences({ ...chosen, imageModel, imageProviderId });
+    mutateDraft((prev) => (prev.imageModel === imageModel && prev.imageProviderId === imageProviderId ? prev : { ...prev, imageModel, imageProviderId }));
+    setBuildError(null);
+  };
+
   const castModels = catalog.imageModel.filter(m => supportsCastPortrait(m, '3:4'));
-  const castModel = castModels.find(m => m.id === production.imageModel);
-  const castBusy = Boolean(activePortrait || building || duplicating || Object.values(uploadingCharIds).some(Boolean));
-  const generatePortraits = async (single?: AdaptedCharacterSpec) => {
-    if (!draft || castBusy || !castModel) return;
-    const missing = single ? [single] : draft.characters.filter(c => !c.photoUrl && !c.libraryItemId);
-    const failed = await runPortraitQueue(portraitLock, missing, async (char, index) => {
-      setActivePortrait({ id: char.id, progress: single ? undefined : `${index + 1}/${missing.length}` });
-      const { item } = await remakeApi.generateCast({
-        name: char.name, description: char.visualPrompt || char.description,
-        styleHint: draft.visualStyle, imageModel: castModel.id, aspectRatio: '3:4',
-      });
-      if (!item?.id || !item.imageUrl) throw new Error('Missing portrait');
-      return item;
-    }, (char, item) => updateDraftChar(char.id, { libraryItemId: item.id, photoUrl: item.imageUrl ?? undefined }));
-    if (failed === undefined) return;
-    setActivePortrait(undefined);
-    if (!failed || failed.remaining + 1 < missing.length) refreshLibrary();
-    if (failed) {
-      const { item: char, error, remaining } = failed;
-      setPortraitErrors(prev => new Map(prev).set(char.id, {
-        name: char.name, model: castModel.displayName, message: portraitError(error), remaining,
-      }));
-      requestAnimationFrame(() => document.getElementById('adapt-cast-error-' + char.id)?.scrollIntoView({ block: 'center' }));
+  const castModel = findImageModel(castModels, production.imageModel, production.imageProviderId);
+  const stageBusy = building || duplicating || syncingStage;
+  const castBusy = Boolean(activePortraitIds.size > 0 || stageBusy || Object.values(uploadingCharIds).some(Boolean));
+  const allCastLocked = Boolean(draft && draft.characters.length > 0 && lockedCastCount === draft.characters.length);
+  const needsModelRecast = shouldEnableModelRecast(draft?.characters ?? [], castModel);
+
+  const generatePortraits = async (single?: AdaptedCharacterSpec, opts?: { recastAll?: boolean }) => {
+    const activeDraft = draftRef.current ?? draft;
+    if (!activeDraft || stageBusy || !castModel) return;
+    const targets = single ? [single] : opts?.recastAll
+      ? activeDraft.characters
+      : activeDraft.characters.filter(c => !c.photoUrl && !c.libraryItemId);
+    if (!targets.length) return;
+    const selectedProviderId = castModel.providerId;
+    const selectedModelId = castModel.id;
+    const selectedDisplayName = castModel.displayName;
+    const targetStyle = activeDraft.visualStyle;
+    const result = await runPortraitQueue(
+      portraitScope.current, targets,
+      async (char) => {
+        const res = await remakeApi.generateCast({
+          name: char.name, description: char.visualPrompt || char.description,
+          styleHint: targetStyle, imageProviderId: selectedProviderId, imageModel: selectedModelId, aspectRatio: '3:4',
+        });
+        if (!res.item?.id || !res.item.imageUrl) throw new Error('Missing portrait');
+        return res;
+      },
+      (char, res) => updateDraftChar(char.id, {
+        libraryItemId: res.item.id, photoUrl: res.item.imageUrl ?? undefined,
+        portraitProviderId: res.providerId ?? selectedProviderId, portraitModel: res.model ?? res.modelUsed ?? selectedModelId,
+      }, true),
+      {
+        getId: (char) => char.id,
+      onItemQueue: (char) => {
+        setActivePortraitIds(prev => new Set(prev).add(char.id));
+        setPortraitErrors(prev => { if (!prev.has(char.id)) return prev; const next = new Map(prev); next.delete(char.id); return next; });
+      },
+      onItemError: (char, error) => setPortraitErrors(prev => new Map(prev).set(char.id, { name: char.name, model: selectedDisplayName, message: portraitError(error) })),
+      onItemFinally: (char) => setActivePortraitIds(prev => { if (!prev.has(char.id)) return prev; const next = new Set(prev); next.delete(char.id); return next; }),
+      },
+    );
+    if (result.aborted) return;
+    if (result.succeeded.length > 0) refreshLibrary();
+    if (result.failures.length > 0) {
+      if (targets.length > 1) {
+        pushToast(
+          result.succeeded.length > 0
+            ? formatCopy(t.castPartialSummary, { succeeded: result.succeeded.length, failed: result.failures.length })
+            : formatCopy(t.castFailedSummary, { failed: result.failures.length }),
+          result.succeeded.length > 0 ? 'warning' : 'error',
+        );
+      }
+      requestAnimationFrame(() => document.getElementById('adapt-cast-error-' + result.failures[0].item.id)?.scrollIntoView({ block: 'center' }));
     }
   };
 
   const handleUploadCharPortrait = async (charId: string, file: File) => {
-    if (!analysis || castBusy || portraitLock.current) return;
+    const expectedScope = draftScopeKey(draftRef.current);
+    if (!analysis || !expectedScope || stageBusy || activePortraitIds.has(charId) || uploadingCharIds[charId]) return;
     setUploadingCharIds((prev) => ({ ...prev, [charId]: true }));
     try {
       const { photoUrl } = await remakeApi.uploadAdaptCastImage(analysis.id, file);
-      updateDraftChar(charId, { photoUrl, libraryItemId: undefined });
+      if (draftScopeKey(draftRef.current) !== expectedScope) return;
+      updateDraftChar(charId, { photoUrl, libraryItemId: undefined, portraitProviderId: undefined, portraitModel: undefined }, true);
       pushToast('已上传角色参考图', 'success');
     } catch (err) {
-      pushToast(remakeErrorMessage(err, '上传角色图片失败'), 'error');
+      if (draftScopeKey(draftRef.current) === expectedScope) {
+        pushToast(remakeErrorMessage(err, '上传角色图片失败'), 'error');
+      }
     } finally {
-      setUploadingCharIds((prev) => ({ ...prev, [charId]: false }));
+      if (draftScopeKey(draftRef.current) === expectedScope) {
+        setUploadingCharIds((prev) => ({ ...prev, [charId]: false }));
+      }
     }
   };
 
   const bindLibraryActor = (char: AdaptedCharacterSpec, item: RemakeLibraryItem) => {
     updateDraftChar(char.id, {
-      libraryItemId: item.id,
-      photoUrl: item.imageUrl ?? undefined,
-    });
+      libraryItemId: item.id, photoUrl: item.imageUrl ?? undefined,
+      portraitProviderId: undefined, portraitModel: undefined,
+    }, true);
     setOpenLibForCharId(null);
     pushToast(`已为「${char.name}」绑定角色库演员「${item.name}」`, 'success');
   };
 
   const updateDraftShot = (shotIndex: number, patch: Partial<AdaptedShotSpec>) => {
-    setDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            shots: prev.shots.map((s) => (s.index === shotIndex ? { ...s, ...patch } : s)),
-          }
-        : prev,
-    );
+    mutateDraft((prev) => ({
+      ...prev, shots: prev.shots.map((s) => (s.index === shotIndex ? { ...s, ...patch } : s)),
+    }));
   };
 
   const removeDraftShot = (shotIndex: number) => {
-    setDraft((prev) => {
-      if (!prev || prev.shots.length <= 2) return prev;
-      const nextShots = prev.shots
-        .filter((s) => s.index !== shotIndex)
-        .map((s, i) => ({
-          ...s, index: i + 1,
-          cutToNext: s.index === shotIndex - 1 ? undefined : s.cutToNext,
-        }));
+    mutateDraft((prev) => {
+      if (prev.shots.length <= 2) return prev;
+      const nextShots = prev.shots.filter((s) => s.index !== shotIndex).map((s, i) => ({
+        ...s, index: i + 1, cutToNext: s.index === shotIndex - 1 ? undefined : s.cutToNext,
+      }));
       return { ...prev, shots: nextShots };
     });
   };
@@ -1525,18 +1566,58 @@ export function AdaptStudio() {
     shotRefs.current.get(idx)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+  const handleOpenProductionStage = async () => {
+    if (!workflow || castBusy) return;
+    const reqEpoch = sessionRequestRef.current;
+    const expectedScope = draftScopeKey(draftRef.current);
+    setSyncingStage(true);
+    setBuildError(null);
+    try {
+      if (!(await flushDraftSave())) return;
+      if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
+      const latest = await api.getCanvas(workflow.projectId, workflow.canvasId);
+      if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
+      const prev = readProduction(latest.nodes);
+      const imgChanged = Boolean(production.imageModel && (
+        prev.imageModel !== production.imageModel ||
+        (production.imageProviderId !== undefined && prev.imageProviderId !== production.imageProviderId)
+      ));
+      const running = latest.nodes.some(n => n.data.status === 'running' || n.data.status === 'queued');
+      if (imgChanged && running) {
+        pushToast(t.stageBusyModelSync, 'info');
+      } else if (imgChanged) {
+        const merged: AdaptProductionConfig = { ...prev, imageModel: production.imageModel, imageProviderId: production.imageProviderId };
+        configureProduction(latest, workflow, merged, catalog.videoModel.find(m => m.id === prev.videoModel), shotNames[locale].voiceover);
+        await api.saveCanvas(workflow.projectId, latest);
+        if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
+        setWorkflow(w => w ? { ...w, imageModel: production.imageModel, imageProviderId: production.imageProviderId } : w);
+      }
+      setActiveStep(3);
+    } catch (err) {
+      if (sessionRequestRef.current === reqEpoch) {
+        const msg = remakeErrorMessage(err, t.openFailed);
+        setBuildError(msg);
+        pushToast(msg, 'error');
+      }
+    } finally {
+      setSyncingStage(false);
+    }
+  };
+
   const handleReplan = async () => {
-    if (!analysis || !draft?.runId || building) return;
+    const activeDraft = draftRef.current ?? draft;
+    if (!analysis || !activeDraft?.runId || building) return;
     setBuilding(true);
     setBuildError(null);
     try {
-      await flushPendingSave();
+      if (!(await flushDraftSave())) return;
+      const latestDraft = draftRef.current ?? activeDraft;
       const next = await remakeApi.replanAdaptDraft({
-        analysisId: analysis.id, runId: draft.runId, videoModel: production.videoModel,
-        draft: { ...draft, videoModelMode: production.videoModelMode },
+        analysisId: analysis.id, runId: latestDraft.runId!, videoModel: production.videoModel,
+        draft: { ...latestDraft, videoModelMode: production.videoModelMode },
       });
       refreshRuns(analysis.id);
-      if (latestDraftRef.current !== draft) {
+      if (draftRef.current !== latestDraft) {
         pushToast('已另存重排版，可在原片下查看。当前编辑已保留。', 'info');
         return;
       }
@@ -1553,61 +1634,72 @@ export function AdaptStudio() {
   };
 
   const handleBuildWorkflow = async () => {
-    if (!analysis || !draft || building) return;
+    const activeDraft = draftRef.current ?? draft;
+    if (!analysis || !activeDraft || building) return;
     trackUiClick('remake', 'build_workflow', {
-      aspect_ratio: draft.aspectRatio,
-      shot_count: draft.shots.length,
+      aspect_ratio: activeDraft.aspectRatio,
+      shot_count: activeDraft.shots.length,
     });
     setBuilding(true);
     setBuildError(null);
     try {
+      if (!(await flushDraftSave())) return;
+      const latestDraft = draftRef.current ?? activeDraft;
+      const reqEpoch = sessionRequestRef.current;
+      const expectedScope = draftScopeKey(latestDraft);
+      if (!expectedScope) return;
       const result = await remakeApi.buildAdaptWorkflow({
-        analysisId: analysis.id, locale,
-        runId: draft.runId,
-        suggestionId: draft.suggestionId,
+        analysisId: analysis.id, locale, runId: latestDraft.runId, suggestionId: latestDraft.suggestionId,
         customDirection: customDirection.trim() || undefined,
-        targetStyle: draft.visualStyle,
-        shotCount: draft.shots.length,
-        aspectRatio: draft.aspectRatio,
+        targetStyle: latestDraft.visualStyle, shotCount: latestDraft.shots.length, aspectRatio: latestDraft.aspectRatio,
         directVideo: production.directVideo,
         autoFilmReview: Boolean(production.autoFilmReview),
         autoRetake: Boolean(production.autoFilmReview && production.autoRetake),
-        audioSyncMode: production.audioSyncMode,
-        burnSubtitles: production.burnSubtitles,
+        audioSyncMode: production.audioSyncMode, burnSubtitles: production.burnSubtitles,
+        imageProviderId: production.imageProviderId,
         imageModel: production.imageModel || undefined,
         audioModel: production.audioModel || undefined,
         videoModel: production.videoModel || undefined,
         videoModelMode: production.videoModelMode,
-        draft,
+        draft: latestDraft,
       });
-      setWorkflow(result);
-      setActiveStep(3);
       void refreshProjects();
       refreshRuns(analysis.id);
+      if (sessionRequestRef.current !== reqEpoch || draftScopeKey(draftRef.current) !== expectedScope) return;
+      adoptDraft(syncDraftAfterBuild(latestDraft, result));
+      if (result.runId) setActiveRunId(result.runId);
+      setWorkflow(result);
+      setActiveStep(3);
       pushToast(
         production.directVideo ? '剧本已就绪，可直接按段落生成视频' :
           `已带图搭建 ${result.nodeCount} 节点工作流（${result.lockedCastCount}/${result.characters.length} 角色已定妆锁定）`,
         'success',
       );
     } catch (err) {
-      setBuildError(remakeErrorMessage(err, '生成改编工作流失败，请重试。', { PORTRAIT_INPUT_REVIEW: t.editedPortraitAuto }));
+      if (analysisIdRef.current === analysis.id) {
+        setBuildError(remakeErrorMessage(err, '生成改编工作流失败，请重试。', { PORTRAIT_INPUT_REVIEW: t.editedPortraitAuto }));
+      }
     } finally {
       setBuilding(false);
     }
   };
 
   const handleDuplicateRun = async () => {
-    if (!analysis || !draft?.runId || duplicating) return;
+    const activeDraft = draftRef.current ?? draft;
+    if (!analysis || !activeDraft?.runId || duplicating) return;
     setDuplicating(true);
     setBuildError(null);
     try {
-      await flushPendingSave();
-      const copy = await remakeApi.duplicateAdaptRun(analysis.id, draft.runId);
+      if (!(await flushDraftSave())) return;
+      const copy = await remakeApi.duplicateAdaptRun(analysis.id, activeDraft.runId);
       adoptDraft(copy);
       setActiveRunId(copy.runId ?? null);
       setWorkflow(null);
-      setPreferences({ ...productionDefaults(catalog, copy.recommendedVideoModel),
-        videoModel: copy.recommendedVideoModel, videoModelMode: copy.videoModelMode });
+      setPreferences({
+        ...productionDefaults(catalog, copy.recommendedVideoModel),
+        ...(copy.imageModel ? { imageModel: copy.imageModel, imageProviderId: copy.imageProviderId } : {}),
+        videoModel: copy.recommendedVideoModel, videoModelMode: copy.videoModelMode,
+      });
       setActiveShotIdx(0);
       setActiveStep(2);
       refreshRuns(analysis.id);
@@ -2035,63 +2127,61 @@ export function AdaptStudio() {
       ? (replan ? '' : '请在「模型与声音设置」选择支持原声及本剧本时长的视频模型。')
       : episodeLimitWarning(draftRuntime);
   const evidence = analysis.evidence;
+  const selectedCastValue = castModel
+    ? encodeImageModelChoice(castModel)
+    : encodeImageModelChoice({ id: production.imageModel, providerId: production.imageProviderId });
+  const defaultCastValue = encodeImageModelChoice({ id: defaults.imageModel, providerId: defaults.imageProviderId });
   const portraitModelPicker = (char?: AdaptedCharacterSpec) => (
     <SelectDropdown size="sm" className="adp-cast-model"
-      searchableModel={{ defaultId: defaults.imageModel, historyKey: 'adapt-imageModel' }}
+      searchableModel={{ defaultId: defaultCastValue, historyKey: 'adapt-imageModel' }}
       ariaLabel={char ? `为${char.name}更换生图模型` : '定妆模型'}
       testId={char ? 'adapt-cast-change-' + char.id : 'adapt-cast-model'}
-      value={production.imageModel} disabled={castBusy || !castModels.length}
+      value={selectedCastValue} disabled={castBusy || !castModels.length}
       placeholder={castModels.length ? '请选择生图模型' : '暂无可用生图模型'}
-      options={castModels.map(m => char ? { ...modelOption(m), shortLabel: '换模型' } : modelOption(m))}
-      onValueChange={imageModel => {
-        setPreferences({ ...chosen, imageModel });
-        setBuildError(null);
+      options={castModels.map(m => {
+        const opt = imageModelOption(m, castModels, catalog.providerNames);
+        return char ? { ...opt, shortLabel: '换模型' } : opt;
+      })}
+      onValueChange={val => {
+        const decoded = decodeImageModelChoice(val);
+        const picked = findImageModel(castModels, decoded.imageModel, decoded.imageProviderId);
+        selectImageModel(picked?.id ?? decoded.imageModel, picked?.providerId ?? decoded.imageProviderId);
       }} />
   );
 
   return (
     <div ref={rootRef} className="adp-root" data-view="workspace" data-testid="adapt-workspace">
+      <ConfirmDialog
+        open={confirmRecastAll} title={t.recastAllTitle}
+        description={formatCopy(t.recastAllDesc, { model: castModel?.displayName ?? '', count: draft?.characters.length ?? 0 })}
+        confirmLabel={t.recastAllTitle} cancelLabel={app.cancel} closeLabel={app.close} testId="adapt-recast-all-dialog"
+        onCancel={() => setConfirmRecastAll(false)}
+        onConfirm={() => { setConfirmRecastAll(false); void generatePortraits(undefined, { recastAll: true }); }}
+      />
       <header className="adp-bar">
         <div className="adp-bar-left">
-          <Button
-            type="button"
-            variant="ghost"
-            size="md"
-            className="adp-bar-back"
-            icon={<ArrowLeft size={14} aria-hidden="true" />}
-            onClick={handleBackToHub}
-            data-testid="adapt-back-to-hub"
-          >
+          <Button type="button" variant="ghost" size="md" className="adp-bar-back"
+            icon={<ArrowLeft size={14} aria-hidden="true" />} onClick={handleBackToHub} data-testid="adapt-back-to-hub">
             {t.back}
           </Button>
           <span className="adp-bar-rule" aria-hidden="true" />
-          <span className="adp-bar-title" title={projectTitle}>
-            《{projectTitle}》
-          </span>
+          <span className="adp-bar-title" title={projectTitle}>《{projectTitle}》</span>
         </div>
 
-        <Tabs
-          variant="pill"
-          size="sm"
-          className="adp-tabs otv-od-tabs-scroll"
-          value={String(effectiveStep)}
-          onValueChange={(v) => setActiveStep(Number(v) as WorkspaceStep)}
-        >
+        <Tabs variant="pill" size="sm" className="adp-tabs otv-od-tabs-scroll" value={String(effectiveStep)}
+          onValueChange={(v) => {
+            const target = Number(v) as WorkspaceStep;
+            if (target === 3 && effectiveStep !== 3) void handleOpenProductionStage();
+            else setActiveStep(target);
+          }}>
           <TabsList aria-label={t.steps}>
             <TabsIndicator />
             {steps.map((title, index) => {
               const step = index + 1;
               const done = step < maxUnlockedStep && step !== effectiveStep;
               return (
-                <TabsTrigger
-                  key={step}
-                  value={String(step)}
-                  disabled={step > maxUnlockedStep}
-                  data-testid={`adapt-step-${step}`}
-                >
-                  <span className="adp-step-num" data-done={done}>
-                    {done ? <Check size={10} aria-hidden="true" /> : step}
-                  </span>
+                <TabsTrigger key={step} value={String(step)} disabled={step > maxUnlockedStep} data-testid={`adapt-step-${step}`}>
+                  <span className="adp-step-num" data-done={done}>{done ? <Check size={10} aria-hidden="true" /> : step}</span>
                   <span>{title}</span>
                 </TabsTrigger>
               );
@@ -2100,13 +2190,7 @@ export function AdaptStudio() {
         </Tabs>
 
         <div className="adp-bar-right">
-          <Button
-            type="button"
-            variant="secondary"
-            size="md"
-            icon={<Plus size={14} aria-hidden="true" />}
-            onClick={handleBackToHub}
-          >
+          <Button type="button" variant="secondary" size="md" icon={<Plus size={14} aria-hidden="true" />} onClick={handleBackToHub}>
             {t.newSource}
           </Button>
         </div>
@@ -2225,34 +2309,21 @@ export function AdaptStudio() {
               <div className="adp-runs">
                 {runs.map((run) => {
                   const current = run.runId === activeRunId;
-                  const title = (current && draft?.adaptedTitle) || run.adaptedTitle || '未命名改编版';
+                  const title = (current && draft?.adaptedTitle) || run.adaptedTitle || t.untitledRun;
                   const opening = loadingRunId === run.runId;
                   return (
-                    <Button
-                      key={run.runId}
-                      type="button"
-                      variant="plain"
-                      className="adp-run"
-                      data-selected={current}
-                      data-loading={opening}
-                      aria-pressed={current}
-                      disabled={loadingRunId !== null}
-                      onClick={() => void openRun(run)}
-                      data-testid={`adapt-run-${run.runId}`}
-                    >
+                    <Button key={run.runId} type="button" variant="plain" className="adp-run"
+                      data-selected={current} data-loading={opening} aria-pressed={current}
+                      disabled={loadingRunId !== null} onClick={() => void openRun(run)} data-testid={`adapt-run-${run.runId}`}>
                       <span className="adp-run-head">
-                        <span className="adp-run-title" title={title}>
-                          {title}
-                        </span>
+                        <span className="adp-run-title" title={title}>{title}</span>
                         <span className="adp-run-stage" data-stage={run.stage}>
                           {opening && <Loader2 size={10} className="adp-spin" aria-hidden="true" />}
-                          {RUN_STAGE_LABEL[run.stage]}
+                          {run.stage === 'ready' ? t.ready : t.draft}
                         </span>
                       </span>
                       <span className="adp-run-meta">
-                        {[run.genreTag, `${run.shotCount} 镜`, formatRelativeTime(run.updatedAt, locale)]
-                          .filter(Boolean)
-                          .join(' · ')}
+                        {[run.genreTag, `${run.shotCount} 镜`, formatRelativeTime(run.updatedAt, locale)].filter(Boolean).join(' · ')}
                       </span>
                     </Button>
                   );
@@ -2460,7 +2531,8 @@ export function AdaptStudio() {
             </div>
             <div className="adp-dock-actions">
               {draft && (
-                <Button type="button" variant="ghost" size="lg" onClick={() => setActiveStep(workflow ? 3 : 2)}>
+                <Button type="button" variant="ghost" size="lg"
+                  onClick={() => (workflow ? void handleOpenProductionStage() : setActiveStep(2))}>
                   {workflow ? '回到当前改编版' : '继续选角'}
                   <ArrowRight size={14} aria-hidden="true" />
                 </Button>
@@ -2520,15 +2592,9 @@ export function AdaptStudio() {
               <span className="adp-kicker">
                 {draft.genreTag} · {draft.aspectRatio} · {draft.shots.length} 镜 · 约 {draftRuntime}s
               </span>
-              <input
-                className="adp-inline adp-inline-title"
-                type="text"
-                value={draft.adaptedTitle}
-                onChange={(e) => setDraft((prev) => (prev ? { ...prev, adaptedTitle: e.target.value } : prev))}
-                placeholder="改编片名"
-                aria-label="改编片名"
-                data-testid="adapt-title-input"
-              />
+              <input className="adp-inline adp-inline-title" type="text" value={draft.adaptedTitle} readOnly={stageBusy}
+                onChange={(e) => mutateDraft((prev) => ({ ...prev, adaptedTitle: e.target.value }))}
+                placeholder="改编片名" aria-label="改编片名" data-testid="adapt-title-input" />
               <p className="adp-lead-text">{draft.logline}</p>
             </div>
           </section>
@@ -2543,27 +2609,20 @@ export function AdaptStudio() {
                 </span>
               </div>
               <div className="adp-row">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="md"
-                  icon={<Plus size={14} aria-hidden="true" />}
-                  disabled={castBusy}
-                  onClick={handleAddCharacter}
-                >
+                <Button type="button" variant="ghost" size="md" icon={<Plus size={14} aria-hidden="true" />}
+                  disabled={stageBusy} onClick={handleAddCharacter}>
                   新增角色
                 </Button>
                 {portraitModelPicker()}
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="md"
-                  icon={<Sparkles size={13} aria-hidden="true" />}
-                  loading={Boolean(activePortrait?.progress)}
-                  disabled={castBusy || !castModel || lockedCastCount === draft.characters.length}
-                  onClick={() => void generatePortraits()}
-                >
-                  {activePortrait?.progress ? '正在定妆 ' + activePortrait.progress : '一键定妆'}
+                <Button type="button" variant="secondary" size="md"
+                  icon={needsModelRecast ? <RefreshCw size={13} aria-hidden="true" /> : <Sparkles size={13} aria-hidden="true" />}
+                  loading={activePortraitIds.size > 0}
+                  disabled={castBusy || !castModel || !draft.characters.length || (allCastLocked && !needsModelRecast)}
+                  data-testid={needsModelRecast ? 'adapt-recast-all-btn' : 'adapt-cast-all-btn'}
+                  onClick={() => (needsModelRecast ? setConfirmRecastAll(true) : void generatePortraits())}>
+                  {activePortraitIds.size > 0
+                    ? formatCopy(t.castingProgress, { count: activePortraitIds.size })
+                    : needsModelRecast ? t.recastAllTitle : '一键定妆'}
                 </Button>
               </div>
             </div>
@@ -2571,25 +2630,21 @@ export function AdaptStudio() {
             {!castModel && (
               <p className="adp-note">当前生图模型不可用。可更换模型、从角色库选角或上传参考图。</p>
             )}
-            <input
-              ref={castFileRef}
-              type="file"
-              hidden
-              accept="image/png,image/jpeg,image/webp"
+            <input ref={castFileRef} type="file" hidden accept="image/png,image/jpeg,image/webp"
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 const targetId = castUploadTargetRef.current;
                 if (file && targetId) void handleUploadCharPortrait(targetId, file);
                 e.target.value = '';
-              }}
-            />
+              }} />
 
             <div className="adp-cast-grid">
               {draft.characters.map((char) => {
                 const isLocked = Boolean(char.photoUrl || char.libraryItemId);
-                const isGen = activePortrait?.id === char.id;
+                const isGen = activePortraitIds.has(char.id);
                 const failure = isGen ? undefined : portraitErrors.get(char.id);
                 const isUp = Boolean(uploadingCharIds[char.id]);
+                const cardBusy = stageBusy || isGen || isUp;
                 const libOpen = openLibForCharId === char.id;
                 return (
                   <article key={char.id} className="adp-cast" data-locked={isLocked}>
@@ -2603,12 +2658,7 @@ export function AdaptStudio() {
                         </div>
                       )}
                       <span className="adp-cast-role">{char.role}</span>
-                      {isLocked && (
-                        <span className="adp-cast-lock">
-                          <Check size={11} aria-hidden="true" />
-                          已定妆
-                        </span>
-                      )}
+                      {isLocked && <span className="adp-cast-lock"><Check size={11} aria-hidden="true" />已定妆</span>}
                       {(isGen || isUp) && (
                         <span className="adp-cast-veil" role="status">
                           <Loader2 size={18} className="adp-spin" aria-hidden="true" />
@@ -2616,42 +2666,21 @@ export function AdaptStudio() {
                         </span>
                       )}
                       {draft.characters.length > 1 && (
-                        <IconButton
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          className="adp-cast-remove"
-                          icon={<Trash2 size={13} aria-hidden="true" />}
-                          aria-label={`删除角色 ${char.name}`}
-                          title="删除角色"
-                          disabled={castBusy}
-                          onClick={() => handleRemoveCharacter(char.id)}
-                        />
+                        <IconButton type="button" variant="secondary" size="sm" className="adp-cast-remove"
+                          icon={<Trash2 size={13} aria-hidden="true" />} aria-label={`删除角色 ${char.name}`}
+                          title="删除角色" disabled={cardBusy} onClick={() => handleRemoveCharacter(char.id)} />
                       )}
                     </div>
 
                     <div className="adp-cast-body">
-                      <input
-                        className="adp-inline adp-cast-name"
-                        type="text"
-                        value={char.name}
-                        readOnly={castBusy}
-                        onChange={(e) => updateDraftChar(char.id, { name: e.target.value })}
-                        aria-label="角色名"
-                      />
+                      <input className="adp-inline adp-cast-name" type="text" value={char.name} readOnly={cardBusy}
+                        onChange={(e) => updateDraftChar(char.id, { name: e.target.value })} aria-label="角色名" />
                       <span className="adp-cast-meta" title={`${char.description} · 声线：${char.voiceStyle}`}>
-                        {char.sourceCharacterName ? `改自 ${char.sourceCharacterName} · ` : ''}
-                        {char.description}
+                        {char.sourceCharacterName ? `改自 ${char.sourceCharacterName} · ` : ''}{char.description}
                       </span>
-                      <textarea
-                        className="adp-inline adp-cast-prompt"
-                        value={char.visualPrompt}
-                        readOnly={castBusy}
+                      <textarea className="adp-inline adp-cast-prompt" value={char.visualPrompt} readOnly={cardBusy}
                         onChange={(e) => updateDraftChar(char.id, { visualPrompt: e.target.value })}
-                        placeholder="外貌、服装与风格提示词，定妆时直接使用"
-                        aria-label={`${char.name} 的定妆提示词`}
-                        rows={3}
-                      />
+                        placeholder="外貌、服装与风格提示词，定妆时直接使用" aria-label={`${char.name} 的定妆提示词`} rows={3} />
                     </div>
 
                     {failure && (
@@ -2659,78 +2688,42 @@ export function AdaptStudio() {
                         <strong>「{failure.name}」定妆失败 · {failure.model}</strong>
                         <span>{failure.message}</span>
                         {isLocked && <span>已保留上次定妆照。</span>}
-                        {failure.remaining > 0 && <span>本批已暂停，后续 {failure.remaining} 位角色未提交。</span>}
                         {castModel && castModel.displayName !== failure.model && <span>重试将使用 {castModel.displayName}。</span>}
                       </div>
                     )}
                     <div className="adp-cast-actions">
-                      <Button
-                        type="button"
-                        variant={isLocked ? 'secondary' : 'primary'}
-                        size="sm"
-                        icon={
-                          isLocked ? (
-                            <RefreshCw size={12} aria-hidden="true" />
-                          ) : (
-                            <Sparkles size={12} aria-hidden="true" />
-                          )
-                        }
-                        loading={isGen}
-                        disabled={castBusy || !castModel}
-                        onClick={() => void generatePortraits(char)}
-                      >
+                      <Button type="button" variant={isLocked ? 'secondary' : 'primary'} size="sm"
+                        icon={isLocked ? <RefreshCw size={12} aria-hidden="true" /> : <Sparkles size={12} aria-hidden="true" />}
+                        loading={isGen} disabled={cardBusy || !castModel} onClick={() => void generatePortraits(char)}>
                         {failure ? '重试定妆' : isLocked ? '重新定妆' : 'AI 定妆'}
                       </Button>
                       {failure && portraitModelPicker(char)}
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        icon={<FolderOpen size={12} aria-hidden="true" />}
-                        aria-expanded={libOpen}
-                        disabled={castBusy}
-                        onClick={() => setOpenLibForCharId((prev) => (prev === char.id ? null : char.id))}
-                      >
+                      <Button type="button" variant="ghost" size="sm" icon={<FolderOpen size={12} aria-hidden="true" />}
+                        aria-expanded={libOpen} disabled={cardBusy}
+                        onClick={() => setOpenLibForCharId((prev) => (prev === char.id ? null : char.id))}>
                         角色库
                       </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        icon={<Upload size={12} aria-hidden="true" />}
-                        loading={isUp}
-                        disabled={castBusy}
-                        onClick={() => {
-                          castUploadTargetRef.current = char.id;
-                          castFileRef.current?.click();
-                        }}
-                      >
+                      <Button type="button" variant="ghost" size="sm" icon={<Upload size={12} aria-hidden="true" />}
+                        loading={isUp} disabled={cardBusy}
+                        onClick={() => { castUploadTargetRef.current = char.id; castFileRef.current?.click(); }}>
                         上传
                       </Button>
                     </div>
 
-                    {libOpen &&
-                      (libraryChars.length === 0 ? (
-                        <p className="adp-note adp-lib-empty">角色库里还没有角色，可以先用 AI 定妆。</p>
-                      ) : (
-                        <div className="adp-lib">
-                          {libraryChars.map((item) => (
-                            <Button
-                              key={item.id}
-                              type="button"
-                              variant="plain"
-                              className="adp-lib-tile"
-                              data-selected={char.libraryItemId === item.id}
-                              aria-pressed={char.libraryItemId === item.id}
-                              disabled={castBusy}
-                              onClick={() => bindLibraryActor(char, item)}
-                            >
-                              {item.imageUrl && <img className="adp-lib-img" src={item.imageUrl} alt="" />}
-                              <span className="adp-lib-name">{item.name}</span>
-                            </Button>
-                          ))}
-                        </div>
-                      ))}
+                    {libOpen && (libraryChars.length === 0 ? (
+                      <p className="adp-note adp-lib-empty">角色库里还没有角色，可以先用 AI 定妆。</p>
+                    ) : (
+                      <div className="adp-lib">
+                        {libraryChars.map((item) => (
+                          <Button key={item.id} type="button" variant="plain" className="adp-lib-tile"
+                            data-selected={char.libraryItemId === item.id} aria-pressed={char.libraryItemId === item.id}
+                            disabled={cardBusy} onClick={() => bindLibraryActor(char, item)}>
+                            {item.imageUrl && <img className="adp-lib-img" src={item.imageUrl} alt="" />}
+                            <span className="adp-lib-name">{item.name}</span>
+                          </Button>
+                        ))}
+                      </div>
+                    ))}
                   </article>
                 );
               })}
@@ -2780,37 +2773,19 @@ export function AdaptStudio() {
                       </span>
                       {shot.stage && <span className="adp-shot-stage">{STAGE_LABEL[shot.stage]}</span>}
                       {draft.shots.length > 2 && (
-                        <IconButton
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="adp-shot-remove"
-                          icon={<Trash2 size={12} aria-hidden="true" />}
-                          aria-label={`删除第 ${shot.index} 镜`}
-                          title="删除这一镜"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            removeDraftShot(shot.index);
-                          }}
-                        />
+                        <IconButton type="button" variant="ghost" size="sm" className="adp-shot-remove"
+                          icon={<Trash2 size={12} aria-hidden="true" />} aria-label={`删除第 ${shot.index} 镜`}
+                          title="删除这一镜" disabled={stageBusy}
+                          onClick={(e) => { e.stopPropagation(); removeDraftShot(shot.index); }} />
                       )}
                     </header>
 
-                    <input
-                      className="adp-inline adp-shot-title"
-                      type="text"
-                      value={shot.title}
-                      onChange={(e) => updateDraftShot(shot.index, { title: e.target.value })}
-                      aria-label={`第 ${shot.index} 镜标题`}
-                    />
-                    <textarea
-                      className="adp-inline adp-shot-dialogue"
-                      value={shot.dialogue}
+                    <input className="adp-inline adp-shot-title" type="text" value={shot.title} readOnly={stageBusy}
+                      onChange={(e) => updateDraftShot(shot.index, { title: e.target.value })} aria-label={`第 ${shot.index} 镜标题`} />
+                    <textarea className="adp-inline adp-shot-dialogue" value={shot.dialogue} readOnly={stageBusy}
                       onChange={(e) => updateDraftShot(shot.index, { dialogue: e.target.value })}
-                      placeholder="无对白 · 动作镜头"
-                      aria-label={`第 ${shot.index} 镜台词`}
-                      rows={Math.max(2, shot.dialogue.split('\n').length)}
-                    />
+                      placeholder="无对白 · 动作镜头" aria-label={`第 ${shot.index} 镜台词`}
+                      rows={Math.max(2, shot.dialogue.split('\n').length)} />
                     {note && <span className="adp-note" data-testid="adapt-timing-note">{note}</span>}
 
                     <footer className="adp-shot-foot">
@@ -2855,23 +2830,22 @@ export function AdaptStudio() {
               onChange={next => {
                 setBuildError(null);
                 setPreferences({ ...next, directVideo: next.directVideo === production.directVideo ? chosen.directVideo : next.directVideo });
+                if (next.imageModel !== production.imageModel || next.imageProviderId !== production.imageProviderId) {
+                  mutateDraft((prev) => ({ ...prev, imageModel: next.imageModel, imageProviderId: next.imageProviderId }));
+                }
               }} />
             <div className="adp-dock-actions">
               {workflow && (
-                <Button type="button" variant="ghost" size="lg" onClick={() => setActiveStep(3)}>
+                <Button type="button" variant="ghost" size="lg" loading={syncingStage} disabled={castBusy}
+                  onClick={() => void handleOpenProductionStage()}>
                   回到出片台
                   <ArrowRight size={14} aria-hidden="true" />
                 </Button>
               )}
-              <Button
-                type="button"
-                variant="primary"
-                size="lg"
-                loading={building}
+              <Button type="button" variant="primary" size="lg" loading={building}
                 disabled={castBusy || Boolean(limitWarning)}
                 onClick={() => void (replan ? handleReplan() : handleBuildWorkflow())}
-                data-testid={replan ? 'adapt-replan-btn' : 'adapt-build-btn'}
-              >
+                data-testid={replan ? 'adapt-replan-btn' : 'adapt-build-btn'}>
                 {replan ? (building ? '正在重排分镜…' : '按新模型重排剧本') :
                   building ? '正在同步角色与分镜…' : workflow ? '按当前剧本重新开拍' : '确认并开拍'}
                 {!building && <ArrowRight size={14} aria-hidden="true" />}
@@ -2882,24 +2856,44 @@ export function AdaptStudio() {
       )}
 
       {/* Step 3 · Production */}
-      {effectiveStep === 3 && workflow && (
-        <div className="adp-stage">
-          <AdaptProductionStage
-            key={workflow.projectId}
-            analysisId={analysis?.id}
-            workflow={workflow} liveCast={liveCast}
-            onSettings={setPreferences}
-            onOpenDraft={draft ? () => setActiveStep(2) : undefined}
-            copiedBrief={copiedBrief}
-            onOpenCanvas={() => navigate(workflow.workspacePath)}
-            onOpenStoryboard={() => navigate(
-              buildAdaptStoryboardPath(workflow, analysis?.id, activeRunId ?? draft?.runId),
-            )}
-            onCopyBrief={handleCopyBrief}
-            onAdaptAgain={() => setActiveStep(1)}
-          />
-        </div>
-      )}
+      {effectiveStep === 3 && workflow && (() => {
+        const stageScope = analysis ? draftScopeKey({ analysisId: analysis.id, runId: workflow.runId ?? draft?.runId }) : null;
+        const stageDraft = draftRef.current;
+        return (
+          <div className="adp-stage">
+            <AdaptProductionStage
+              key={workflow.projectId} analysisId={analysis?.id} workflow={workflow} liveCast={liveCast}
+              onSettings={(next, source) => {
+                const liveScope = analysisIdRef.current
+                  ? draftScopeKey({ analysisId: analysisIdRef.current, runId: workflowRef.current?.runId ?? draftRef.current?.runId })
+                  : null;
+                if (!stageScope || liveScope !== stageScope) {
+                  const bgBase = saveQueueRef.current!.current(stageScope) ?? stageDraft;
+                  if (source === 'user' && bgBase && draftScopeKey(bgBase) === stageScope &&
+                      (bgBase.imageModel !== next.imageModel || bgBase.imageProviderId !== next.imageProviderId)) {
+                    saveQueueRef.current!.enqueueDraftSave(
+                      { ...bgBase, imageModel: next.imageModel, imageProviderId: next.imageProviderId },
+                      { immediate: true, background: true },
+                    );
+                  }
+                  return;
+                }
+                setPreferences(next);
+                if (source !== 'user') return;
+                setWorkflow(w => (w ? mergeStageSettingsToWorkflow(w, next) : w));
+                mutateDraft(prev => (
+                  prev.imageModel === next.imageModel && prev.imageProviderId === next.imageProviderId
+                    ? prev : { ...prev, imageModel: next.imageModel, imageProviderId: next.imageProviderId }
+                ), { immediate: true });
+              }}
+              onOpenDraft={draft ? () => setActiveStep(2) : undefined} copiedBrief={copiedBrief}
+              onOpenCanvas={() => navigate(workflow.workspacePath)}
+              onOpenStoryboard={() => navigate(buildAdaptStoryboardPath(workflow, analysis?.id, activeRunId ?? draft?.runId))}
+              onCopyBrief={handleCopyBrief} onAdaptAgain={() => setActiveStep(1)}
+            />
+          </div>
+        );
+      })()}
     </div>
   );
 }

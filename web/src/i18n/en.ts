@@ -568,6 +568,12 @@ export const en = {
       recent: 'Latest', draft: 'Script draft', ready: 'In production', choose: 'Choose a direction', none: 'No adaptations',
       versions: 'Adaptations · {count}', back: 'All sources', newSource: 'New source', steps: 'Adaptation steps',
       breakdown: 'Breakdown', cast: 'Cast & script', shoot: 'Production',
+      recastAllTitle: 'Recast all with new model',
+      recastAllDesc: 'Regenerate portraits for all {count} characters with {model} and replace existing portraits.',
+      castingProgress: 'Casting ({count})',
+      castPartialSummary: 'Generated {succeeded} portraits; {failed} failed. Retry failed cards below.',
+      castFailedSummary: 'All {failed} portraits failed. Switch models or retry failed cards below.',
+      stageBusyModelSync: 'Tasks are running on this canvas. Wait until they finish to sync the new model.',
       demos: [
         { label: 'Boardroom twist', title: 'The missing credit',
           text: 'An intern presents her first pitch, only to see her director’s name on the cover. She opens the revision history in front of the board. A buried note reveals that the director was taking orders from someone in the room.' },

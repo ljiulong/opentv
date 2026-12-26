@@ -1,22 +1,27 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { Hono } from 'hono';
+import { PNG } from 'pngjs';
 import type { ModelDescriptor } from '../shared/types.ts';
-import { preferredAdaptImageModel } from '../shared/adapt-production.ts';
+import { preferredAdaptImageChoice, preferredAdaptImageModel } from '../shared/adapt-production.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { OpenDesignMediaError } from '../server/providers/opendesign.ts';
 import type { ImageGenerationRequest, ProviderService } from '../server/providers/store.ts';
 import { portraitError } from '../server/remake/portrait-error.ts';
 import { registerRemakeRoutes } from '../server/remake/routes.ts';
 
-test('cast selection excludes disabled, edit-only and incompatible output profiles', () => {
+test('cast selection excludes disabled, edit-only and incompatible output profiles and preserves providerId', () => {
   const models = [
-    { id: 'opendesign:nano-banana-3', available: false },
-    { id: 'opendesign:gpt-image-2.6-flare', supportedModes: ['image-to-image'] },
-    { id: 'only-square', capabilities: { imageProfiles: [{ aspectRatio: '1:1', resolution: '1K' }] } },
-    { id: 'can-pose', supportedModes: ['t2i'] },
+    { id: 'opendesign:nano-banana-3', providerId: 'opendesign-account', available: false },
+    { id: 'opendesign:gpt-image-2.6-flare', providerId: 'opendesign-account', supportedModes: ['image-to-image'] },
+    { id: 'only-square', providerId: 'prov-sq', capabilities: { imageProfiles: [{ aspectRatio: '1:1', resolution: '1K' }] } },
+    { id: 'can-pose', providerId: 'prov-pose', supportedModes: ['t2i'] },
   ] as ModelDescriptor[];
   assert.equal(preferredAdaptImageModel(models, '3:4'), 'can-pose');
+  assert.deepEqual(preferredAdaptImageChoice(models, '3:4'), { imageProviderId: 'prov-pose', imageModel: 'can-pose' });
   assert.equal(preferredAdaptImageModel(models.slice(0, 3), '3:4'), '');
   assert.equal(preferredAdaptImageModel(models, '1:1'), 'only-square');
 });
@@ -47,26 +52,39 @@ test('cast failures are localized without exposing provider response bodies', ()
   }
 });
 
-test('cast API submits once and keeps the real failure category for the studio', async () => {
+test('cast API submits once with explicit (imageProviderId, imageModel), returns effective source and keeps failure categories', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'opentv-cast-svc-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const png = new PNG({ width: 8, height: 8 });
+  const pngBuf = PNG.sync.write(png);
   const requests: ImageGenerationRequest[] = [];
+  let succeed = false;
   const providers = {
     async generateImage(req: ImageGenerationRequest) {
       requests.push(req);
+      if (succeed) {
+        return {
+          providerId: req.providerId ?? 'resolved-provider',
+          modelId: req.model ?? 'resolved-model',
+          outputs: [{ buffer: pngBuf, mimeType: 'image/png', ext: 'png' }],
+        };
+      }
       throw new Error('OpenDesign task failed: {"code":"provider_error","private":"SECRET"} (task_id=sample123)');
     },
     async listModels() { return []; },
   } as unknown as ProviderService;
   const app = new Hono();
-  registerRemakeRoutes(app, { providers, store: new ProjectStore() });
-  const post = (imageModel?: string) => app.request('/api/remake/cast/generate', {
+  registerRemakeRoutes(app, { providers, store: new ProjectStore(root) });
+  const post = (imageModel?: string, imageProviderId?: string) => app.request('/api/remake/cast/generate', {
     method: 'POST', headers: { host: 'localhost:3000', 'content-type': 'application/json' },
-    body: JSON.stringify({ name: '测试', description: '一位青年画家', aspectRatio: '3:4', imageModel }),
+    body: JSON.stringify({ name: '测试', description: '一位青年画家', aspectRatio: '3:4', imageProviderId, imageModel }),
   });
   const unavailable = await post();
   assert.equal(unavailable.status, 422);
   assert.equal((await unavailable.json()).code, 'PORTRAIT_MODEL');
   assert.equal(requests.length, 0);
-  const response = await post('opendesign:gpt-image-2');
+
+  const response = await post('opendesign:gpt-image-2', 'provider-alpha');
   assert.equal(response.status, 502);
   const data = await response.json();
   assert.equal(data.code, 'PORTRAIT_TASK');
@@ -74,6 +92,18 @@ test('cast API submits once and keeps the real failure category for the studio',
   assert.doesNotMatch(JSON.stringify(data), /SECRET|task_id/);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].model, 'opendesign:gpt-image-2');
+  assert.equal(requests[0].providerId, 'provider-alpha');
+  assert.equal(requests[0].requiredProviderId, 'provider-alpha');
   assert.equal(requests[0].mode, 'text-to-image');
   assert.equal(requests[0].aspectRatio, '3:4');
+
+  succeed = true;
+  const ok = await post('shared-nano', 'provider-beta');
+  assert.equal(ok.status, 201);
+  const okBody = await ok.json();
+  assert.equal(okBody.providerId, 'provider-beta');
+  assert.equal(okBody.model, 'shared-nano');
+  assert.equal(okBody.modelUsed, 'shared-nano');
+  assert.equal(requests[1].providerId, 'provider-beta');
+  assert.equal(requests[1].requiredProviderId, 'provider-beta');
 });

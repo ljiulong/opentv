@@ -566,6 +566,12 @@ export const zh = {
       recent: '最近', draft: '剧本草稿', ready: '已开拍', choose: '待选择改编方向', none: '未改编',
       versions: '{count} 个改编版', back: '全部原片', newSource: '拆解新原片', steps: '改编步骤',
       breakdown: '拆解与改编', cast: '选角与剧本', shoot: '开拍成片',
+      recastAllTitle: '按新模型全部重定',
+      recastAllDesc: '将用 {model} 重新生成全部 {count} 位角色定妆照并替换现有定妆照。',
+      castingProgress: '正在定妆 ({count})',
+      castPartialSummary: '已完成 {succeeded} 位角色定妆，{failed} 位失败，可在对应卡片单独重试。',
+      castFailedSummary: '全部 {failed} 位角色定妆失败，请更换模型或在卡片上重试。',
+      stageBusyModelSync: '当前画布有任务正在运行，请等任务结束后再同步新模型。',
       demos: [
         {
           label: '会议室反杀总监',
