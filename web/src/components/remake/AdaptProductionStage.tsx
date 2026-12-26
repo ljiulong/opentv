@@ -22,7 +22,7 @@ import { Alert } from 'open-design-ui/alert';
 import { Button } from 'open-design-ui/button';
 import type { AdaptProductionConfig, AdaptWorkflowResult } from '@shared/remake-types';
 import type { CanvasDocument, CanvasNode, StoryEntity } from '@shared/types';
-import { audioModeLocked, configureProduction, editedPortraitRisk, readProduction, directVideoLocked, supportsDirectVideo } from '@shared/adapt-production';
+import { audioModeLocked, editedPortraitRisk, readProduction, directVideoLocked, supportsDirectVideo } from '@shared/adapt-production';
 import { episodeLimitWarning, planShotTiming } from '@shared/adapt-timing';
 import { sanitizeUserErrorMessage } from '@shared/media-limit';
 import { api, ApiError } from '../../api/client';
@@ -38,7 +38,7 @@ import { inputImageNotice } from '../../i18n/content-policy';
 import { imagineArtFailure, formatUserError, adaptationMediaError, isContentSafetyError } from '../../utils/errorDisplay';
 import { videoOrders } from '../../i18n/video-orders';
 import { ProductionSettings, useProductionModels } from './ProductionSettings';
-import { isActiveCanvasJob, type ImageModelChoice } from './cast-portraits';
+import { isActiveCanvasJob, saveStageProductionSettings, type ImageModelChoice, type StageSettingsUpdateMeta } from './stage-settings-sync';
 import { usePendingStageImageSync } from './usePendingStageImageSync';
 import { isNodeDone, nodePrimaryAssetUrl, ShotOrderChoice, shotRecoveries, switchedOrderError, switchedShotOrder, type ShotRecovery } from './ShotOrderChoice';
 
@@ -47,7 +47,8 @@ interface AdaptProductionStageProps {
   workflow: AdaptWorkflowResult;
   liveCast?: boolean;
   pendingImageChoice?: ImageModelChoice | null;
-  onSettings: (next: AdaptProductionConfig, source?: 'init' | 'user' | 'sync') => void;
+  getImageVersion?: () => number;
+  onSettings: (next: AdaptProductionConfig, source?: 'init' | 'user' | 'sync', meta?: StageSettingsUpdateMeta) => void;
   copiedBrief: boolean;
   onOpenCanvas: () => void;
   onOpenStoryboard: () => void;
@@ -112,12 +113,9 @@ function submissionError(err: unknown) {
 }
 
 export function AdaptProductionStage({
-  analysisId, workflow, liveCast = false, pendingImageChoice,
-  onSettings,
-  copiedBrief,
-  onOpenCanvas, onOpenStoryboard, onOpenDraft,
-  onCopyBrief,
-  onAdaptAgain,
+  analysisId, workflow, liveCast = false, pendingImageChoice, getImageVersion,
+  onSettings, copiedBrief,
+  onOpenCanvas, onOpenStoryboard, onOpenDraft, onCopyBrief, onAdaptAgain,
 }: AdaptProductionStageProps) {
   const locale = useAppStore(s => s.locale);
   const catalog = useProductionModels();
@@ -160,14 +158,10 @@ export function AdaptProductionStage({
   }>();
   const mountedRef = useRef(true);
   const onSettingsRef = useRef(onSettings);
+  const getImageVersionRef = useRef(getImageVersion);
   onSettingsRef.current = onSettings;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  getImageVersionRef.current = getImageVersion;
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const refreshCanvas = useCallback(async () => {
     try {
@@ -337,14 +331,15 @@ export function AdaptProductionStage({
     if (busy || !canvas) return;
     setSavingSettings(true);
     try {
-      const latest = await api.getCanvas(workflow.projectId, workflow.canvasId);
-      configureProduction(latest, workflow, next, catalog.videoModel.find(m => m.id === next.videoModel), shotNames[locale].voiceover);
-      const saved = await api.saveCanvas(workflow.projectId, latest);
-      onSettingsRef.current(next, 'user');
-      if (mountedRef.current) {
-        setStageError(null);
-        setCanvas(saved);
-      }
+      const res = await saveStageProductionSettings({
+        next, displayed: displaySettings, workflow, videoModels: catalog.videoModel, voiceoverLabel: shotNames[locale].voiceover,
+        getImageVersion: () => getImageVersionRef.current?.(),
+        getCanvas: () => api.getCanvas(workflow.projectId, workflow.canvasId),
+        saveCanvas: (doc) => api.saveCanvas(workflow.projectId, doc),
+      });
+      if (!res) return;
+      onSettingsRef.current(res.applied, 'user', res.meta);
+      if (mountedRef.current) { setStageError(null); setCanvas(res.saved); }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '保存设置失败，请重试。', 'error');
       await refreshCanvas();
@@ -987,7 +982,7 @@ export function AdaptProductionStage({
             </div>
             {failedPrep && canSwitchSource && directAvailable && (
               <Button type="button" variant="secondary" size="sm" data-testid="adapt-switch-direct"
-                onClick={() => void changeSettings({ ...settings, directVideo: true })}>
+                onClick={() => void changeSettings({ ...displaySettings, directVideo: true })}>
                 切换为文生视频
               </Button>
             )}

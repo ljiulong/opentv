@@ -1,6 +1,4 @@
-import type { AdaptDraft, AdaptProductionConfig, AdaptWorkflowResult, AdaptedCharacterSpec } from '../../../../shared/remake-types.ts';
-import type { CanvasDocument, ModelDescriptor } from '../../../../shared/types.ts';
-import { configureProduction, readProduction } from '../../../../shared/adapt-production.ts';
+import type { AdaptedCharacterSpec } from '../../../../shared/remake-types.ts';
 import { ApiError } from '../../api/job-poll.ts';
 
 export function portraitError(error: unknown): string {
@@ -199,6 +197,8 @@ export async function runPortraitQueue<T, R>(
 export interface DraftIdentifiable {
   analysisId: string;
   runId?: string;
+  imageModel?: string;
+  imageProviderId?: string;
 }
 
 export interface DraftSaveQueueOptions<TDraft extends DraftIdentifiable> {
@@ -222,6 +222,7 @@ type DrainOutcome = { ok: true; wrote: boolean } | { ok: false; error: unknown }
 interface ScopeBucket<TDraft> {
   scope: string;
   generation: number;
+  imageVersion: number;
   saved: TDraft | null;
   latest: TDraft | null;
   rejectedSnapshot: TDraft | null;
@@ -255,11 +256,14 @@ export function createDraftSaveQueue<TDraft extends DraftIdentifiable>(
   let activeScope: string | null = null;
   let disposed = false;
 
+  const sameImageChoice = (a: TDraft | null, b: TDraft | null) =>
+    a?.imageModel === b?.imageModel && a?.imageProviderId === b?.imageProviderId;
+
   const getBucket = (scope: string): ScopeBucket<TDraft> => {
     let bucket = buckets.get(scope);
     if (!bucket) {
       bucket = {
-        scope, generation: 0, saved: null, latest: null,
+        scope, generation: 0, imageVersion: 0, saved: null, latest: null,
         rejectedSnapshot: null, rejectedError: undefined,
         timer: null, drain: null, drainGen: -1,
       };
@@ -372,10 +376,15 @@ export function createDraftSaveQueue<TDraft extends DraftIdentifiable>(
       if (opts?.preserveRejected && bucket.rejectedSnapshot && bucket.latest === bucket.rejectedSnapshot) {
         return { draft: bucket.latest, rejectedError: bucket.rejectedError };
       }
+      if (bucket.latest && !sameImageChoice(bucket.latest, next)) bucket.imageVersion += 1;
       bucket.latest = next;
       bucket.rejectedSnapshot = null;
       bucket.rejectedError = undefined;
       return { draft: next };
+    },
+    imageVersion(scope?: string | null): number {
+      const key = scope === undefined ? activeScope : scope;
+      return key ? (buckets.get(key)?.imageVersion ?? 0) : 0;
     },
     current(scope?: string | null): TDraft | null {
       const key = scope === undefined ? activeScope : scope;
@@ -399,6 +408,7 @@ export function createDraftSaveQueue<TDraft extends DraftIdentifiable>(
       if (!scope || disposed) return;
       if (!opts?.background) activeScope = scope;
       const bucket = getBucket(scope);
+      if (!sameImageChoice(bucket.latest ?? bucket.saved, next)) bucket.imageVersion += 1;
       bucket.latest = next;
       if (next !== bucket.rejectedSnapshot) {
         bucket.rejectedSnapshot = null;
@@ -543,228 +553,4 @@ export function shouldEnableModelRecast(
   selectedModel?: { id: string; providerId?: string } | null,
 ): boolean {
   return modelRecastTargets(characters, selectedModel).length > 0;
-}
-
-export interface ImageModelChoice {
-  imageModel: string;
-  imageProviderId?: string;
-}
-
-export function hasPendingImageModelChange(
-  canvasProd: Pick<AdaptProductionConfig, 'imageModel' | 'imageProviderId'>,
-  pending?: { imageModel?: string; imageProviderId?: string } | null,
-): boolean {
-  if (!pending?.imageModel) return false;
-  return canvasProd.imageModel !== pending.imageModel ||
-    (pending.imageProviderId !== undefined && canvasProd.imageProviderId !== pending.imageProviderId);
-}
-
-export function reconcileStageSettings(
-  incoming: AdaptProductionConfig,
-  source: 'init' | 'user' | 'sync' | undefined,
-  draft?: Pick<AdaptDraft, 'imageModel' | 'imageProviderId'> | null,
-): AdaptProductionConfig {
-  if (source !== 'init' || !draft?.imageModel) return incoming;
-  if (!hasPendingImageModelChange(incoming, draft)) return incoming;
-  return {
-    ...incoming,
-    imageModel: draft.imageModel,
-    imageProviderId: draft.imageProviderId !== undefined
-      ? draft.imageProviderId
-      : (incoming.imageModel === draft.imageModel ? incoming.imageProviderId : undefined),
-  };
-}
-
-export function isActiveCanvasJob(
-  job: { projectId: string; canvasId?: string; status: string },
-  projectId: string,
-  canvasId: string,
-): boolean {
-  return job.projectId === projectId &&
-    (!job.canvasId || job.canvasId === canvasId) &&
-    (job.status === 'running' || job.status === 'queued');
-}
-
-export type SyncPendingImageResult =
-  | { status: 'stale' }
-  | { status: 'unchanged' | 'busy' | 'synced'; canvas: CanvasDocument; production: AdaptProductionConfig };
-
-export function pendingImageSyncKey(
-  workflow: Pick<AdaptWorkflowResult, 'projectId' | 'canvasId'>,
-  pending?: { imageModel?: string; imageProviderId?: string } | null,
-): string | null {
-  if (!pending?.imageModel) return null;
-  return `${workflow.projectId}:${workflow.canvasId}:${pending.imageProviderId ?? ''}::${pending.imageModel}`;
-}
-
-export function resolveDisplayedStageSettings(params: {
-  canvasSettings: AdaptProductionConfig;
-  hasCanvas: boolean;
-  pending?: { imageModel?: string; imageProviderId?: string } | null;
-  syncKey: string | null;
-  failedKey: string | null;
-}): AdaptProductionConfig {
-  const { canvasSettings, hasCanvas, pending, syncKey, failedKey } = params;
-  if (!hasCanvas || !pending?.imageModel || !syncKey || failedKey === syncKey) return canvasSettings;
-  if (!hasPendingImageModelChange(canvasSettings, pending)) return canvasSettings;
-  return { ...canvasSettings, imageModel: pending.imageModel, imageProviderId: pending.imageProviderId };
-}
-
-export async function syncPendingImageChoiceToCanvas(
-  pending: { imageModel?: string; imageProviderId?: string } | null | undefined,
-  workflow: AdaptWorkflowResult,
-  videoModels: ModelDescriptor[],
-  voiceoverLabel: string,
-  deps: {
-    getCanvas: () => Promise<CanvasDocument>;
-    listJobs: () => Promise<Array<{ projectId: string; canvasId?: string; status: string }>>;
-    saveCanvas: (doc: CanvasDocument) => Promise<CanvasDocument>;
-    isStillCurrent?: () => boolean;
-  },
-): Promise<SyncPendingImageResult> {
-  if (deps.isStillCurrent && !deps.isStillCurrent()) return { status: 'stale' };
-  const [latest, jobs] = await Promise.all([deps.getCanvas(), deps.listJobs()]);
-  if (deps.isStillCurrent && !deps.isStillCurrent()) return { status: 'stale' };
-  const prev = readProduction(latest.nodes);
-  if (!hasPendingImageModelChange(prev, pending)) {
-    return { status: 'unchanged', canvas: latest, production: prev };
-  }
-  const hasRunningNode = latest.nodes.some((n) => n.data.status === 'running' || n.data.status === 'queued');
-  const hasActiveJob = jobs.some((j) => isActiveCanvasJob(j, workflow.projectId, workflow.canvasId));
-  if (hasRunningNode || hasActiveJob) {
-    return { status: 'busy', canvas: latest, production: prev };
-  }
-  const merged: AdaptProductionConfig = {
-    ...prev,
-    imageModel: pending!.imageModel!,
-    imageProviderId: pending!.imageProviderId,
-  };
-  configureProduction(
-    latest,
-    workflow,
-    merged,
-    videoModels.find((m) => m.id === prev.videoModel),
-    voiceoverLabel,
-  );
-  if (deps.isStillCurrent && !deps.isStillCurrent()) return { status: 'stale' };
-  const saved = await deps.saveCanvas(latest);
-  if (deps.isStillCurrent && !deps.isStillCurrent()) return { status: 'stale' };
-  return { status: 'synced', canvas: saved, production: merged };
-}
-
-export function resolveSessionPreferences(
-  draft: AdaptDraft | null,
-  wf: AdaptWorkflowResult | null,
-): AdaptProductionConfig | null {
-  const latestImgModel = draft?.imageModel || wf?.imageModel;
-  const latestImgProvider = draft?.imageModel ? draft.imageProviderId : (wf?.imageProviderId ?? draft?.imageProviderId);
-  if (!wf?.videoModel || !latestImgModel || !wf.audioModel) return null;
-  return {
-    videoModelMode: wf.videoModelMode,
-    ...(latestImgProvider ? { imageProviderId: latestImgProvider } : {}),
-    imageModel: latestImgModel,
-    videoModel: wf.videoModel,
-    audioModel: wf.audioModel,
-    audioSyncMode: wf.audioSyncMode ?? 'tts',
-    burnSubtitles: wf.burnSubtitles ?? false,
-    directVideo: wf.directVideo,
-    autoFilmReview: wf.autoFilmReview,
-    autoRetake: wf.autoRetake,
-  };
-}
-
-export function syncDraftAfterBuild(latestDraft: AdaptDraft, result: AdaptWorkflowResult): AdaptDraft {
-  return {
-    ...latestDraft,
-    ...(result.runId ? { runId: result.runId } : {}),
-    adaptedTitle: result.adaptedTitle,
-    ...(result.imageModel ? { imageModel: result.imageModel } : {}),
-    ...(result.imageProviderId ? { imageProviderId: result.imageProviderId } : {}),
-    ...(result.videoModelMode ? { videoModelMode: result.videoModelMode } : {}),
-    ...(result.videoModel ? { recommendedVideoModel: result.videoModel } : {}),
-    characters: result.characters,
-  };
-}
-
-export function mergeStageSettingsToWorkflow(
-  workflow: AdaptWorkflowResult,
-  next: AdaptProductionConfig,
-): AdaptWorkflowResult {
-  return {
-    ...workflow,
-    imageProviderId: next.imageProviderId,
-    imageModel: next.imageModel,
-    videoModel: next.videoModel,
-    videoModelMode: next.videoModelMode,
-    audioModel: next.audioModel,
-    audioSyncMode: next.audioSyncMode,
-    burnSubtitles: next.burnSubtitles,
-    directVideo: next.directVideo,
-    autoFilmReview: next.autoFilmReview,
-    autoRetake: next.autoRetake,
-  };
-}
-
-export function buildWorkflowRequest(params: {
-  analysisId: string;
-  locale: string;
-  draft: AdaptDraft;
-  production: AdaptProductionConfig;
-  customDirection?: string;
-}) {
-  const { analysisId, locale, draft, production, customDirection } = params;
-  return {
-    analysisId,
-    locale,
-    runId: draft.runId,
-    suggestionId: draft.suggestionId,
-    customDirection,
-    targetStyle: draft.visualStyle,
-    shotCount: draft.shots.length,
-    aspectRatio: draft.aspectRatio,
-    directVideo: production.directVideo,
-    autoFilmReview: Boolean(production.autoFilmReview),
-    autoRetake: Boolean(production.autoFilmReview && production.autoRetake),
-    audioSyncMode: production.audioSyncMode,
-    burnSubtitles: production.burnSubtitles,
-    imageProviderId: production.imageProviderId,
-    imageModel: production.imageModel || undefined,
-    audioModel: production.audioModel || undefined,
-    videoModel: production.videoModel || undefined,
-    videoModelMode: production.videoModelMode,
-    draft,
-  };
-}
-
-export function applyStageSettingsUpdate(params: {
-  stageScope: string | null;
-  liveScope: string | null;
-  stageDraft: AdaptDraft | null;
-  liveDraft: AdaptDraft | null;
-  next: AdaptProductionConfig;
-  source?: 'init' | 'user' | 'sync';
-  currentSaved: (scope: string | null) => AdaptDraft | null;
-  enqueueBackground: (draft: AdaptDraft) => void;
-  setPreferences: (next: AdaptProductionConfig) => void;
-  updateWorkflow: (updater: (prev: AdaptWorkflowResult | null) => AdaptWorkflowResult | null) => void;
-  mutateDraft: (updater: (prev: AdaptDraft) => AdaptDraft) => void;
-}) {
-  const { stageScope, liveScope, stageDraft, liveDraft, next, source } = params;
-  if (!stageScope || liveScope !== stageScope) {
-    const bgBase = params.currentSaved(stageScope) ?? stageDraft;
-    if (source === 'user' && bgBase && draftScopeKey(bgBase) === stageScope &&
-        (bgBase.imageModel !== next.imageModel || bgBase.imageProviderId !== next.imageProviderId)) {
-      params.enqueueBackground({ ...bgBase, imageModel: next.imageModel, imageProviderId: next.imageProviderId });
-    }
-    return;
-  }
-  params.setPreferences(reconcileStageSettings(next, source, liveDraft));
-  if (source === 'sync' || source === 'user') {
-    params.updateWorkflow((w) => (w ? mergeStageSettingsToWorkflow(w, next) : w));
-  }
-  if (source !== 'user') return;
-  params.mutateDraft((prev) => (
-    prev.imageModel === next.imageModel && prev.imageProviderId === next.imageProviderId
-      ? prev : { ...prev, imageModel: next.imageModel, imageProviderId: next.imageProviderId }
-  ));
 }

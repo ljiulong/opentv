@@ -74,11 +74,13 @@ import { trackUiClick } from '../../tracking/tracert';
 import { SelectDropdown } from '../common/SelectDropdown';
 import { AdaptProductionStage } from './AdaptProductionStage';
 import {
-  abortPortraitQueue, applyStageSettingsUpdate, buildWorkflowRequest, createDraftSaveQueue,
-  draftScopeKey, mergeStageSettingsToWorkflow, modelRecastTargets, portraitError,
-  resolveSessionPreferences, runPortraitQueue, runScopedDraftAction, syncDraftAfterBuild,
-  syncPendingImageChoiceToCanvas, type PortraitQueueScope,
+  abortPortraitQueue, createDraftSaveQueue, draftScopeKey, modelRecastTargets,
+  portraitError, runPortraitQueue, runScopedDraftAction, type PortraitQueueScope,
 } from './cast-portraits';
+import {
+  applyStageSettingsUpdate, buildWorkflowRequest, mergeStageSettingsToWorkflow,
+  pendingDraftImageChoice, resolveSessionPreferences, syncDraftAfterBuild, syncPendingImageChoiceToCanvas,
+} from './stage-settings-sync';
 import { ElapsedTime, sourceClock } from './ElapsedTime';
 import { directVideoNotice, reviewNotice } from './film-review';
 import {
@@ -1588,15 +1590,13 @@ export function AdaptStudio() {
     if (!originAnalysisId || !originWorkflow || castBusy) return;
     if (!activeDraft) { setActiveStep(3); return; }
     const actionId = ++actionEpochRef.current;
-    const pendingImage = activeDraft.imageModel
-      ? { imageModel: activeDraft.imageModel, imageProviderId: activeDraft.imageProviderId }
-      : production.imageModel ? { imageModel: production.imageModel, imageProviderId: production.imageProviderId } : null;
     setSyncingStage(true);
     setBuildError(null);
     try {
       const outcome = await runScopedDraftAction(
         sessionGuard, { analysisId: originAnalysisId, draft: activeDraft },
-        (_d, _aid, isStillCurrent) => syncPendingImageChoiceToCanvas(pendingImage, originWorkflow, catalog.videoModel, shotNames[locale].voiceover, {
+        (d, _aid, isStillCurrent) => syncPendingImageChoiceToCanvas(
+          pendingDraftImageChoice(d), originWorkflow, catalog.videoModel, shotNames[locale].voiceover, {
           getCanvas: () => api.getCanvas(originWorkflow.projectId, originWorkflow.canvasId),
           listJobs: () => api.listJobs(originWorkflow.projectId),
           saveCanvas: (doc) => api.saveCanvas(originWorkflow.projectId, doc),
@@ -2873,19 +2873,19 @@ export function AdaptStudio() {
       {effectiveStep === 3 && workflow && (() => {
         const stageScope = analysis ? draftScopeKey({ analysisId: analysis.id, runId: workflow.runId ?? draft?.runId }) : null;
         const stageDraft = draftRef.current;
-        const pendingImageChoice = draft?.imageModel ? { imageModel: draft.imageModel, imageProviderId: draft.imageProviderId } : null;
         return (
           <div className="adp-stage">
             <AdaptProductionStage
               key={workflow.projectId} analysisId={analysis?.id} workflow={workflow} liveCast={liveCast}
-              pendingImageChoice={pendingImageChoice}
-              onSettings={(next, source) => applyStageSettingsUpdate({
+              pendingImageChoice={pendingDraftImageChoice(draft)} getImageVersion={() => saveQueueRef.current!.imageVersion(stageScope)}
+              onSettings={(next, source, meta) => applyStageSettingsUpdate({
                 stageScope,
                 liveScope: analysisIdRef.current
                   ? draftScopeKey({ analysisId: analysisIdRef.current, runId: workflowRef.current?.runId ?? draftRef.current?.runId })
                   : null,
-                stageDraft, liveDraft: draftRef.current, next, source,
+                stageDraft, liveDraft: draftRef.current, next, source, meta,
                 currentSaved: (scope) => saveQueueRef.current!.current(scope),
+                currentImageVersion: (scope) => saveQueueRef.current!.imageVersion(scope),
                 enqueueBackground: (d) => saveQueueRef.current!.enqueueDraftSave(d, { immediate: true, background: true }),
                 setPreferences, updateWorkflow: setWorkflow,
                 mutateDraft: (updater) => mutateDraft(updater, { immediate: true }),

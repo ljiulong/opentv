@@ -5,7 +5,7 @@ import { api } from '../../api/client';
 import {
   hasPendingImageModelChange, pendingImageSyncKey, resolveDisplayedStageSettings,
   syncPendingImageChoiceToCanvas, type ImageModelChoice,
-} from './cast-portraits';
+} from './stage-settings-sync';
 
 interface UsePendingStageImageSyncParams {
   canvas: CanvasDocument | null;
@@ -57,7 +57,7 @@ export function usePendingStageImageSync({
         saveCanvas: (doc) => api.saveCanvas(workflow.projectId, doc),
         isStillCurrent,
       });
-      if (!isStillCurrent() || res.status === 'stale') return;
+      if (!isStillCurrent() || res.status === 'stale' || res.status === 'skipped') return;
       if (res.status === 'busy') {
         if (attemptedKeyRef.current === key) attemptedKeyRef.current = null;
         onBusyDetected();

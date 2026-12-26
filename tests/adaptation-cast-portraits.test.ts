@@ -5,12 +5,16 @@ import type { CanvasDocument, ModelDescriptor } from '../shared/types.ts';
 import { readProduction } from '../shared/adapt-production.ts';
 import { ApiError } from '../web/src/api/job-poll.ts';
 import {
-  abortPortraitQueue, applyStageSettingsUpdate, createDraftSaveQueue, draftScopeKey,
-  mergeStageSettingsToWorkflow, modelRecastTargets, pendingImageSyncKey, portraitError,
-  reconcileStageSettings, resolveDisplayedStageSettings, resolveSessionPreferences,
-  runPortraitQueue, runScopedDraftAction, shouldEnableModelRecast, syncDraftAfterBuild,
-  syncPendingImageChoiceToCanvas, type PortraitQueueScope,
+  abortPortraitQueue, createDraftSaveQueue, draftScopeKey, modelRecastTargets,
+  portraitError, runPortraitQueue, runScopedDraftAction, shouldEnableModelRecast,
+  type PortraitQueueScope,
 } from '../web/src/components/remake/cast-portraits.ts';
+import {
+  applyStageSettingsUpdate, mergeStageSettingsToWorkflow, pendingDraftImageChoice,
+  pendingImageSyncKey, reconcileStageSettings, resolveDisplayedStageSettings,
+  resolveSessionPreferences, saveStageProductionSettings, syncDraftAfterBuild,
+  syncPendingImageChoiceToCanvas,
+} from '../web/src/components/remake/stage-settings-sync.ts';
 
 const makeScope = (): PortraitQueueScope => ({ current: null });
 
@@ -751,4 +755,292 @@ test('pending casting image model survives Step 3 init during production and app
     resolveDisplayedStageSettings({ canvasSettings: canvasActual, hasCanvas: true, pending: newerChoice, syncKey: newerKey, failedKey: key }).imageModel,
     'img-c',
   );
+});
+
+const STAGE_VIDEO_MODEL: ModelDescriptor = {
+  id: 'opendesign:wan-2.7', providerId: 'opendesign-account', displayName: 'Wan', modality: 'video',
+  supportsAudioOutput: true, supportedModes: ['image-to-video'], capabilities: { durations: [5] },
+} as ModelDescriptor;
+
+function makeStageCanvas(opts: {
+  id?: string;
+  imageProviderId?: string;
+  imageModel?: string;
+  burnSubtitles?: boolean;
+  imgStatus?: 'running' | 'idle';
+  includeCharNode?: boolean;
+}): CanvasDocument {
+  const imageProviderId = opts.imageProviderId ?? 'prov-old';
+  const imageModel = opts.imageModel ?? 'img-old';
+  const burnSubtitles = opts.burnSubtitles ?? true;
+  const imgStatus = opts.imgStatus ?? 'idle';
+  return {
+    id: opts.id ?? 'cv1',
+    name: 'Canvas',
+    nodes: [
+      {
+        id: 'adapt-script', type: 'script', position: { x: 0, y: 0 },
+        data: {
+          label: 'script', nodeType: 'script', status: 'completed',
+          scriptShots: [{
+            id: 'shot-1', index: 1, title: 'S1', scene: '天台', camera: '中景', characters: ['甲'],
+            visualPrompt: 'p', motionPrompt: 'm', dialogue: '', durationSec: 5,
+            imageNodeId: 'adapt-shot-1-img', videoNodeId: 'adapt-shot-1-vid',
+          }],
+        },
+      },
+      ...(opts.includeCharNode ? [{
+        id: 'adapt-char-1', type: 'image', position: { x: 0, y: 0 },
+        data: {
+          label: 'c1', nodeType: 'image', status: 'completed', providerId: imageProviderId, model: imageModel,
+          outputAssets: [{ id: 'a1', kind: 'image', name: 'c1.png', relativePath: 'c1.png', createdAt: '2026-01-01T00:00:00.000Z' }],
+        },
+      }] : []),
+      {
+        id: 'adapt-shot-1-img', type: 'image', position: { x: 0, y: 0 },
+        data: { label: 's1', nodeType: 'image', status: imgStatus, providerId: imageProviderId, model: imageModel },
+      },
+      {
+        id: 'adapt-shot-1-vid', type: 'video', position: { x: 0, y: 0 },
+        data: { label: 'v1', nodeType: 'video', status: 'idle', model: STAGE_VIDEO_MODEL.id, mode: 'image-to-video' },
+      },
+      {
+        id: 'adapt-editor', type: 'editor', position: { x: 0, y: 0 },
+        data: {
+          label: 'ed', nodeType: 'editor', status: 'idle',
+          adaptProduction: {
+            imageProviderId, imageModel, videoModel: STAGE_VIDEO_MODEL.id,
+            audioModel: 'opendesign:byteplus-tts-2', audioSyncMode: 'native', burnSubtitles,
+          },
+        },
+      },
+    ],
+    edges: [{ id: 'e1', source: 'adapt-shot-1-img', target: 'adapt-shot-1-vid' }],
+  } as unknown as CanvasDocument;
+}
+
+function makeStageWorkflow(draft: AdaptDraft, extra?: Partial<AdaptWorkflowResult>): AdaptWorkflowResult {
+  return {
+    projectId: 'p1', canvasId: 'cv1', workspacePath: '/p1', storyboardPath: '/s1', runId: draft.runId ?? 'r1',
+    adaptedTitle: draft.adaptedTitle, logline: draft.logline, modelUsed: 'm', nodeCount: 4, edgeCount: 1, lockedCastCount: 0,
+    imageProviderId: 'prov-old', imageModel: 'img-old', videoModel: STAGE_VIDEO_MODEL.id, audioModel: 'opendesign:byteplus-tts-2',
+    audioSyncMode: 'native', burnSubtitles: true, characters: draft.characters, scenes: draft.scenes, shots: draft.shots, agentBrief: '',
+    ...extra,
+  };
+}
+
+test('opening an older run without explicit draft.imageModel preserves saved canvas model and unfinished image nodes', async () => {
+  const savedCanvas = makeStageCanvas({ id: 'cv-old', imageProviderId: 'prov-canvas', imageModel: 'img-canvas' });
+  const olderDraft = makeDraft('a1', 'r-older');
+  const origWf = makeStageWorkflow(olderDraft, {
+    projectId: 'p-old', canvasId: 'cv-old', imageProviderId: 'prov-orig', imageModel: 'img-orig',
+  });
+
+  let prefs = resolveSessionPreferences(olderDraft, origWf)!;
+  assert.equal(prefs.imageProviderId, 'prov-orig');
+  assert.equal(prefs.imageModel, 'img-orig');
+
+  const pending = pendingDraftImageChoice(olderDraft);
+  assert.equal(pending, null);
+
+  let getCanvasCalls = 0;
+  let saveCanvasCalls = 0;
+  const syncRes = await syncPendingImageChoiceToCanvas(pending, origWf, [STAGE_VIDEO_MODEL], '配音', {
+    getCanvas: async () => { getCanvasCalls += 1; return savedCanvas; },
+    listJobs: async () => [],
+    saveCanvas: async (doc) => { saveCanvasCalls += 1; return doc; },
+  });
+  assert.equal(syncRes.status, 'skipped');
+  assert.equal(getCanvasCalls, 0);
+  assert.equal(saveCanvasCalls, 0);
+  assert.equal(readProduction(savedCanvas.nodes).imageProviderId, 'prov-canvas');
+  assert.equal(readProduction(savedCanvas.nodes).imageModel, 'img-canvas');
+  const unfinishedImg = savedCanvas.nodes.find((n) => n.id === 'adapt-shot-1-img')!;
+  assert.equal(unfinishedImg.data.providerId, 'prov-canvas');
+  assert.equal(unfinishedImg.data.model, 'img-canvas');
+
+  let liveWf: AdaptWorkflowResult | null = origWf;
+  let mutated = false;
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r-older', liveScope: 'a1::r-older', stageDraft: olderDraft, liveDraft: olderDraft,
+    next: readProduction(savedCanvas.nodes), source: 'init',
+    currentSaved: () => olderDraft,
+    enqueueBackground: () => { throw new Error('unexpected background save'); },
+    setPreferences: (p) => { prefs = p; },
+    updateWorkflow: (u) => { liveWf = u(liveWf); },
+    mutateDraft: () => { mutated = true; },
+  });
+  assert.equal(prefs.imageProviderId, 'prov-canvas');
+  assert.equal(prefs.imageModel, 'img-canvas');
+  assert.equal(mutated, false);
+});
+
+test('delayed Step 3 settings saves cannot overwrite a newer casting image choice in foreground or background', async () => {
+  const savedDrafts: AdaptDraft[] = [];
+  const queue = createDraftSaveQueue<AdaptDraft>({
+    debounceMs: 10,
+    save: async (_aid, d) => { savedDrafts.push(d); return d; },
+  });
+  const stageDraft = makeDraft('a1', 'r1', { imageProviderId: 'prov-old', imageModel: 'img-old' });
+  queue.adopt(stageDraft);
+  const wf = makeStageWorkflow(stageDraft, { canvasId: 'cv-s3', burnSubtitles: false });
+
+  // (a) Subtitle-only save in Step 3 -> return to casting -> pick newer model -> delayed response finishes (foreground).
+  const displayed = readProduction(makeStageCanvas({ id: 'cv-s3', burnSubtitles: false }).nodes);
+  const subtitleSaveGate = Promise.withResolvers<CanvasDocument>();
+  const subtitleSavePromise = saveStageProductionSettings({
+    next: { ...displayed, burnSubtitles: true }, displayed, workflow: wf,
+    videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+    getImageVersion: () => queue.imageVersion('a1::r1'),
+    getCanvas: async () => makeStageCanvas({ id: 'cv-s3', burnSubtitles: false }),
+    saveCanvas: () => subtitleSaveGate.promise,
+  });
+  let liveDraft: AdaptDraft = { ...stageDraft, imageProviderId: 'prov-new', imageModel: 'img-new' };
+  queue.enqueueDraftSave(liveDraft);
+  assert.equal(queue.imageVersion('a1::r1'), 1);
+
+  subtitleSaveGate.resolve(makeStageCanvas({ id: 'cv-s3', burnSubtitles: true }));
+  const subtitleRes = await subtitleSavePromise;
+  assert.ok(subtitleRes);
+  assert.equal(subtitleRes.meta.imageChanged, false);
+  assert.equal(subtitleRes.meta.imageVersion, 0);
+
+  let prefs: AdaptProductionConfig = { ...displayed, imageProviderId: 'prov-new', imageModel: 'img-new' };
+  let liveWf: AdaptWorkflowResult | null = wf;
+  let draftMutated = false;
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft, liveDraft,
+    next: subtitleRes.applied, source: 'user', meta: subtitleRes.meta,
+    currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+    enqueueBackground: () => { throw new Error('unexpected background save'); },
+    setPreferences: (p) => { prefs = p; }, updateWorkflow: (u) => { liveWf = u(liveWf); },
+    mutateDraft: () => { draftMutated = true; },
+  });
+  assert.equal(prefs.imageProviderId, 'prov-new');
+  assert.equal(prefs.imageModel, 'img-new');
+  assert.equal(prefs.burnSubtitles, true);
+  assert.equal(liveWf?.imageProviderId, 'prov-new');
+  assert.equal(liveWf?.imageModel, 'img-new');
+  assert.equal(liveWf?.burnSubtitles, true);
+  assert.equal(draftMutated, false);
+  assert.equal(queue.current('a1::r1')?.imageModel, 'img-new');
+
+  // (b) Same delayed subtitle-only response arriving after switching to another run (background).
+  queue.adopt(makeDraft('a1', 'r2', { imageProviderId: 'prov-r2', imageModel: 'img-r2' }));
+  let bgEnqueued = 0;
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r2', stageDraft, liveDraft: queue.current('a1::r2'),
+    next: subtitleRes.applied, source: 'user', meta: subtitleRes.meta,
+    currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+    enqueueBackground: (d) => { bgEnqueued += 1; queue.enqueueDraftSave(d, { immediate: true, background: true }); },
+    setPreferences: () => { throw new Error('unexpected foreground prefs'); },
+    updateWorkflow: () => { throw new Error('unexpected foreground workflow'); },
+    mutateDraft: () => { throw new Error('unexpected foreground draft'); },
+  });
+  assert.equal(bgEnqueued, 0);
+  assert.equal(queue.current('a1::r1')?.imageProviderId, 'prov-new');
+  assert.equal(queue.current('a1::r1')?.imageModel, 'img-new');
+
+  // (c) Subtitle-only save racing with a newer canvas image model during getCanvas keeps canvas's newer image model.
+  let racingSaveCalls = 0;
+  const racingSubRes = await saveStageProductionSettings({
+    next: { ...displayed, burnSubtitles: true }, displayed, workflow: wf,
+    videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+    getImageVersion: () => queue.imageVersion('a1::r1'),
+    getCanvas: async () => makeStageCanvas({ id: 'cv-s3', imageProviderId: 'prov-new', imageModel: 'img-new', burnSubtitles: false }),
+    saveCanvas: async (doc) => { racingSaveCalls += 1; return doc; },
+  });
+  assert.ok(racingSubRes);
+  assert.equal(racingSaveCalls, 1);
+  assert.equal(readProduction(racingSubRes.saved.nodes).imageProviderId, 'prov-new');
+  assert.equal(readProduction(racingSubRes.saved.nodes).imageModel, 'img-new');
+  assert.equal(readProduction(racingSubRes.saved.nodes).burnSubtitles, true);
+
+  // (d) Delayed Step 3 image-model change superseded by a newer casting choice aborts before saveCanvas
+  //     and is rejected in both foreground and background if saveCanvas was already in flight.
+  queue.adopt(liveDraft);
+  const getGate = Promise.withResolvers<CanvasDocument>();
+  let abortedSaveCalls = 0;
+  const abortedStep3 = saveStageProductionSettings({
+    next: { ...displayed, imageProviderId: 'prov-step3', imageModel: 'img-step3' },
+    displayed: { ...displayed, imageProviderId: 'prov-new', imageModel: 'img-new' },
+    workflow: wf, videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+    getImageVersion: () => queue.imageVersion('a1::r1'),
+    getCanvas: () => getGate.promise,
+    saveCanvas: async (doc) => { abortedSaveCalls += 1; return doc; },
+  });
+  liveDraft = { ...liveDraft, imageProviderId: 'prov-cast', imageModel: 'img-cast' };
+  queue.enqueueDraftSave(liveDraft);
+  getGate.resolve(makeStageCanvas({ id: 'cv-s3', imageProviderId: 'prov-new', imageModel: 'img-new' }));
+  assert.equal(await abortedStep3, null);
+  assert.equal(abortedSaveCalls, 0);
+
+  const inFlightImgGate = Promise.withResolvers<CanvasDocument>();
+  const inFlightStep3 = saveStageProductionSettings({
+    next: { ...displayed, imageProviderId: 'prov-step3', imageModel: 'img-step3' },
+    displayed: { ...displayed, imageProviderId: 'prov-cast', imageModel: 'img-cast' },
+    workflow: wf, videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+    getImageVersion: () => queue.imageVersion('a1::r1'),
+    getCanvas: async () => makeStageCanvas({ id: 'cv-s3', imageProviderId: 'prov-cast', imageModel: 'img-cast' }),
+    saveCanvas: () => inFlightImgGate.promise,
+  });
+  await Promise.resolve();
+  liveDraft = { ...liveDraft, imageProviderId: 'prov-cast-2', imageModel: 'img-cast-2' };
+  queue.enqueueDraftSave(liveDraft);
+  inFlightImgGate.resolve(makeStageCanvas({ id: 'cv-s3', imageProviderId: 'prov-step3', imageModel: 'img-step3' }));
+  const lateImgRes = await inFlightStep3;
+  assert.ok(lateImgRes);
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r1', stageDraft, liveDraft,
+    next: lateImgRes.applied, source: 'user', meta: lateImgRes.meta,
+    currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+    enqueueBackground: () => { throw new Error('unexpected background save'); },
+    setPreferences: (p) => { prefs = p; }, updateWorkflow: (u) => { liveWf = u(liveWf); },
+    mutateDraft: () => { draftMutated = true; },
+  });
+  assert.equal(prefs.imageModel, 'img-cast-2');
+  assert.equal(liveWf?.imageModel, 'img-cast-2');
+  assert.equal(draftMutated, false);
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r2', stageDraft, liveDraft: makeDraft('a1', 'r2'),
+    next: lateImgRes.applied, source: 'user', meta: lateImgRes.meta,
+    currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+    enqueueBackground: () => { bgEnqueued += 1; },
+    setPreferences: () => { throw new Error('unexpected foreground prefs'); },
+    updateWorkflow: () => { throw new Error('unexpected foreground workflow'); },
+    mutateDraft: () => { throw new Error('unexpected foreground draft'); },
+  });
+  assert.equal(bgEnqueued, 0);
+  assert.equal(queue.current('a1::r1')?.imageModel, 'img-cast-2');
+
+  // (e) Unsuperseded Step 3 image-model change still persists in the background when switching runs.
+  const legitGate = Promise.withResolvers<CanvasDocument>();
+  const legitStep3 = saveStageProductionSettings({
+    next: { ...displayed, imageProviderId: 'prov-final', imageModel: 'img-final' },
+    displayed: { ...displayed, imageProviderId: 'prov-cast-2', imageModel: 'img-cast-2' },
+    workflow: wf, videoModels: [STAGE_VIDEO_MODEL], voiceoverLabel: '配音',
+    getImageVersion: () => queue.imageVersion('a1::r1'),
+    getCanvas: async () => makeStageCanvas({ id: 'cv-s3', imageProviderId: 'prov-cast-2', imageModel: 'img-cast-2' }),
+    saveCanvas: () => legitGate.promise,
+  });
+  await Promise.resolve();
+  queue.adopt(makeDraft('a1', 'r2', { imageProviderId: 'prov-r2', imageModel: 'img-r2' }));
+  legitGate.resolve(makeStageCanvas({ id: 'cv-s3', imageProviderId: 'prov-final', imageModel: 'img-final' }));
+  const legitRes = await legitStep3;
+  assert.ok(legitRes);
+  applyStageSettingsUpdate({
+    stageScope: 'a1::r1', liveScope: 'a1::r2', stageDraft, liveDraft: queue.current('a1::r2'),
+    next: legitRes.applied, source: 'user', meta: legitRes.meta,
+    currentSaved: (scope) => queue.current(scope), currentImageVersion: (scope) => queue.imageVersion(scope),
+    enqueueBackground: (d) => { bgEnqueued += 1; queue.enqueueDraftSave(d, { immediate: true, background: true }); },
+    setPreferences: () => { throw new Error('unexpected foreground prefs'); },
+    updateWorkflow: () => { throw new Error('unexpected foreground workflow'); },
+    mutateDraft: () => { throw new Error('unexpected foreground draft'); },
+  });
+  assert.equal(bgEnqueued, 1);
+  assert.equal(queue.current('a1::r1')?.imageProviderId, 'prov-final');
+  assert.equal(queue.current('a1::r1')?.imageModel, 'img-final');
+  await queue.flushDraftSave({ scope: 'a1::r1' });
+  assert.equal(savedDrafts.at(-1)?.imageModel, 'img-final');
+  queue.dispose();
 });
