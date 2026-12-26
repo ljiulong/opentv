@@ -3717,6 +3717,7 @@ ${choiceHint}
             }
           } catch (err) {
             ok = false;
+            if (err instanceof CanvasRevisionConflictError && err.turnLocked) stopAfterConflict = true;
             toolResult = {
               error: diagnosticMessage(err, true),
               ...(err instanceof NodeValidationError ? { code: 'node_validation_error', reason: err.code } : {}),
@@ -4681,7 +4682,7 @@ ${choiceHint}
     }
     const guard = new TurnGuard({
       projectId, canvasId: canvas.id, revision: canvas.revision!,
-      structuralRevision: computeStructuralCanvasRevision(canvas),
+      structuralRevision: computeStructuralCanvasRevision(canvas), nonTransientRevision: computeStructuralCanvasRevision(canvas, { ignoreLayout: false }),
       mode: effectiveMode,
       executionScope: input.explicitSettings?.executionScope, selectedNodeIds: selected, requiredProviderIds,
       initialNodeIds: canvas.nodes.map(n => n.id),

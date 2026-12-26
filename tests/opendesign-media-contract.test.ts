@@ -20,7 +20,8 @@ import {
   normalizeOpenDesignRow,
   OpenDesignMediaError,
 } from '../server/providers/opendesign.ts';
-import { detectBufferMimeType, knownMimeTypeFromPath } from '../server/providers/media-mime.ts';
+import { detectBufferMimeType, knownMimeTypeFromPath, sniffBufferMimeType } from '../server/providers/media-mime.ts';
+import { isTechnicalTransportDetail } from '../shared/media-limit.ts';
 import {
   WorkflowExecutor,
   type ProviderGatewayLike,
@@ -780,5 +781,9 @@ describe('OpenDesign AMR media model contracts & wire parameter mapping', () => 
     assert.equal(detectBufferMimeType(Buffer.from('OggS\x00\x00\x00\x00\x00\x00\x00\x00', 'latin1'), 'video'), 'video/ogg');
     assert.equal(detectBufferMimeType(Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]), Buffer.from('matroska')]), 'video'), 'video/x-matroska');
     assert.equal(detectBufferMimeType(Buffer.from('\x00\x00\x00\x18ftypisom\x00\x00\x00\x00', 'latin1'), 'video'), 'video/mp4');
+    assert.equal(sniffBufferMimeType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]), 'image'), 'image/png');
+    assert.equal(sniffBufferMimeType(Buffer.from([0xff, 0xf1, 0x50, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]), 'audio'), 'audio/aac');
+    assert.equal(sniffBufferMimeType(Buffer.from('plain text payload'), 'image'), undefined);
+    assert.equal(isTechnicalTransportDetail('\n'.repeat(20_000)), false);
   });
 });

@@ -11,7 +11,7 @@ import type {
   AgentToolEvent,
 } from './agent-types.ts';
 import type { AgentMessage, LocalAgentInfo } from './types.ts';
-import { CANVAS_REVISION_CONFLICT_RE, mediaLimitMessage, requiredCreditsLabel } from './media-limit.ts';
+import { CANVAS_REVISION_CONFLICT_RE, mediaLimitMessage, requiredCreditsLabel, TURN_LOCKED_CONFLICT_RE } from './media-limit.ts';
 import { isOpenDesignVideoDownloadError, videoDownloadAuthExpiredMessage, videoDownloadFailureMessage } from './video-download-error.ts';
 export {
   isSessionSnapshotStale,
@@ -1451,9 +1451,8 @@ function humanizeRawAgentError(raw: string, isZh: boolean): string | undefined {
   if (trimmed === mediaLimitMessage('insufficient_balance', false) ||
       /\binsufficient_balance\b|\bHTTP\s*402\b/i.test(trimmed) || requiredCreditsLabel.test(trimmed))
     return mediaLimitMessage('insufficient_balance', isZh);
-  if (CANVAS_REVISION_CONFLICT_RE.test(trimmed)) {
-    return mediaLimitMessage('CANVAS_REVISION_CONFLICT', isZh);
-  }
+  if (TURN_LOCKED_CONFLICT_RE.test(trimmed)) return mediaLimitMessage('CANVAS_REVISION_CONFLICT_LOCKED', isZh);
+  if (CANVAS_REVISION_CONFLICT_RE.test(trimmed)) return mediaLimitMessage('CANVAS_REVISION_CONFLICT', isZh);
   if (/\brequest_state_unknown\b|\bHTTP\s*409\b/i.test(trimmed)) {
     return isZh
       ? '云端任务状态确认中，请稍候或核对后再试，避免重复扣费。'

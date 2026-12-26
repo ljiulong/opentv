@@ -1,0 +1,6 @@
+{
+  "locked": {
+    "zh": "画布刚才在外部发生了变化，本轮写入已停止。请发送一条新消息继续。",
+    "en": "The canvas changed outside this turn, so writes for this turn are closed. Send a new message to continue."
+  }
+}

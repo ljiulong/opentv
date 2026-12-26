@@ -1,5 +1,6 @@
 import h3Copy from './local-h3-copy.json' with { type: 'json' };
 import dshTextErrors from './dsh-text-errors.json' with { type: 'json' };
+import canvasConflictCopy from './canvas-conflict-copy.json' with { type: 'json' };
 
 export type MediaLimit = 'video_concurrency_limit_exceeded' | 'tier_limit_exceeded' | 'rate_limited';
 
@@ -20,9 +21,12 @@ export function mediaLimitMessage(code: string | undefined, zh: boolean) {
     case 'CANVAS_REVISION_CONFLICT':
       return zh ? '画布刚才有新变化，本次操作未生效。已为你更新到最新画布，请再试一次。'
         : 'The canvas just changed, so this action was not applied. Updated to the latest canvas — please try again.';
+    case 'CANVAS_REVISION_CONFLICT_LOCKED':
+      return zh ? canvasConflictCopy.locked.zh : canvasConflictCopy.locked.en;
   }
 }
 
+export const TURN_LOCKED_CONFLICT_RE = /writes are closed for this turn/i;
 export const CANVAS_REVISION_CONFLICT_RE = /\b(?:CANVAS_REVISION_CONFLICT|Canvas revision conflict)\b/i;
 
 // Raw Envoy / gateway proxy diagnostics must never reach the UI verbatim.
@@ -32,7 +36,7 @@ export const UPSTREAM_PROXY_RESET_RE =
 export function isTechnicalTransportDetail(text: string | undefined): boolean {
   return Boolean(text) && (
     UPSTREAM_PROXY_RESET_RE.test(text!) ||
-    /\b(?:ECONN\w+|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR_\w+)\b|https?:\/\/|^\s*at\s+/m.test(text!)
+    /\b(?:ECONN\w+|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR_\w+)\b|https?:\/\/|^[ \t]*at[ \t]+/m.test(text!)
   );
 }
 
@@ -55,6 +59,9 @@ export function sanitizeUserErrorMessage(message: string | undefined, zh: boolea
     for (const copy of Object.values(dshTextErrors)) {
       if (message === copy['en-US']) return copy['zh-CN'];
     }
+  }
+  if (TURN_LOCKED_CONFLICT_RE.test(message)) {
+    return mediaLimitMessage('CANVAS_REVISION_CONFLICT_LOCKED', zh);
   }
   if (CANVAS_REVISION_CONFLICT_RE.test(message)) {
     return mediaLimitMessage('CANVAS_REVISION_CONFLICT', zh);

@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { createPiExtraTools } from '../server/agents/pi-tools.ts';
 import { computeStructuralCanvasRevision, TurnGuard } from '../server/agents/turn-guard.ts';
 import { diagnosticMessage, toolFailure } from '../server/mcp/tool-failure.ts';
+import { callOpenTvMcpTool } from '../server/mcp/tools.ts';
 import { CanvasRevisionConflictError, ProjectStore } from '../server/projects/store.ts';
 import { WorkflowExecutor, type ProviderGatewayLike } from '../server/workflows/executor.ts';
 import { formatAgentToolSummary, formatConsumerAgentError } from '../shared/agent-utils.ts';
@@ -143,34 +144,62 @@ test('sanitizeUserErrorMessage replaces raw Canvas revision conflict SHA copy wi
   assert.ok(timelineEn && !/[0-9a-f]{16,}/i.test(timelineEn) && !timelineEn.includes('57f5d3'));
   assert.ok(!/[0-9a-f]{16,}/i.test(consumerZh.summary) && !consumerZh.summary.includes('Canvas revision conflict'));
   assert.equal(formatAgentToolSummary({ tool: 'opentv_update_canvas_node', summary: 'Plain error' }, true), 'Plain error');
+
+  const lockedRaw = new CanvasRevisionConflictError('57f5d3'.padEnd(64, '0'), '998877'.padEnd(64, '0'), { turnLocked: true }).message;
+  const lockedZh = formatAgentToolSummary({ tool: 'opentv_update_node', summary: lockedRaw }, true)!;
+  const lockedEn = formatAgentToolSummary({ tool: 'opentv_update_node', summary: lockedRaw }, false)!;
+  assert.match(lockedZh, /新消息/);
+  assert.doesNotMatch(lockedZh, /已为你更新到最新画布/);
+  assert.match(lockedEn, /Send a new message/i);
+  assert.doesNotMatch(lockedEn, /Updated to the latest canvas/i);
+  assert.match(sanitizeUserErrorMessage(lockedRaw, false) ?? '', /Send a new message/i);
 });
 
-test('TurnGuard tolerates layout-only drift, serializes concurrent graph edits, and locks turn on asset/prompt edits', async t => {
+test('TurnGuard preserves dragged layout on same-node MCP updates, serializes concurrent edits, and locks on real conflicts', async t => {
   const { ids, store } = await setupTwoShotCanvas(t);
+  await store.updateNode(...ids, 'shot-1', { position: { x: 440, y: 100 } });
   const initial = await store.getCanvas(...ids);
-  const guard = new TurnGuard(
+  const makeGuard = (canvas: typeof initial) => new TurnGuard(
     {
-      projectId: ids[0], canvasId: ids[1], revision: initial.revision!,
-      structuralRevision: computeStructuralCanvasRevision(initial),
+      projectId: ids[0], canvasId: ids[1], revision: canvas.revision!,
+      structuralRevision: computeStructuralCanvasRevision(canvas),
+      nonTransientRevision: computeStructuralCanvasRevision(canvas, { ignoreLayout: false }),
       mode: 'auto', selectedNodeIds: [], initialNodeIds: ['shot-1', 'shot-2'], requiredProviderIds: {},
     },
     'update shot',
   );
 
-  // Moving/resizing a node changes canvas.revision, not graph structure or outputs.
-  const moved = await store.updateNode(...ids, 'shot-2', {
-    position: { x: 420, y: 260 }, width: 360, height: 220, data: { status: 'completed' },
-  });
-  assert.notEqual(moved.canvas.revision, initial.revision);
+  // Same-node drag: MCP update carrying a stale position must NOT move shot-1 back to (440, 100).
+  const stalePosGuard = makeGuard(initial);
+  const dragged = await store.updateNode(...ids, 'shot-1', { position: { x: 420, y: 260 } });
+  const fakeProviders = {
+    getAccountStatus: async () => ({ signedIn: false }),
+    listModels: async () => [],
+  } as unknown as Parameters<typeof callOpenTvMcpTool>[2]['providers'];
+  const stalePosRes = await callOpenTvMcpTool(
+    'opentv_update_node',
+    { projectId: ids[0], canvasId: ids[1], nodeId: 'shot-1', expectedRevision: initial.revision, position: { x: 440, y: 100 }, prompt: 'stale pos' },
+    { projectStore: store, providers: fakeProviders, executor: {} as never, templateStore: {} as never, turn: stalePosGuard },
+  );
+  assert.equal(stalePosRes.isError, true);
+  assert.equal(stalePosGuard.revisionConflict, true);
+  const afterRejected = (await store.getCanvas(...ids)).nodes.find((n) => n.id === 'shot-1')!;
+  assert.deepEqual(afterRejected.position, { x: 420, y: 260 });
+  assert.equal(afterRejected.data.prompt, 'shot 1');
 
-  const updated = await guard.invoke(store, 'update_node', { nodeId: 'shot-1', expectedRevision: initial.revision }, async () => {
-    const res = await store.updateNode(
-      ...ids, 'shot-1', { data: { prompt: 'updated after drag' } }, { expectedRevision: guard.binding.revision },
-    );
-    return { node: res.node, canvasRevision: res.canvas.revision, canvas: res.canvas };
-  });
-  assert.equal(updated.node.data.prompt, 'updated after drag');
-  assert.deepEqual((await store.getCanvas(...ids)).nodes.find((n) => n.id === 'shot-2')?.position, { x: 420, y: 260 });
+  // Same-node data-only MCP update after drag succeeds and preserves the dragged position (420, 260).
+  const guard = makeGuard(initial);
+  const dataOnlyRes = await callOpenTvMcpTool(
+    'opentv_update_node',
+    { projectId: ids[0], canvasId: ids[1], nodeId: 'shot-1', expectedRevision: initial.revision, prompt: 'updated after drag' },
+    { projectStore: store, providers: fakeProviders, executor: {} as never, templateStore: {} as never, turn: guard },
+  );
+  assert.notEqual(dataOnlyRes.isError, true);
+  const afterDataOnly = (await store.getCanvas(...ids)).nodes.find((n) => n.id === 'shot-1')!;
+  assert.equal(afterDataOnly.data.prompt, 'updated after drag');
+  assert.deepEqual(afterDataOnly.position, { x: 420, y: 260 });
+  assert.notEqual(dragged.canvas.revision, initial.revision);
+
   // After a structural commit clears transient drift aliases, a sequential stale pre-drift revision is rejected.
   await assert.rejects(
     guard.invoke(store, 'delete_node', { nodeId: 'shot-2', expectedRevision: initial.revision }, async () => ({ ok: true })),
@@ -197,7 +226,21 @@ test('TurnGuard tolerates layout-only drift, serializes concurrent graph edits, 
     CanvasRevisionConflictError,
   );
 
-  // Manual take/output switch must NOT be treated as benign drift; it locks the turn without a retry-loop hint.
+  // Store-layer layout-only drag mid-write must NOT lock the turn, whereas a structural edit mid-write MUST lock it.
+  let layoutRaceErr: unknown;
+  try {
+    await guard.invoke(store, 'update_node', { nodeId: 'shot-1' }, async () => {
+      await store.updateNode(...ids, 'shot-2', { position: { x: 520, y: 180 } });
+      await store.updateNode(...ids, 'shot-1', { data: { label: 'S1b' } }, { expectedRevision: guard.binding.revision });
+      return {};
+    });
+  } catch (err) {
+    layoutRaceErr = err;
+  }
+  assert.ok(layoutRaceErr instanceof CanvasRevisionConflictError && !layoutRaceErr.turnLocked);
+  assert.equal(guard.revisionConflict, false);
+
+  // Manual take/output switch must lock the turn without a retry-loop hint.
   await store.updateNode(...ids, 'shot-2', { data: { activeTakeIndex: 1 } });
   let caught: unknown;
   try {
@@ -213,20 +256,12 @@ test('TurnGuard tolerates layout-only drift, serializes concurrent graph edits, 
   const text = failed.content.map((p) => p.text).join('\n');
   assert.match(text, /CANVAS_REVISION_CONFLICT/);
   assert.doesNotMatch(text, /opentv_get_canvas|Re-read the canvas before writing/);
-  const unbound = toolFailure(new CanvasRevisionConflictError(initial.revision!, moved.canvas.revision!), 'conflict', {});
+  const unbound = toolFailure(new CanvasRevisionConflictError(initial.revision!, dragged.canvas.revision!), 'conflict', {});
   assert.match(unbound.content.map((p) => p.text).join('\n'), /opentv_get_canvas/);
 
-  // Store-layer race conflict inside run() also locks a fresh guard.
-  const raceCanvas = await store.getCanvas(...ids);
-  const raceGuard = new TurnGuard(
-    {
-      projectId: ids[0], canvasId: ids[1], revision: raceCanvas.revision!,
-      structuralRevision: computeStructuralCanvasRevision(raceCanvas),
-      mode: 'auto', selectedNodeIds: [], initialNodeIds: ['shot-1', 'shot-2'], requiredProviderIds: {},
-    },
-    'race check',
-  );
-  let raceErr: unknown;
+  // Store-layer structural race inside run() locks a fresh guard.
+  const raceGuard = makeGuard(await store.getCanvas(...ids));
+  let structRaceErr: unknown;
   try {
     await raceGuard.invoke(store, 'update_node', { nodeId: 'shot-1' }, async () => {
       await store.updateNode(...ids, 'shot-2', { data: { prompt: 'concurrent outside edit' } });
@@ -234,9 +269,9 @@ test('TurnGuard tolerates layout-only drift, serializes concurrent graph edits, 
       return {};
     });
   } catch (err) {
-    raceErr = err;
+    structRaceErr = err;
   }
-  assert.ok(raceErr instanceof CanvasRevisionConflictError && raceErr.turnLocked);
+  assert.ok(structRaceErr instanceof CanvasRevisionConflictError && structRaceErr.turnLocked);
   assert.equal(raceGuard.revisionConflict, true);
 
   const [updateCanvasTool] = await createPiExtraTools({

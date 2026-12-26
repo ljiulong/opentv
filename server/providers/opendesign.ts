@@ -84,7 +84,7 @@ import {
   parseUpstreamAvailability,
 } from './link.ts';
 import { type ChatMessage } from './atlascloud.ts';
-import { detectBufferMimeType, knownMimeTypeFromPath } from './media-mime.ts';
+import { detectBufferMimeType, knownMimeTypeFromPath, sniffBufferMimeType } from './media-mime.ts';
 import {
   buildOpenDesignVideoQueueKey,
   getOpenDesignVideoQueue,
@@ -2445,10 +2445,10 @@ async function uploadOpenDesignReference(
       if (!fetched.ok) throw new Error(`Failed to fetch reference ${mediaKind} (${fetched.status})`);
       bytes = Buffer.from(await fetched.arrayBuffer());
       const ct = fetched.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-      mimeType = (ct && !/^(?:application|binary)\/octet-stream$/.test(ct) ? ct : '') || detectBufferMimeType(bytes, mediaKind);
+      mimeType = sniffBufferMimeType(bytes, mediaKind) || (ct && !/^(?:application|binary)\/octet-stream$/.test(ct) ? ct : '') || detectBufferMimeType(bytes, mediaKind);
     } else {
       bytes = await readFile(input);
-      mimeType = knownMimeTypeFromPath(input) || detectBufferMimeType(bytes, mediaKind);
+      mimeType = sniffBufferMimeType(bytes, mediaKind) || knownMimeTypeFromPath(input) || detectBufferMimeType(bytes, mediaKind);
     }
     const label = typeof input === 'string' && !/^(?:https?:|data:)/i.test(input) ? path.basename(input) : slot;
     await validateProviderMediaInput(bytes, mediaKind, { signal, label });

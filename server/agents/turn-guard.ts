@@ -10,7 +10,9 @@ import { TurnProgress } from './turn-progress.ts';
 
 export function computeStructuralCanvasRevision(
   canvas: Pick<CanvasDocument, 'id' | 'projectId' | 'name' | 'nodes' | 'edges' | 'consistencyLock'>,
+  options?: { ignoreLayout?: boolean },
 ): string {
+  const ignoreLayout = options?.ignoreLayout !== false;
   return computeCanvasRevision({
     id: canvas.id,
     projectId: canvas.projectId,
@@ -21,6 +23,9 @@ export function computeStructuralCanvasRevision(
       const cleanedData: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(node.data ?? {})) {
         if (!transientExecutionKeys.has(k)) cleanedData[k] = v;
+      }
+      if (!ignoreLayout) {
+        return { ...node, data: cleanedData as CanvasDocument['nodes'][number]['data'] };
       }
       const rest: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(node)) {
@@ -37,12 +42,24 @@ export function computeStructuralCanvasRevision(
   });
 }
 
+function hasLayoutMutation(name: string, args: Record<string, unknown>): boolean {
+  if (name !== 'update_node' && name !== 'update_canvas_node') return false;
+  return (
+    args.position !== undefined ||
+    args.x !== undefined ||
+    args.y !== undefined ||
+    args.width !== undefined ||
+    args.height !== undefined
+  );
+}
+
 interface TurnBinding {
   videoVersions?: number;
   projectId: string;
   canvasId: string;
   revision: string;
   structuralRevision?: string;
+  nonTransientRevision?: string;
   mode: AgentExecutionMode;
   executionScope?: AgentExplicitSettings['executionScope'];
   selectedNodeIds: string[];
@@ -120,6 +137,8 @@ export class TurnGuard {
   private readonly transientRevisions = new Set<string>();
   private readonly workflowIds = new Set<string>();
   private structuralRevision?: string;
+  private nonTransientRevision?: string;
+  private layoutDrifted = false;
 
   readonly checkLogin?: () => Promise<void>;
 
@@ -131,14 +150,23 @@ export class TurnGuard {
     this.onReceipt = onReceipt;
     this.binding = binding;
     this.structuralRevision = binding.structuralRevision;
+    this.nonTransientRevision = binding.nonTransientRevision;
     this.progress = new TurnProgress(turn);
   }
 
-  acceptTransientDrift(canvas: CanvasDocument): boolean {
+  acceptTransientDrift(canvas: CanvasDocument, options?: { allowLayout?: boolean }): boolean {
     const b = this.binding;
     if (!canvas.revision || canvas.revision === b.revision) return false;
-    if (!this.structuralRevision) return false;
-    if (computeStructuralCanvasRevision(canvas) !== this.structuralRevision) return false;
+    const allowLayout = options?.allowLayout !== false;
+    const nextNonTransient = computeStructuralCanvasRevision(canvas, { ignoreLayout: false });
+    const layoutUnchanged = this.nonTransientRevision !== undefined && nextNonTransient === this.nonTransientRevision;
+    if (!allowLayout) {
+      if (!layoutUnchanged) return false;
+    } else {
+      if (!this.structuralRevision) return false;
+      if (computeStructuralCanvasRevision(canvas) !== this.structuralRevision) return false;
+      if (!layoutUnchanged) this.layoutDrifted = true;
+    }
     this.transientRevisions.add(b.revision);
     this.recordCommit(canvas.revision, canvas, { transient: true });
     return true;
@@ -176,6 +204,7 @@ export class TurnGuard {
   private recordCommit(revision?: string, canvas?: CanvasDocument, options?: { transient?: boolean }) {
     if (canvas) {
       this.structuralRevision = computeStructuralCanvasRevision(canvas);
+      this.nonTransientRevision = computeStructuralCanvasRevision(canvas, { ignoreLayout: false });
     }
     if (!options?.transient) this.transientRevisions.clear();
     if (!revision || revision === this.binding.revision) return;
@@ -312,6 +341,7 @@ export class TurnGuard {
       return run();
     }
     const graphEdit = serializableGraphEdits.has(name);
+    const layoutMutation = hasLayoutMutation(name, args);
     const canWaitForWrite = () => Boolean(
       this.writing && (this.writing.kind === 'stage' || (graphEdit && this.writing.kind === 'graph')),
     );
@@ -338,13 +368,20 @@ export class TurnGuard {
     try {
       const canvas = await store.getCanvas(b.projectId, b.canvasId);
       if (canvas.revision !== b.revision) {
-        if (!this.acceptTransientDrift(canvas)) {
+        if (!this.acceptTransientDrift(canvas, { allowLayout: !layoutMutation })) {
           const currentRevision = canvas.revision ?? '';
           this.markRevisionConflict(currentRevision);
           throw new CanvasRevisionConflictError(b.revision, currentRevision, { turnLocked: true });
         }
-      } else if (!this.structuralRevision) {
-        this.structuralRevision = computeStructuralCanvasRevision(canvas);
+      } else {
+        if (!this.structuralRevision) this.structuralRevision = computeStructuralCanvasRevision(canvas);
+        if (!this.nonTransientRevision) {
+          this.nonTransientRevision = computeStructuralCanvasRevision(canvas, { ignoreLayout: false });
+        }
+      }
+      if (layoutMutation && this.layoutDrifted && args.expectedRevision !== b.revision) {
+        this.markRevisionConflict(b.revision);
+        throw new CanvasRevisionConflictError(String(args.expectedRevision ?? b.revision), b.revision, { turnLocked: true });
       }
       // A brand-new workflow may name every node it just built. Covering all
       // pre-existing nodes (including across several tool calls) needs a choice.
@@ -370,8 +407,14 @@ export class TurnGuard {
         result = await run();
       } catch (err) {
         if (err instanceof CanvasRevisionConflictError && !err.turnLocked) {
-          this.markRevisionConflict(err.currentRevision);
-          throw new CanvasRevisionConflictError(err.expectedRevision, err.currentRevision, { turnLocked: true });
+          // fail-open: fall back to locking the turn when re-reading canvas fails
+          const latest = await store.getCanvas(b.projectId, b.canvasId).catch(() => undefined);
+          if (latest && this.acceptTransientDrift(latest, { allowLayout: !layoutMutation })) {
+            throw err;
+          }
+          const currentRevision = latest?.revision ?? err.currentRevision;
+          this.markRevisionConflict(currentRevision);
+          throw new CanvasRevisionConflictError(err.expectedRevision, currentRevision, { turnLocked: true });
         }
         throw err;
       }
