@@ -3,9 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createPiExtraTools } from '../server/agents/pi-tools.ts';
+import { createOpenTvAgentTools, createPiExtraTools } from '../server/agents/pi-tools.ts';
 import { computeStructuralCanvasRevision, TurnGuard } from '../server/agents/turn-guard.ts';
-import { diagnosticMessage, toolFailure } from '../server/mcp/tool-failure.ts';
 import { callOpenTvMcpTool } from '../server/mcp/tools.ts';
 import { extractProjectEntities } from '../server/projects/entities.ts';
 import { CanvasRevisionConflictError, ProjectStore } from '../server/projects/store.ts';
@@ -253,12 +252,17 @@ test('TurnGuard preserves dragged layout on same-node MCP updates, serializes co
   assert.equal(caught.turnLocked, true);
   assert.equal(guard.revisionConflict, true);
   assert.equal(guard.writesClosed, true);
-  const failed = toolFailure(caught, diagnosticMessage(caught, true), {});
-  const text = failed.content.map((p) => p.text).join('\n');
-  assert.match(text, /CANVAS_REVISION_CONFLICT/);
-  assert.doesNotMatch(text, /opentv_get_canvas|Re-read the canvas before writing/);
-  const unbound = toolFailure(new CanvasRevisionConflictError(initial.revision!, dragged.canvas.revision!), 'conflict', {});
-  assert.match(unbound.content.map((p) => p.text).join('\n'), /opentv_get_canvas/);
+  const piUpdateTool = createOpenTvAgentTools({
+    projectStore: store, providers: fakeProviders, executor: {} as never, templateStore: {} as never, turn: guard,
+  }).find((tool) => tool.name === 'opentv_update_node')!;
+  const lockedMcpRes = await piUpdateTool.execute(
+    { nodeId: 'shot-1', prompt: 'blocked after lock' },
+    { projectId: ids[0], canvasId: ids[1], mode: 'auto', confirm: async () => false },
+  );
+  assert.equal(lockedMcpRes.isError, true);
+  const lockedMcpText = lockedMcpRes.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n');
+  assert.match(lockedMcpText, /CANVAS_REVISION_CONFLICT/);
+  assert.doesNotMatch(lockedMcpText, /opentv_get_canvas|Re-read the canvas before writing/);
 
   // Store-layer structural race inside run() locks a fresh guard.
   const raceGuard = makeGuard(await store.getCanvas(...ids));
@@ -275,18 +279,27 @@ test('TurnGuard preserves dragged layout on same-node MCP updates, serializes co
   assert.ok(structRaceErr instanceof CanvasRevisionConflictError && structRaceErr.turnLocked);
   assert.equal(raceGuard.revisionConflict, true);
 
+  let extraErr: unknown = caught;
   const [updateCanvasTool] = await createPiExtraTools({
     specs: [{ function: { name: 'update_canvas_node', description: 'update', parameters: { type: 'object', properties: {} } } }],
     projectId: ids[0], projectDir: (await store.getProject(ids[0])).rootDir,
     signal: new AbortController().signal, guard,
-    executeNative: async () => { throw caught; },
+    executeNative: async () => { throw extraErr; },
     onPlanUpdate: () => {}, onFileOp: () => {},
   });
   const extraRes = await updateCanvasTool.execute({ nodeId: 'shot-1' }, {
     projectId: ids[0], canvasId: ids[1], mode: 'auto', confirm: async () => false,
   });
   assert.equal(extraRes.isError, true);
-  assert.match(extraRes.content[0].type === 'text' ? extraRes.content[0].text : '', /CANVAS_REVISION_CONFLICT/);
+  const extraText = extraRes.content[0].type === 'text' ? extraRes.content[0].text : '';
+  assert.match(extraText, /CANVAS_REVISION_CONFLICT/);
+  assert.doesNotMatch(extraText, /opentv_get_canvas|Re-read the canvas before writing/);
+  extraErr = new CanvasRevisionConflictError(initial.revision!, dragged.canvas.revision!);
+  const unlockedRes = await updateCanvasTool.execute({ nodeId: 'shot-1' }, {
+    projectId: ids[0], canvasId: ids[1], mode: 'auto', confirm: async () => false,
+  });
+  assert.equal(unlockedRes.isError, true);
+  assert.match(unlockedRes.content[0].type === 'text' ? unlockedRes.content[0].text : '', /opentv_get_canvas/);
 
   // After layout drift is accepted, a stale layout patch with an explicit expectedRevision returns a refreshable conflict.
   const driftBase = await store.getCanvas(...ids);
