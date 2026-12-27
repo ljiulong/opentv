@@ -5,11 +5,10 @@ import { parse } from 'yaml';
 
 const workflow = (name: string) => parse(readFileSync('.github/workflows/' + name + '.yml', 'utf8'));
 const ci = workflow('ci');
-const windows = workflow('windows-tests');
 type Step = { name?: string; uses?: string; run?: string; if?: string };
 
 test('Windows preserves server and desktop diagnostics and offline TAP even on failure', () => {
-  const steps = windows.jobs.windows.steps;
+  const steps = ci.jobs.windows.steps;
   const upload = steps.find((s: Step) => s.uses?.startsWith('actions/upload-artifact@'));
   assert.equal(upload?.if, 'failure()');
   assert.equal(upload.with.path, '${{ runner.temp }}/test-results/');
@@ -38,9 +37,9 @@ test('native LCOV covers server and desktop code without a threshold and release
   assert.doesNotMatch(readFileSync('docs/TEST_CASES.md', 'utf8'), /16\/16/);
 });
 
-test('required checks support merge groups without sharing a Windows concurrency key', () => {
-  for (const workflow of [ci, windows]) assert.deepEqual(workflow.on.merge_group.types, ['checks_requested']);
-  assert.match(windows.concurrency.group, /github.run_id/);
+test('required checks support merge groups without sharing a concurrency key', () => {
+  assert.deepEqual(ci.on.merge_group.types, ['checks_requested']);
+  assert.match(ci.concurrency.group, /github.run_id/);
   assert.match(ci.jobs.scope.steps.find((s: Step) => s.name === 'Detect changed scope').env.PUSH_BEFORE_SHA,
     /merge_group.base_sha/);
 });
@@ -50,7 +49,7 @@ test('CI reports duration and retains browser and agent recovery history after f
   const trend = checks.steps.find((s: Step) => s.run?.includes('actions/workflows/ci.yml/runs'));
   assert.equal(trend?.['continue-on-error'], true);
   assert.equal(checks.permissions.actions, 'read');
-  for (const job of [ci.jobs.core, ci.jobs.browser, windows.jobs.windows, workflow('agent-models-test').jobs.test]) {
+  for (const job of [ci.jobs.core, ci.jobs.browser, ci.jobs.windows, workflow('agent-models-test').jobs.test]) {
     const history = job.steps.find((s: Step) => s.uses === './.github/actions/offline-history');
     assert.match(history.if, /!cancelled/);
     assert.equal(history['continue-on-error'], true);

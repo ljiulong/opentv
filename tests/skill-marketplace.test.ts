@@ -13,6 +13,7 @@ import { type Page } from 'puppeteer-core';
 import { publishSkillCatalogToR2 } from '../scripts/publish-skills-r2.ts';
 import {
   DEFAULT_SKILLS_DIR,
+  distributionManifest,
   validateRepositorySkillCatalog,
 } from '../scripts/skills-catalog.ts';
 import { buildTurnContext } from '../server/agents/turn-context.ts';
@@ -54,7 +55,10 @@ describe('OpenDesign TV Skill Marketplace MVP Tests', () => {
     assert.equal(result.ok, true, result.ok ? '' : result.errors.join('\n'));
     if (!result.ok) return;
 
-    assert.ok(result.skillCount >= 12 && result.skillCount <= 20, `Expected 12-20 skills, got ${result.skillCount}`);
+    // The automatic distribution excludes community guides that users install individually.
+    const distributed = distributionManifest(result.manifest).skills;
+    assert.ok(distributed.length >= 12 && distributed.length <= 20, `Expected 12-20 official skills, got ${distributed.length}`);
+    assert.deepEqual(distributed.map(s => s.id), result.manifest.skills.filter(s => s.author?.official).map(s => s.id));
     assert.ok(result.fileCount > result.skillCount, 'Expected multi-file skill packages with references/');
 
     const presentCategories = new Set(result.manifest.skills.map((s) => s.category));
@@ -88,6 +92,25 @@ describe('OpenDesign TV Skill Marketplace MVP Tests', () => {
     // Schema rejects duplicate ids & malformed manifests
     const badCheck = validateSkillCatalogManifest({ schemaVersion: 2 });
     assert.equal(badCheck.ok, false);
+  });
+
+  it('mounts the complete Stage 3D blocking guide alongside choreography only after installation', async () => {
+    const root = await makeTempDir('opentv-blocking-');
+    const userHome = path.join(root, 'user');
+    const store = new SkillStore({
+      repoSkillsDir: DEFAULT_SKILLS_DIR,
+      homeDir: path.join(root, 'state'),
+      sourceMode: 'repository',
+      env: { HOME: userHome, USERPROFILE: userHome },
+    });
+    const id = 'stage3d-action-blocking';
+    const request = '/stage-blocking Rehearse a near miss.';
+    assert.deepEqual((await store.buildMountedSkillsContext([], request)).skills, []);
+    await store.installSkillsToHost({ skillIds: [id] });
+    const mounted = await store.buildMountedSkillsContext(['action-choreography-director'], request);
+    assert.equal(mounted.skills.find(skill => skill.id === id)?.executionBoundary, 'canvas-confirm');
+    const guide = await readFile(path.join(DEFAULT_SKILLS_DIR, id, 'SKILL.md'), 'utf8');
+    assert.ok(mounted.promptBlock.includes(guide.trim()));
   });
 
   it('supports hosted R2/CDN catalog fetch, SHA-256 tamper rejection, offline disk cache, and cold bundled fallback', async () => {

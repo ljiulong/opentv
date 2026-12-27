@@ -1,5 +1,7 @@
 import { BRAND, CURRENT_MAC_HELPER, DISPLAY_NAMES, LEGACY_MAC_HELPERS } from './brand.ts';
-import { API_ENV, isProductionHost } from './api-environment.ts';
+import { hasControlChars, isAllowedWebExternalUrl } from './web-external-url.ts';
+
+export { isAllowedWebExternalUrl };
 
 const ALLOWED_STDIO_COMMAND_BASENAMES = new Set([
   'node',
@@ -30,14 +32,6 @@ function decodeBase64Utf8(input: string): string {
     bytes[i] = binary.charCodeAt(i);
   }
   return new TextDecoder().decode(bytes);
-}
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
 }
 
 function getBaseName(filePath: string): string {
@@ -132,19 +126,6 @@ export function buildCursorMcpDeeplink(
 
 export function buildVsCodeMcpDeeplink(config: Record<string, unknown>): string {
   return `vscode:mcp/install?${encodeURIComponent(JSON.stringify(config))}`;
-}
-
-export function isAllowedWebExternalUrl(rawUrl: unknown): boolean {
-  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 8192 || hasControlChars(rawUrl)) {
-    return false;
-  }
-  try {
-    const parsed = new URL(rawUrl);
-    if (API_ENV === 'test' && isProductionHost(parsed.hostname)) return false;
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'mailto:';
-  } catch {
-    return false;
-  }
 }
 
 export function isAllowedExternalUrl(rawUrl: unknown): boolean {

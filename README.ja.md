@@ -24,7 +24,7 @@
 
 <div align="center">
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · **日本語** · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [ภาษาไทย](README.th.md) · [Türkçe](README.tr.md) · [Español](README.es.md) · [Deutsch](README.de.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · **日本語** · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [ภาษาไทย](README.th.md) · [Türkçe](README.tr.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md)
 
 </div>
 
@@ -107,15 +107,17 @@
 ```sh
 git clone https://github.com/nexu-io/opentv.git
 cd opentv && npm install && npm run build
-cd desktop && npm install && npm run dev
+npm --prefix desktop install && npm --prefix desktop run dev
 ```
 
-### 2. ワンコマンドで 22 のローカル Agent を接続（BYOA）
+### 2. ローカルのコーディングエージェントを接続（BYOA）
 
-ホスト設定・内蔵 Skill 導入・MCP ハンドシェイク検証を自動実行します（詳細は [`install.md`](install.md) または Studio 内の `/mcp-hub` を参照）：
+次の 2 つのコマンドはリポジトリのルート（`desktop/` があるディレクトリ）で実行します。デスクトップアプリが起動中の場合は、ルートで別のターミナルを開いてください。別のエージェントを使う場合は `codex` を `claude`、`agy`、`cursor`、`opencode`、`workbuddy`、`dsh` などのホスト名のいずれかに置き換えます。
+
+セットアップでは組み込みの Skill をインストールし、ローカルの MCP サーバーをテストします。`agentRegistration` が表示されたら、Studio の `/mcp-hub` でクライアントに合う設定を選ぶか、[`install.md`](install.md) に沿って通信設定を入力します。クライアント側で MCP を再読み込みし、`opentv_list_projects` を実行して接続を確認してください。
 
 ```sh
-npm run setup -- --host codex   # 対応：claude | agy | cursor | opencode | workbuddy | deepseek
+npm run setup -- --host codex
 npm run mcp:check
 ```
 
@@ -310,7 +312,7 @@ OpenTV には **210+ 種の複製可能な動画テンプレート**（ショー
 
 ### ローカル Agent を接続（QR 不要 · 専用 `/mcp-hub` 画面）
 
-Stdio（`~/.opentv/run-mcp.mjs`）および Streamable HTTP（`http://127.0.0.1:41730/mcp`）に対応。`npm run setup -- --host <agent>` または `/mcp-hub` からワンクリック設定できます：
+Stdio（`~/.opentv/run-mcp.mjs`）および Streamable HTTP（`http://127.0.0.1:41730/mcp`）に対応。`npm run setup -- --host codex` または `/mcp-hub` からワンクリック設定できます：
 
 <p>
   <a href="#codex-setup"><img src="docs/assets/readme/agents/codex-badge.svg" width="138" height="32" alt="Codex CLI" /></a>&nbsp;&nbsp;
@@ -348,7 +350,9 @@ Stdio（`~/.opentv/run-mcp.mjs`）および Streamable HTTP（`http://127.0.0.1:
 - <a id="codex-setup"></a>**Codex CLI**：`npm run setup -- --host codex`
 - <a id="claude-setup"></a>**Claude Code**：`npm run setup -- --host claude` 実行後、`/mcp` で確認
 - <a id="antigravity-setup"></a>**Antigravity**：`npm run setup -- --host agy`
-- <a id="deepseek-setup"></a>**DeepSeek（DSH）/ WorkBuddy / ChatGPT**：`npm run setup -- --host deepseek|workbuddy|chatgpt`
+- <a id="deepseek-setup"></a>**DeepSeek（DSH）** — `npm run setup -- --host dsh`
+- **WorkBuddy** — `npm run setup -- --host workbuddy`
+- **[ChatGPT ↗](https://developers.openai.com/plugins/deploy/connect-chatgpt)**
 
 <a id="manual-mcp"></a>
 
@@ -356,8 +360,8 @@ Stdio（`~/.opentv/run-mcp.mjs`）および Streamable HTTP（`http://127.0.0.1:
 {
   "mcpServers": {
     "opentv": {
-      "command": "node",
-      "args": ["--experimental-strip-types", "/absolute/path/to/opentv/mcp/index.ts"]
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/.opentv/run-mcp.mjs"]
     }
   }
 }

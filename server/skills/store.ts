@@ -1,8 +1,11 @@
+import { MAX_MOUNTED_SKILL_CHARS, MAX_SKILL_COMMAND_LENGTH, skillMarkdown, type SkillImportInput } from '../../shared/skill-authoring.ts';
+import { SkillStoreError } from './error.ts';
+import { sanitizeSlug, validateSkillImport } from './import.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { endpoints } from '../../shared/api-environment.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -14,6 +17,7 @@ import {
   DEFAULT_HOSTED_SKILLS_ORIGIN,
   DEFAULT_HOSTED_SKILLS_PREFIX,
   detectSkillCoverImage,
+  isBundledOnlySkillKey,
   isSafeSkillRelativePath,
   isSkillCategory,
   isSkillExecutionBoundary,
@@ -41,26 +45,15 @@ import { OPENTV_INSTALLER_OWNER } from '../mcp/hosts.ts';
 import { resolveOpenTvHome } from '../mcp/runtime-state.ts';
 import { skillResourcesRoot } from '../paths.ts';
 
+export { SkillStoreError };
+
 const MAX_SKILL_FILE_BYTES = 512 * 1024;
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_FILES_PER_SKILL = 32;
 const DESKTOP_CATALOG_TIMEOUT_MS = 1_500;
 const HOSTED_FETCH_TIMEOUT_MS = 12_000;
 const HOSTED_CACHE_TTL_MS = 5 * 60_000;
-const MAX_MOUNTED_SKILL_CHARS = 12_000;
 const RESERVED_SKILL_IDS = new Set(['all', 'sync', 'import', 'install']);
-
-export class SkillStoreError extends Error {
-  readonly code: string;
-  readonly statusCode: number;
-
-  constructor(code: string, message: string, statusCode = 400) {
-    super(message);
-    this.name = 'SkillStoreError';
-    this.code = code;
-    this.statusCode = statusCode;
-  }
-}
 
 export interface SkillStoreOptions {
   repoSkillsDir?: string;
@@ -278,24 +271,6 @@ function inferMediaType(relPath: string): string {
   }
 }
 
-function sanitizeSlug(raw: string): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .replace(/-{2,}/g, '-')
-    .slice(0, 60);
-  if (!cleaned || !SKILL_SLUG_PATTERN.test(cleaned)) {
-    throw new SkillStoreError(
-      'SKILL_ID_INVALID',
-      `Invalid skill slug "${raw}". Use 3–64 lowercase letters, digits, and hyphens.`,
-      400,
-    );
-  }
-  return cleaned;
-}
-
 async function readSafeFileWithin(baseDir: string, relPath: string): Promise<Buffer> {
   if (!isSafeSkillRelativePath(relPath)) {
     throw new SkillStoreError('SKILL_PATH_UNSAFE', `Unsafe skill relative path: ${relPath}`, 400);
@@ -317,6 +292,14 @@ async function readSafeFileWithin(baseDir: string, relPath: string): Promise<Buf
     throw new SkillStoreError('SKILL_FILE_TOO_LARGE', `Skill file exceeds ${MAX_SKILL_FILE_BYTES} bytes: ${relPath}`, 400);
   }
   return readFile(realCandidate);
+}
+
+function skillFile(rel: string, bytes: Buffer) {
+  const digest = sha256Hex(bytes);
+  return {
+    entry: { path: rel, bytes: bytes.byteLength, sha256: digest, mediaType: inferMediaType(rel), objectKey: `objects/${digest}` },
+    bytes,
+  };
 }
 
 async function scanImportableSkillDir(sourceDir: string): Promise<Array<{ entry: SkillFileManifestEntry; bytes: Buffer }>> {
@@ -379,17 +362,7 @@ async function scanImportableSkillDir(sourceDir: string): Promise<Array<{ entry:
         );
       }
       const bytes = await readFile(realFile);
-      const digest = sha256Hex(bytes);
-      collected.push({
-        entry: {
-          path: rel,
-          bytes: bytes.byteLength,
-          sha256: digest,
-          mediaType: inferMediaType(rel),
-          objectKey: `objects/${digest}`,
-        },
-        bytes,
-      });
+      collected.push(skillFile(rel, bytes));
       if (collected.length > MAX_FILES_PER_SKILL) {
         throw new SkillStoreError(
           'SKILL_IMPORT_INVALID',
@@ -1253,48 +1226,30 @@ export class SkillStore {
     });
   }
 
-  async importCustomSkill(input: {
-    sourceDir: string;
-    id?: string;
-    category?: SkillCategory;
-    mediaType?: SkillMediaType;
-    executionBoundary?: SkillExecutionBoundary;
-    force?: boolean;
-  }): Promise<SkillRecord> {
+  async importCustomSkill(input: SkillImportInput): Promise<SkillRecord> {
     return this.runSerialized(async () => {
-      if (input.category !== undefined && !isSkillCategory(input.category)) {
-        throw new SkillStoreError('SKILL_IMPORT_INVALID', `Unsupported skill category: ${String(input.category)}`, 400);
-      }
-      if (input.mediaType !== undefined && !isSkillMediaType(input.mediaType)) {
-        throw new SkillStoreError('SKILL_IMPORT_INVALID', `Unsupported skill mediaType: ${String(input.mediaType)}`, 400);
-      }
-      if (input.executionBoundary !== undefined && !isSkillExecutionBoundary(input.executionBoundary)) {
-        throw new SkillStoreError(
-          'SKILL_IMPORT_INVALID',
-          `Unsupported skill executionBoundary: ${String(input.executionBoundary)}`,
-          400,
-        );
-      }
-
-      const collected = await scanImportableSkillDir(input.sourceDir);
+      validateSkillImport(input);
+      const draft = 'draft' in input ? input.draft : undefined;
+      const collected = 'draft' in input
+        ? [skillFile('SKILL.md', Buffer.from(skillMarkdown(input.draft)))]
+        : await scanImportableSkillDir(input.sourceDir);
       const skillMdItem = collected.find((c) => c.entry.path === 'SKILL.md')!;
       const skillMdText = skillMdItem.bytes.toString('utf8');
       const fm = parseSkillFrontmatter(skillMdText);
 
-      const rawId = input.id?.trim() || fm.name || path.basename(path.resolve(input.sourceDir));
+      const rawId = 'draft' in input ? input.draft.id : input.id?.trim() || fm.name || path.basename(path.resolve(input.sourceDir));
       const slug = sanitizeSlug(rawId);
       if (RESERVED_SKILL_IDS.has(slug)) {
         throw new SkillStoreError('SKILL_ID_INVALID', `Skill id "${slug}" is reserved. Choose a different id.`, 400);
       }
-      const slashCommand = `/${slug.slice(0, 36)}`;
+      const slashCommand = `/${slug.slice(0, MAX_SKILL_COMMAND_LENGTH)}`;
 
+      if (isBundledOnlySkillKey(slug)) {
+        const message = `"${slug}" is reserved for a bundled guide. Choose a different id or change the name in SKILL.md.`;
+        throw new SkillStoreError('SKILL_ID_CONFLICT', message, 409);
+      }
       const { skills: existing } = await this.listCatalog();
-      const conflict = existing.find(
-        (s) =>
-          s.id === slug ||
-          s.resourceSlug === slug ||
-          s.slashCommand.toLowerCase() === slashCommand.toLowerCase(),
-      );
+      const conflict = existing.find(s => s.id === slug || s.resourceSlug === slug || s.slashCommand.toLowerCase() === slashCommand);
       if (conflict && conflict.origin !== 'custom') {
         throw new SkillStoreError(
           'SKILL_ID_CONFLICT',
@@ -1302,10 +1257,10 @@ export class SkillStore {
           409,
         );
       }
-      if (conflict && conflict.origin === 'custom' && !input.force) {
+      if (conflict && conflict.origin === 'custom' && ('draft' in input || !input.force)) {
         throw new SkillStoreError(
           'SKILL_ID_CONFLICT',
-          `Custom skill "${slug}" already exists. Pass force=true to overwrite.`,
+          `Custom skill "${slug}" already exists.`,
           409,
         );
       }
@@ -1313,7 +1268,7 @@ export class SkillStore {
       const headingMatch = fm.body.match(/^#\s+(.+)$/m);
       const title = headingMatch?.[1]?.trim() || slug;
       const summary =
-        fm.description?.trim() ||
+        draft?.description || fm.description?.trim() ||
         fm.body
           .split('\n')
           .map((l) => l.trim())
@@ -1321,22 +1276,11 @@ export class SkillStore {
         `Custom imported ${BRAND.displayName} skill (${slug}).`;
 
       const category: SkillCategory = input.category ?? 'workflow-ops';
-      const mediaType: SkillMediaType = input.mediaType ?? 'workflow';
-      const executionBoundary: SkillExecutionBoundary = input.executionBoundary ?? 'canvas-confirm';
+      const mediaType: SkillMediaType = 'draft' in input ? 'workflow' : input.mediaType ?? 'workflow';
+      const executionBoundary: SkillExecutionBoundary = 'draft' in input ? 'canvas-confirm' : input.executionBoundary ?? 'canvas-confirm';
 
       // Discover any opentv_* MCP tool names mentioned inside SKILL.md
       const mentionedTools = [...new Set(skillMdText.match(/\bopentv_[a-z0-9_]+\b/g) ?? [])];
-
-      const destDir = path.join(this.customSkillsDir, slug);
-      await rm(destDir, { recursive: true, force: true });
-      await mkdir(destDir, { recursive: true });
-      for (const item of collected) {
-        const outPath = path.resolve(destDir, item.entry.path);
-        if (!isInsideDir(outPath, destDir)) {
-          throw new SkillStoreError('SKILL_PATH_UNSAFE', `Unsafe skill file path: ${item.entry.path}`, 400);
-        }
-        await writeBufferAtomic(outPath, item.bytes);
-      }
 
       const detectedCover = detectSkillCoverImage(collected.map((c) => c.entry));
       const entry: SkillCatalogEntry = {
@@ -1353,8 +1297,8 @@ export class SkillStore {
         titleEn: title,
         summaryZh: summary.slice(0, 180),
         summaryEn: summary.slice(0, 180),
-        applicableScenariosZh: ['本地导入的自定义创作技能包'],
-        applicableScenariosEn: [`Locally imported custom ${BRAND.displayName} skill package`],
+        applicableScenariosZh: [draft?.description ?? '本地导入的自定义创作技能包'],
+        applicableScenariosEn: [draft?.description ?? `Locally imported custom ${BRAND.displayName} skill package`],
         requiredInputsZh: ['按该技能 SKILL.md 说明提供输入'],
         requiredInputsEn: ['Provide inputs as specified in SKILL.md'],
         expectedDeliverablesZh: ['按该技能 SKILL.md 输出结果（生成前等待确认）'],
@@ -1364,8 +1308,8 @@ export class SkillStore {
         mcpTools: mentionedTools,
         recommendedModels: [],
         aspectRatios: ['9:16', '16:9'],
-        tags: ['自定义', 'local-import'],
-        author: { name: 'Local Import', official: false },
+        tags: ['自定义', draft ? 'local' : 'local-import'],
+        author: { name: draft ? 'Local' : 'Local Import', official: false },
         featured: false,
         entryFile: 'SKILL.md',
         files: collected.map((c) => c.entry),
@@ -1373,7 +1317,34 @@ export class SkillStore {
 
       const currentCustom = await this.readCustomSkills();
       const nextCustom = [...currentCustom.filter((s) => s.id !== slug), entry];
-      await this.writeCustomSkills(nextCustom);
+      const destDir = path.join(this.customSkillsDir, slug);
+      await mkdir(this.customSkillsDir, { recursive: true });
+      // A draft can only claim a new directory, even if an existing one is absent from the catalog.
+      if (!draft) await rm(destDir, { recursive: true, force: true });
+      try {
+        await mkdir(destDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new SkillStoreError('SKILL_ID_CONFLICT', 'This skill directory is already in use.', 409);
+        }
+        throw error;
+      }
+      try {
+        for (const item of collected) {
+          const outPath = path.resolve(destDir, item.entry.path);
+          if (!isInsideDir(outPath, destDir)) {
+            throw new SkillStoreError('SKILL_PATH_UNSAFE', `Unsafe skill file path: ${item.entry.path}`, 400);
+          }
+          await writeBufferAtomic(outPath, item.bytes);
+        }
+        await this.writeCustomSkills(nextCustom);
+      } catch (error) {
+        if (draft) {
+          await rm(path.join(destDir, 'SKILL.md'), { force: true }).catch(() => undefined);
+          await rmdir(destDir).catch(() => undefined);
+        }
+        throw error;
+      }
 
       const disabledIds = await this.readDisabledIds();
       disabledIds.delete(slug);

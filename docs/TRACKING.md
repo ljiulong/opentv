@@ -221,6 +221,7 @@ OpenDesign 账号请求仅对正式 API 和 Link 两个精确 HTTPS origin 发�
 | `skill_marketplace` | `view_detail` | `core` | `skill_id`（自定义本地导入统一脱敏为 `'custom'`）、`category`、`origin`（`'official' \| 'hosted' \| 'custom'`） | 打开技能详情弹窗 |
 | `skill_marketplace` | `install_skill` | `core` | `skill_id`（官方 ID、`'all'` 或 `'custom'`）、`host`、`scope`（`'single' \| 'all'`） | 安装单个或同步全部技能到本机 Agent 目录 |
 | `skill_marketplace` | `toggle_skill` | `core` | `skill_id`（自定义脱敏为 `'custom'`）、`enabled`（boolean） | 启用或停用技能对 MCP 与 `/` 入口的开放 |
+| `skill_marketplace` | `create_custom_skill` | `core` | `category`、`file_count`（不含命令、名称、描述、正文或本地路径） | 在本地工作室新建自定义 Skill 成功 |
 | `skill_marketplace` | `import_custom_skill` | `core` | `category`、`file_count`（不含本地路径与自定义目录名） | 导入本地自定义 Skill 目录成功 |
 | `skill_marketplace` | `mount_skill` | `core` | `skill_id`（自定义脱敏为 `'custom'`）、`source`（`'marketplace' \| 'home_slash' \| 'agent_slash'`） | 将技能挂载到创作页或画布 Agent 对话框 |
 | `home_composer` | `open_import_menu` / `attach_files` / `attach_folder` / `import_files_to_canvas` / `link_folder` / `import_zip` / `open_mention` / `select_mention` / `open_slash` / `select_slash` / `open_agent_picker` / `select_agent` / `select_model` / `open_settings` / `switch_agent_mode` / `toggle_permission` / `select_aspect_ratio` / `starter_pill` / `launch_prompt` | `core` | `option_value`（归一化 Agent / 快捷指令 / 比例 / 示例 ID）、`model_id`、`draft_id`、`position`、`attachment_count`、`trigger` | 首页导演台全部输入工具、附件/导入、`@` 引用、`/` 指令、切智能体/模型、参数设置、示例词条与提交 |
@@ -240,7 +241,7 @@ OpenDesign 账号请求仅对正式 API 和 Link 两个精确 HTTPS origin 发�
 | `remake` | `analyze_reference` / `draft_script` / `build_workflow` | `core` | `option_value`、`aspect_ratio`、`shot_count` | 短剧改编的分析、写剧本、创建工作流。旧版 `create_session`、`generate_cast`、`start_job` 已退出注册表 |
 | `storyboard` | `stitch_all` | `core` | `work_id` | 故事板一键合成成片 |
 | `interactive` | `create_story` / `import_canvas` / `switch_mode` / `play_story` / `swap_media` / `generate_media` / `canvas_sync` / `run_simulation` / `export_story` / `share_story` | `core` / `navigation` | `work_id`、`template_id`、`option_value`、`trigger` | 互动影游大厅与工作台建树、画布导入、模式切换、立即试玩、换片、节点 AI 生图/生视频、主画布精修同步、全路径模拟、离线导出与云端公开分享 |
-| `workspace_chrome` / `overlay` | `switch_view_mode` / `open_modal` | `navigation` / `core` | `view_mode`、`nav_target`、`modal_kind`、`work_id` | 切换无限画布 / 故事板视图与打开 3D 导演/剪辑工作台 |
+| `workspace_chrome` / `overlay` | `switch_view_mode` / `open_modal` | `navigation` / `core` | `view_mode`、`nav_target`、`modal_kind`、`work_id` | 切换无限画布 / 故事板视图与打开 3D 导演/剪辑工作台/AI 扩图 |
 | `agent_panel` | `open_session_drawer` / `create_session` / `compact_session` / `export_session_md` / `toggle_dock` / `starter_prompt` / `open_attach_menu` / `open_mention` / `open_slash` / `open_agent_picker` / `select_agent` / `select_model` / `open_settings` / `switch_agent_mode` / `toggle_permission` / `switch_followup_mode` / `send_message` / `stop_turn` | `core` / `navigation` / `utility` | `option_value`（归一化 Agent / 模式 / 策略 / 停靠态）、`model_id`、`position`、`trigger`（`button \| enter`）、`work_id`、`chat_id` | 右侧导演助手顶栏、空态示例卡、输入工具栏、切模型/策略与发送/中止 |
 | `agent_card` | `confirm_choice` / `approve_tool` / `reject_tool` | `core` | `work_id`、`chat_id`、`turn_id` | 选择卡确认与危险操作审批通过/拒绝 |
 | `agent_error` / `billing_toast` / `session_expired_bar` / `model_picker` | `signin_cta` / `agent_topup` / `agent_upgrade` / `toast_billing_topup` / `toast_billing_upgrade` / `dismiss` / `model_picker_upgrade` | `core` | `hook_id`、`entry_id`、出站参数、`work_id` | 各类报错卡、计费 Toast、会话过期条与模型选择器升级转化 |
@@ -511,6 +512,7 @@ Seedance 2.6 活动沿用本页的 `home_banner` 和 `home_campaign` 事件。�
 - `README.tr.md`：`https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opentv&utm_content=readme_tr`
 - `README.es.md`：`https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opentv&utm_content=readme_es`
 - `README.de.md`：`https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opentv&utm_content=readme_de`
+- `README.pt-BR.md`：`https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opentv&utm_content=readme_pt_br`
 - `install.md`：`https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opentv&utm_content=install_md`
 
 ---

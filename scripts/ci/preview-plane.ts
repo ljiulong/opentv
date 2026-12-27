@@ -53,15 +53,15 @@ export function handoff(number: number, run: string, apply?: string, get = api, 
     throw new Error('Expected a successful desktop PR preview');
   }
   const packages = evidence(run, number, sha, get(`${path}/artifacts?per_page=100`).artifacts);
-  const checks = [['ci.yml', 'OpenTV checks'], ['windows-tests.yml', 'Windows platform tests']].map(([workflow, name]) => {
-    const runs = get(`actions/workflows/${workflow}/runs?event=pull_request&head_sha=${sha}&per_page=100`);
-    const latest = runs.workflow_runs.find((r: { pull_requests: { number: number }[] }) =>
-      r.pull_requests.some(p => p.number === number));
-    if (latest?.conclusion !== 'success' || latest.head_sha !== sha) throw new Error(`${name} must pass on ${sha}`);
-    const jobs: { name: string; conclusion: string | null }[] = get(`actions/runs/${latest.id}/jobs`).jobs;
+  const runs = get(`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${sha}&per_page=100`);
+  const latest = runs.workflow_runs.find((r: { pull_requests: { number: number }[] }) =>
+    r.pull_requests.some(p => p.number === number));
+  if (latest?.conclusion !== 'success' || latest.head_sha !== sha) throw new Error(`OpenTV CI must pass on ${sha}`);
+  const jobs: { name: string; conclusion: string | null }[] = get(`actions/runs/${latest.id}/jobs`).jobs;
+  const checks = ['OpenTV checks', 'Windows platform tests'].map(name => {
     const result = jobs.find(job => job.name === name)?.conclusion;
-    const skipped = workflow === 'windows-tests.yml' && result === 'skipped' &&
-      jobs.some(job => job.name === 'Check Windows test scope' && job.conclusion === 'success');
+    const skipped = name === 'Windows platform tests' && result === 'skipped' &&
+      jobs.some(job => job.name === 'Plan checks' && job.conclusion === 'success');
     if (!skipped && result !== 'success') throw new Error(`${name} must pass on ${sha}`);
     return link(`${github}/actions/runs/${latest.id}`, name + (skipped ? ' (skipped by scope)' : ' ✓'));
   });

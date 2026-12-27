@@ -16,7 +16,7 @@ export function projectFiles(check: () => void) {
     };
   }
 
-  async function writeJsonAtomic(file: string, data: unknown) {
+  async function writeJsonAtomic(file: string, data: unknown, onCommit?: () => void) {
     const text = JSON.stringify(data, null, 2);
     check();
     await files.mkdir(path.dirname(file), { recursive: true });
@@ -25,6 +25,8 @@ export function projectFiles(check: () => void) {
       check();
       await files.writeFile(temp, text, 'utf8');
       await renameWithRetry(temp, file, { assertLocked: check });
+      // The replacement is visible even if the cleanup guard below subsequently rejects.
+      onCommit?.();
     } finally {
       check();
       await files.rm(temp, { force: true }).catch(() => undefined);

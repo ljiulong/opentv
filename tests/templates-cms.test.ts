@@ -493,11 +493,9 @@ describe('OpenDesign TV Template CMS + Storage Guardrails', () => {
       cwd: REPO_ROOT,
       env: { ...process.env, PYTHONPYCACHEPREFIX: await makeTempDir('opentv-warp-'), PYTHONOPTIMIZE: '0' },
     };
-    await execFileAsync(
-      'python3',
-      ['-m', 'py_compile', 'scripts/prism_dev_warp.py', 'scripts/deploy-templates-dev.py'],
-      pythonOptions,
-    );
+    const scripts = ['scripts/prism_dev_warp.py', 'scripts/deploy-templates-dev.py'];
+    await execFileAsync('python3', ['-m', 'py_compile', ...scripts], pythonOptions);
+    await execFileAsync('python3', ['tests/fixtures/prism_preview.py'], pythonOptions);
 
     const pyTest = `
 import sys

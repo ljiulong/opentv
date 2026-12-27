@@ -4,8 +4,10 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { identity } from '../desktop/src/migrationFiles.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
 import { readPreference } from '../server/projects/location.ts';
 
@@ -63,7 +65,8 @@ function fixture(t: TestContext) {
   fs.mkdirSync(path.join(source, '.empty'));
   function run(action: string, fault = '', killed = false) {
     const args = ['--experimental-strip-types'];
-    if (['addProject', 'editTarget', 'unwatched', 'tight', 'noSpace', 'cleanup', 'change', 'corrupt'].includes(fault)) {
+    if (['addProject', 'editTarget', 'unwatched', 'tight', 'noSpace', 'cleanup', 'change', 'corrupt',
+      'beforeCopy', 'beforeClaim', 'afterClaim'].includes(fault)) {
       args.push('--import', new URL('./fixtures/migration-race.mjs', import.meta.url).href);
     }
     if (fault === 'full') args.push('--import', new URL('./fixtures/migration-full.mjs', import.meta.url).href);
@@ -116,7 +119,57 @@ test('copy, verify, restart through a real sidecar and retain the source and ext
   assert.equal(snapshot(linked), external);
 });
 
-for (const phase of ['planning', 'stopping', 'copying', 'verifying', 'switching', 'restarting', 'prepared', 'abandoning']) {
+function directoryReceipt(target: string) {
+  const folder = path.dirname(target);
+  const journals = fs.readdirSync(folder).filter(name => /^\.opentv-copy-.*\.sqlite$/.test(name));
+  assert.equal(journals.length, 1);
+  const db = new DatabaseSync(path.join(folder, journals[0]!), { readOnly: true });
+  try { return db.prepare('SELECT owner FROM owned WHERE rel=? AND dir=1').get('.empty')?.owner; }
+  finally { db.close(); }
+}
+
+test('SIGKILL during copying leaves a safe restart', t => {
+  const { file, source, target, linked, run } = fixture(t);
+  const before = snapshot(source);
+  const external = snapshot(linked);
+  run('start', 'beforeCopy', true);
+  assert.deepEqual(fs.readdirSync(target), []);
+  assert.equal(readPreference(file), undefined);
+  run('resume', 'afterClaim', true);
+  assert.equal(readPreference(file), undefined);
+  const dir = path.join(target, '.empty');
+  const owner = identity(fs.lstatSync(dir, { bigint: true }));
+  assert.equal(directoryReceipt(target), owner);
+  const { result } = run('resume');
+  assert.equal(result.status, 'pendingRestart', JSON.stringify(result));
+  assert.equal(identity(fs.lstatSync(dir, { bigint: true })), owner);
+  assert.equal(snapshot(source), before);
+  assert.equal(snapshot(linked), external);
+});
+
+test('SIGKILL before the directory receipt leaves an unowned entry intact', t => {
+  const { file, source, target, linked, run } = fixture(t);
+  const before = snapshot(source);
+  const external = snapshot(linked);
+  run('start', 'beforeClaim', true);
+  const dir = path.join(target, '.empty');
+  assert.ok(fs.lstatSync(dir).isDirectory());
+  assert.equal(directoryReceipt(target), undefined);
+  const { result } = run('resume');
+  assert.equal(result.status, 'failed', JSON.stringify(result));
+  assert.deepEqual(result.problems, [{ code: 'unowned', file: '.empty' }]);
+  assert.equal(directoryReceipt(target), undefined);
+  fs.writeFileSync(path.join(dir, 'foreign'), 'keep');
+  const abandoned = run('abandon').result;
+  assert.equal(abandoned.status, 'abandoned');
+  assert.equal(abandoned.retained, true);
+  assert.equal(fs.readFileSync(path.join(dir, 'foreign'), 'utf8'), 'keep');
+  assert.equal(readPreference(file), undefined);
+  assert.equal(snapshot(source), before);
+  assert.equal(snapshot(linked), external);
+});
+
+for (const phase of ['planning', 'stopping', 'verifying', 'switching', 'restarting', 'prepared', 'abandoning']) {
   test('SIGKILL during ' + phase + ' leaves a safe restart', t => {
     const { file, source, target, run } = fixture(t);
     const before = snapshot(source);

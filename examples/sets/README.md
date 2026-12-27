@@ -24,6 +24,52 @@ Use a fresh canvas and a [connected agent](../../README.md#technical-guide). Scu
 
 [Sculta guide / 建模指南](../../skills/opentv-3d-sculta/SKILL.md) · [Original cassette prop / 原创磁带道具](../last-ferry/cassette.sculta)
 
+### Three entrances · 三场出场戏
+
+Click a preview to download the GLB. Open the source to move furniture, change the spacing of the pillars or remove the rain. The rain streaks and ripples are static geometry.
+
+点击预览图下载 GLB。打开源码可以移动家具、调整柱距，或去掉雨景。雨丝和涟漪都是静态几何体。
+
+| Set / 布景 | Source / 源码 | A → B |
+| --- | --- | --- |
+| [![Sunset, chandelier and a corner sofa / 落日、吊灯与转角沙发](skyline-penthouse.png)](skyline-penthouse.glb?raw=1) | [Skyline Penthouse · 云端客厅](skyline-penthouse.sculta) | A guest holds the last letter. Slide left as you push in. Let the chandelier and coffee table leave the frame before the letter opens.<br>客人拿着最后一封信。往左前方推，等吊灯和茶几都出画再拆信。 |
+| [![Pillars and four steps to the throne / 柱廊、四级台阶和宝座](sun-gate-hall.png)](sun-gate-hall.glb?raw=1) | [Sun Gate Hall · 朝阳殿](sun-gate-hall.sculta) | Start between the columns. Lower the camera along the aisle until the sun disc frames the regent’s head. Hold for the verdict.<br>从柱廊间起拍，沿中轴线边推边降。让日轮框住摄政王的头，停住等他宣判。 |
+| [![Rooftop landing circle in slanting rain / 斜雨中的楼顶停机坪](storm-deck-helipad.png)](storm-deck-helipad.glb?raw=1) | [Storm Deck · 雨夜停机坪](storm-deck-helipad.sculta) | Start high enough to see the H. Drop below eye level as the runner turns to face the rooftop door. Keep the orange door on the left.<br>从能看清 H 标记的高处起拍。逃亡者转向楼顶的门时，把机位降到视线以下，让橙色的门留在画面左侧。 |
+
+**Set the shot / 摆机位**
+
+On a fresh canvas, pass the full source as `code` to `opentv_build_3d_sculta` with `unit: "m"` and `views: "iso"`. Use the returned `glbAsset.relativePath` as `glbRelativePath` in `opentv_stage_update`. Add one actor and two cameras. Keep the target and vertical field of view fixed as you move from A to B. Use 16:9 and studio lighting.
+
+在新画布中，把源码全文作为 `code` 传给 `opentv_build_3d_sculta`，设置 `unit: "m"` 和 `views: "iso"`。把返回的 `glbAsset.relativePath` 作为 `glbRelativePath` 传给 `opentv_stage_update`。加一个人物和两个机位，选 16:9 画幅和棚拍光。从 A 移到 B，保持目标点和垂直视场角不变。
+
+Stage 3D uses metres with Y up. Each foot position accounts for the height of the carpet, dais or landing pad. The Sculta source uses Z up.
+
+3D 片场用米作单位，Y 轴向上。脚底坐标已计入地毯、高台或停机坪的高度。Sculta 源码则是 Z 轴向上。
+
+| Stage 3D | Penthouse / 客厅 | Hall / 大殿 | Helipad / 停机坪 |
+| --- | --- | --- | --- |
+| Feet / 脚底 | `[0.97, 0.153, -0.25]` | `[-4, 0.88, 0.16]` | `[-0.11, 0.28, 2]` |
+| Height / 身高 | 1.70 m | 1.72 m | 1.72 m |
+| `rotationY` (rad) / 朝向（弧度） | -1.37 | 0.28 | -1.37 |
+| Target / 目标点 | `[0.97, 1.31, -0.25]` | `[-4, 2.14, 0.16]` | `[-0.11, 1.43, 2]` |
+| A | `[4.45, 1.62, 4.36]` | `[6.36, 2.45, 1.18]` | `[0.82, 4.2, 10.4]` |
+| B | `[0.67, 1.48, 1.69]` | `[-0.72, 1.6, 0.26]` | `[0.12, 1.16, 4.2]` |
+| FOV / 视场角 | 42° | 39° | 35° |
+
+nateEc created these three sets with Sculta 0.4.7. The sources, models and previews use the [Apache 2.0 license](../../LICENSE). Rebuild from the repository root with the following command.
+
+nateEc 用 Sculta 0.4.7 制作了这三处布景。源码、模型与预览图均采用 [Apache 2.0 许可](../../LICENSE)。在仓库根目录运行以下命令即可重新生成。
+
+```sh
+(
+  for name in skyline-penthouse sun-gate-hall storm-deck-helipad; do
+    base="examples/sets/$name"
+    npx -y -p sculta-3d@0.4.7 sculta eval --scene --strict --unit m --view iso --size 768 \
+      --out "$base.glb" --render "$base.png" "$base.sculta" || exit 1
+  done
+)
+```
+
 ### Last train · 末班车
 
 [![Subway platform with three columns, a clock and an orange bench / 地铁站台、三根立柱、时钟与橙色长椅](subway-platform.png)](subway-platform.glb?raw=1)
@@ -55,6 +101,39 @@ Rebuild from the repository root / 在仓库根目录重新生成模型和预览
 npx -y -p sculta-3d@0.4.7 sculta eval --scene --strict --unit m --view iso --size 768 \
   --out examples/sets/subway-platform.glb --render examples/sets/subway-platform.png \
   examples/sets/subway-platform.sculta
+```
+
+### Ward C · C 区病房
+
+[![Hospital corridor with open window bays, a supply trolley and double doors / 医院走廊、开放式窗洞、治疗车和双开门](hospital-corridor.png)](hospital-corridor.glb?raw=1)
+
+nateEc built this [hospital corridor](hospital-corridor.sculta) with Sculta 0.4.7. The source, GLB and preview are available under [Apache 2.0](../../LICENSE).
+
+nateEc 用 Sculta 0.4.7 制作了这条[医院走廊](hospital-corridor.sculta)。源码、GLB 模型和预览图均采用 [Apache 2.0 许可](../../LICENSE)。
+
+**Push past the trolley / 从治疗车旁推近**
+
+Pass the source as `code` to `opentv_build_3d_sculta` with `unit: "m"` and `views: "iso"`. On a fresh canvas, use `glbAsset.relativePath` from the result as `glbRelativePath` in `opentv_stage_update`. Place one 1.7 m figure at the double doors. The floor slab raises the walking surface 10 cm above the Stage 3D grid.
+
+将源码全文作为 `code` 传给 `opentv_build_3d_sculta`，设置 `unit: "m"` 和 `views: "iso"`。在新画布上调用 `opentv_stage_update`，将返回的 `glbAsset.relativePath` 填入 `glbRelativePath`。在双开门前放一个身高 1.7 米的人物。走廊地板比 3D 片场的网格高 10 厘米。
+
+| Stage 3D (Y up) / 片场坐标（Y 轴朝上） | [x, y, z] (m) |
+| --- | --- |
+| Visitor / 访客 | `[-5.4, 0.10, 0.2]` |
+| Shared target / 共同目标点 | `[-5.4, 1.38, 0.2]` |
+| A · Entrance / 入口 | `[8.2, 1.38, 0.2]` |
+| B · By the doors / 门前 | `[-3.1, 1.38, 0.2]` |
+
+Set both cameras to 16:9 with a 38° field of view. Start just outside the open end at A. Move straight to B, keeping the visitor centred. Watch the trolley leave the left edge as the shot tightens from a full figure to the knees up.
+
+两个机位都用 16:9 画幅和 38° 视场角。从走廊入口外的 A 机位沿直线推到 B 机位，让访客始终居中。注意治疗车从画面左侧出框的时机。起初能看见访客的全身，最后只拍到膝盖以上。
+
+Rebuild from the repository root / 在仓库根目录重新生成模型和预览
+
+```sh
+npx -y -p sculta-3d@0.4.7 sculta eval --scene --strict --unit m --view iso --size 768 \
+  --out examples/sets/hospital-corridor.glb --render examples/sets/hospital-corridor.png \
+  examples/sets/hospital-corridor.sculta
 ```
 
 <a id="sound"></a>

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { childCompileCache } from './fixtures/compile-cache.ts';
 import { liveCases } from '../scripts/test-live-exclusions.mjs';
 
 function sandbox(t: TestContext) {
@@ -38,6 +39,58 @@ function sandbox(t: TestContext) {
     },
   };
 }
+
+test('isolated child environments inherit only the offline compile cache setting', () => {
+  const settings = { OPENTV_TEST_MODE: '1', NODE_COMPILE_CACHE: 'cache', HOME: 'private', NODE_OPTIONS: '--trace-warnings' };
+  assert.deepEqual(childCompileCache(settings), { NODE_COMPILE_CACHE: 'cache' });
+  assert.deepEqual(childCompileCache({ ...settings, OPENTV_TEST_MODE: '0' }), {});
+  assert.deepEqual(childCompileCache({ ...settings, NODE_DISABLE_COMPILE_CACHE: '1' }), {});
+  assert.deepEqual(childCompileCache({ ...settings, NODE_V8_COVERAGE: 'coverage' }), {});
+});
+
+test('the Node pool shares a temporary compile cache across files and removes it after a failure', t => {
+  const box = sandbox(t);
+  for (const key of ['NODE_COMPILE_CACHE', 'NODE_DISABLE_COMPILE_CACHE', 'NODE_V8_COVERAGE']) {
+    Reflect.deleteProperty(box.env, key);
+  }
+  for (const name of ['one', 'two']) {
+    box.fixture(name, `
+      assert.ok(process.env.NODE_COMPILE_CACHE);
+      assert.ok(existsSync(process.env.NODE_COMPILE_CACHE));
+      appendFileSync('directories', process.env.NODE_COMPILE_CACHE + '\\n');
+      if ('${name}' === 'two') assert.fail('exercising cleanup');
+    `);
+  }
+  const result = box.run();
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /exercising cleanup/);
+  const directories = readFileSync(join(box.cwd, 'directories'), 'utf8').trim().split('\n');
+  assert.equal(directories.length, 2);
+  assert.equal(directories[0], directories[1]);
+  assert.equal(existsSync(directories[0]), false);
+});
+
+test('the offline runner preserves an explicit cache and respects opt-out and coverage runs', t => {
+  const box = sandbox(t);
+  for (const key of ['NODE_COMPILE_CACHE', 'NODE_DISABLE_COMPILE_CACHE', 'NODE_V8_COVERAGE']) {
+    Reflect.deleteProperty(box.env, key);
+  }
+  const cache = join(box.cwd, 'explicit cache');
+  mkdirSync(cache);
+  Object.assign(box.env, { NODE_COMPILE_CACHE: cache });
+  box.fixture('configured', `assert.equal(process.env.NODE_COMPILE_CACHE, ${JSON.stringify(cache)});`);
+  const configured = box.run();
+  assert.equal(configured.status, 0, configured.stdout + configured.stderr);
+  assert.ok(existsSync(cache));
+  Reflect.deleteProperty(box.env, 'NODE_COMPILE_CACHE');
+  box.fixture('configured', 'assert.equal(process.env.NODE_COMPILE_CACHE, undefined);');
+  for (const [key, value] of [['NODE_DISABLE_COMPILE_CACHE', '1'], ['NODE_V8_COVERAGE', join(box.cwd, 'coverage')]]) {
+    Object.assign(box.env, { [key]: value });
+    const result = box.run();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    Reflect.deleteProperty(box.env, key);
+  }
+});
 
 test('browser files are excluded from Node and partitioned exactly once, including fixture launches', t => {
   const box = sandbox(t);

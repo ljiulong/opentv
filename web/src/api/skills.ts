@@ -10,6 +10,7 @@ import type {
   SkillOrigin,
   SkillRecord,
 } from '@shared/skill-catalog';
+import type { SkillImportInput } from '@shared/skill-authoring';
 import { apiRequest } from './client';
 import { apiUrl } from './transport';
 
@@ -104,14 +105,7 @@ export async function installAllSkillsToHost(
   });
 }
 
-export async function importSkill(input: {
-  sourceDir: string;
-  id?: string;
-  category?: SkillCategory;
-  mediaType?: SkillMediaType;
-  executionBoundary?: SkillExecutionBoundary;
-  force?: boolean;
-}): Promise<SkillRecord> {
+export async function importSkill(input: SkillImportInput): Promise<SkillRecord> {
   const data = await apiRequest<{ skill: SkillRecord }>('/skills/import', {
     method: 'POST',
     body: JSON.stringify(input),

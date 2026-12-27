@@ -20,9 +20,10 @@ export function voiceServices(env: NodeJS.ProcessEnv) {
     get streaming() {
       const raw = endpoint('OPENTV_VOICE_STREAMING_ASR_URL');
       const streaming = raw && new URL(raw);
-      return streaming && streaming.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(streaming.hostname)
-        ? raw : undefined;
+      // endpoint() already restricts plain HTTP to the three loopback hosts.
+      return streaming && streaming.protocol === 'http:' && streaming.port !== '0' ? raw : undefined;
     },
+    get streamingWsUrl() { return this.streaming?.replace(/^http/i, 'ws'); },
     get sensevoice() { return endpoint('OPENTV_VOICE_SENSEVOICE_URL'); },
     get whisper() { return endpoint('OPENTV_VOICE_WHISPER_URL'); },
     get dexter() { return endpoint('OPENTV_VOICE_DEXTER_URL')?.replace(/\/+$/, ''); },

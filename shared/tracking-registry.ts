@@ -138,6 +138,7 @@ export const UI_CLICK_REGISTRY = {
     view_detail: { tier: 'core', navTarget: 'modal' },
     install_skill: { tier: 'core', navTarget: 'none' },
     toggle_skill: { tier: 'core', navTarget: 'none' },
+    create_custom_skill: { tier: 'core', navTarget: 'none' },
     import_custom_skill: { tier: 'core', navTarget: 'none' },
     mount_skill: { tier: 'core', navTarget: 'none' },
   },

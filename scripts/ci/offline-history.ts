@@ -37,9 +37,9 @@ export function rollup(history: Run[], current: Run) {
 }
 
 if (import.meta.main) {
-  const [dir, summaryFile, id] = process.argv.slice(2);
+  const [dir, summaryFile, id, results] = process.argv.slice(2);
   const cache = join(dir, 'offline-history.json');
-  const sample = join(dir, 'test-results', 'flaky-events.json');
+  const sample = join(dir, results, 'flaky-events.json');
   if (existsSync(sample)) {
     const history = existsSync(cache) ? JSON.parse(readFileSync(cache, 'utf8')) : [];
     const { runs, summary } = rollup(history, { ...JSON.parse(readFileSync(sample, 'utf8')), id });

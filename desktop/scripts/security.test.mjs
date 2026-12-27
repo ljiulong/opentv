@@ -401,6 +401,12 @@ test('shell limits credentials to the live API origin and strips them on redirec
   const origin = 'http://127.0.0.1:42780';
   const headers = sidecarHeaders({}, origin + '/api/opentv/events', origin, 'fixture');
   assert.equal(headers['X-OpenTV-Token'], 'fixture');
+  const stream = 'ws://127.0.0.1:42780/api/voice-companion/streaming-asr';
+  assert.deepEqual(sidecarHeaders({}, stream, origin, 'fixture'), headers);
+  for (const url of [stream + '/other', stream + '?a=b', stream.replace('42780', '42781'),
+    stream.replace('127.0.0.1', 'localhost'), 'ws://[::1]:8082/', 'ws://127.0.0.1:42780/api/health']) {
+    assert.deepEqual(sidecarHeaders({ ...headers }, url, origin, 'fixture'), {});
+  }
   for (const url of [origin + '/mcp', origin + '/', 'http://127.0.0.1:42781/api/p', 'https://outside.invalid/api/p']) {
     assert.deepEqual(sidecarHeaders({ ...headers }, url, origin, 'fixture'), {});
   }

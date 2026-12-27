@@ -674,15 +674,15 @@ describe('OpenDesign TV Tracert Tracking Integration Tests', () => {
   });
 
   it('enforces canonical GitHub referral UTM params on OpenDesign Go links in README and install.md', async () => {
-    const cases: Array<{ file: string; expectedContent: string }> = [
-      { file: 'README.md', expectedContent: 'readme_en' },
-      { file: 'README.zh-CN.md', expectedContent: 'readme_zh' }, { file: 'README.zh-TW.md', expectedContent: 'readme_zh_tw' },
-      { file: 'README.ja.md', expectedContent: 'readme_ja' }, { file: 'README.ko.md', expectedContent: 'readme_ko' },
-      { file: 'README.id.md', expectedContent: 'readme_id' }, { file: 'README.th.md', expectedContent: 'readme_th' },
-      { file: 'README.tr.md', expectedContent: 'readme_tr' }, { file: 'README.es.md', expectedContent: 'readme_es' }, { file: 'README.de.md', expectedContent: 'readme_de' }, { file: 'install.md', expectedContent: 'install_md' },
-    ];
+    const cases = {
+      'README.md': 'readme_en', 'README.zh-CN.md': 'readme_zh', 'README.zh-TW.md': 'readme_zh_tw',
+      'README.ja.md': 'readme_ja', 'README.ko.md': 'readme_ko',
+      'README.id.md': 'readme_id', 'README.th.md': 'readme_th', 'README.tr.md': 'readme_tr',
+      'README.es.md': 'readme_es', 'README.de.md': 'readme_de', 'README.pt-BR.md': 'readme_pt_br',
+      'install.md': 'install_md',
+    };
 
-    for (const { file, expectedContent } of cases) {
+    for (const [file, expectedContent] of Object.entries(cases)) {
       const text = await readFile(path.join(REPO_ROOT, file), 'utf8');
       const matches = text.match(/https:\/\/go\.open-design\.ai[^\s)"'<>]*/g) ?? [];
       assert.ok(matches.length > 0, `Expected at least one go.open-design.ai link in ${file}`);
@@ -3281,7 +3281,7 @@ exec sleep 30`);
     assert.equal(publicSkillTrackingId({ id: 'my-secret-client-playbook', origin: 'custom' }), 'custom');
     assert.equal(publicSkillTrackingId(undefined), 'custom');
     assert.equal(publicSkillTrackingId(null), 'custom');
-
+    assert.deepEqual(UI_CLICK_REGISTRY.skill_marketplace.create_custom_skill, { tier: 'core', navTarget: 'none' });
     const sanitized = sanitizeTrackingProperties({
       skill_id: publicSkillTrackingId({ id: 'private-name', origin: 'custom' }),
       category: 'film-directing',

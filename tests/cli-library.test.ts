@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import JSZip from 'jszip';
 import { ProjectStore } from '../server/projects/store.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
+import { childCompileCache } from './fixtures/compile-cache.ts';
 
 const hostedHealth = { ok: true, version: '0.1.13', ffmpegAvailable: false, ffprobeAvailable: false };
 
@@ -23,6 +24,7 @@ async function fixture(t: TestContext) {
   const binding = path.join(home, '.opentv.json');
   const out = path.join(home, 'final.opendesign-tv.zip');
   const env = {
+    ...childCompileCache(rawProcessEnv()),
     HOME: home, USERPROFILE: home, SystemRoot: rawProcessEnv().SystemRoot, OPENTV_HOME: profile,
     OPENTV_CONFIG_PATH: path.join(profile, 'config.json'), OPENTV_TELEMETRY: '0',
     OPENTV_PRISM_ENV: 'off', OPENTV_AUTO_CONNECT_MCP: '0',

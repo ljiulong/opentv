@@ -24,7 +24,7 @@
 
 <div align="center">
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [ภาษาไทย](README.th.md) · **Türkçe** · [Español](README.es.md) · [Deutsch](README.de.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [ภาษาไทย](README.th.md) · **Türkçe** · [Español](README.es.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md)
 
 </div>
 
@@ -107,15 +107,17 @@ Kaynak koddan çalıştırmak için **Node.js `>= 22.19.0`** ve **FFmpeg / FFpro
 ```sh
 git clone https://github.com/nexu-io/opentv.git
 cd opentv && npm install && npm run build
-cd desktop && npm install && npm run dev
+npm --prefix desktop install && npm --prefix desktop run dev
 ```
 
-### 2. 22 Yerel Kodlama Ajanını Tek Komutla Bağlayın (BYOA)
+### 2. Yerel Bir Kodlama Ajanını Bağlayın (BYOA)
 
-Bu komut ajan ortamınızı yapılandırır, yerleşik Skill’leri kurar ve MCP bağlantısını (handshake) doğrular ([`install.md`](install.md) dosyasına veya Studio içindeki `/mcp-hub` sayfasına bakın):
+İki komutu da deponun kök dizininde (`desktop/` klasörünü içeren dizinde) çalıştırın. Masaüstü uygulaması hâlâ çalışıyorsa kök dizinde ikinci bir terminal açın. Başka bir ajan için `codex` yerine `claude`, `agy`, `cursor`, `opencode`, `workbuddy` veya `dsh` gibi tek bir ana makine adı yazın.
+
+Kurulum, yerleşik Skill’leri yükler ve yerel MCP sunucusunu sınar. Çıktıda `agentRegistration` varsa Studio’da `/mcp-hub` sayfasından istemcinize uygun yapılandırmayı seçin veya aktarım ayarlarını [`install.md`](install.md) dosyasındaki yönergelere göre girin. Bağlantıyı doğrulamak için istemcide MCP’yi yenileyip `opentv_list_projects` komutunu çalıştırın.
 
 ```sh
-npm run setup -- --host codex   # diğerleri: claude | agy | cursor | opencode | workbuddy | deepseek
+npm run setup -- --host codex
 npm run mcp:check
 ```
 
@@ -396,7 +398,7 @@ Senaryoyu ve storyboard’u bir kez hazırlayın; ilk **100 bin dolarlık hit di
 
 ### Yerel Ajanınızı Bağlayın (QR Yok · Özel `/mcp-hub`)
 
-OpenTV’yi arayüz açmadan, yönetilen Stdio (`~/.opentv/run-mcp.mjs`) veya Streamable HTTP (`http://127.0.0.1:41730/mcp`) üzerinden ajanınızla yönetebilirsiniz. OAuth QR kodu gerekmez, yerel dosyalar doğrudan içe aktarılır ve yerel çalıştırmada sınır yoktur. SHA-256 ile iyimser kilitleme kullanılır, render zaman aşımı 1200 saniyedir. `npm run setup -- --host <agent>` komutunu çalıştırın veya `/mcp-hub` sayfasını açın:
+OpenTV’yi arayüz açmadan, yönetilen Stdio (`~/.opentv/run-mcp.mjs`) veya Streamable HTTP (`http://127.0.0.1:41730/mcp`) üzerinden ajanınızla yönetebilirsiniz. OAuth QR kodu gerekmez, yerel dosyalar doğrudan içe aktarılır ve yerel çalıştırmada sınır yoktur. SHA-256 ile iyimser kilitleme kullanılır, render zaman aşımı 1200 saniyedir. `npm run setup -- --host codex` komutunu çalıştırın veya `/mcp-hub` sayfasını açın:
 
 <p>
   <a href="#codex-setup"><img src="docs/assets/readme/agents/codex-badge.svg" width="138" height="32" alt="Codex CLI" /></a>&nbsp;&nbsp;
@@ -434,7 +436,9 @@ OpenTV’yi arayüz açmadan, yönetilen Stdio (`~/.opentv/run-mcp.mjs`) veya St
 - <a id="codex-setup"></a>**Codex CLI**: `npm run setup -- --host codex` (veya `http://127.0.0.1:41730/mcp` + `tool_timeout_sec = 1200`)
 - <a id="claude-setup"></a>**Claude Code**: `npm run setup -- --host claude`, ardından `/mcp`
 - <a id="antigravity-setup"></a>**Antigravity**: `npm run setup -- --host agy`
-- <a id="deepseek-setup"></a>**DeepSeek (DSH) / WorkBuddy / ChatGPT**: `npm run setup -- --host deepseek|workbuddy|chatgpt` veya `/mcp-hub` sayfasından kopyalayın
+- <a id="deepseek-setup"></a>**DeepSeek (DSH)** — `npm run setup -- --host dsh` veya `/mcp-hub` sayfasından kopyalayın
+- **WorkBuddy** — `npm run setup -- --host workbuddy`
+- **[ChatGPT ↗](https://developers.openai.com/plugins/deploy/connect-chatgpt)**
 
 <a id="manual-mcp"></a>
 
@@ -442,8 +446,8 @@ OpenTV’yi arayüz açmadan, yönetilen Stdio (`~/.opentv/run-mcp.mjs`) veya St
 {
   "mcpServers": {
     "opentv": {
-      "command": "node",
-      "args": ["--experimental-strip-types", "/absolute/path/to/opentv/mcp/index.ts"]
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/.opentv/run-mcp.mjs"]
     }
   }
 }

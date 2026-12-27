@@ -211,7 +211,7 @@ export type ModalState =
   | { kind: 'link-folder' }
   | { kind: 'missing-assets'; items: MissingArchiveAsset[] }
   | { kind: 'sculta-3d'; initialAssetPath?: string }
-  | { kind: 'director-3d'; nodeId: string }
+  | { kind: 'director-3d' | 'expand-image'; nodeId: string }
   | { kind: 'video-editor'; nodeId: string; initialTimeline?: CanvasNodeData['editorTimeline'] }
   | { kind: 'provider-setup'; pendingAction?: ProviderSetupPendingAction };
 
@@ -296,7 +296,7 @@ const STALE_TRIGGER_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
   'audioTrackKind',
   'seed',
   'presets',
-  'inputAssets', 'imageMask', 'referenceLinks',
+  'inputAssets', 'imageMask', 'imageExpand', 'referenceLinks',
   'scriptShots',
   'outputAssets',
   'outputText',
@@ -4682,10 +4682,9 @@ function createAppStore(
       set({ modal: { kind: 'export', tab: section === 'bundle' ? 'bundle' : 'video' } });
     } else if (kind === 'sculta-3d') {
       set({ modal: { kind: 'sculta-3d', initialAssetPath: section } });
-    } else if (kind === 'director-3d') {
-      set({ modal: { kind: 'director-3d', nodeId: section ?? '' } });
-    } else if (kind === 'video-editor') {
-      set({ modal: { kind: 'video-editor', nodeId: section ?? '' } });
+    } else if (kind === 'director-3d' || kind === 'expand-image' || kind === 'video-editor') {
+      if (kind === 'expand-image') trackUiClick('overlay', 'open_modal', { modal_kind: kind });
+      set({ modal: { kind, nodeId: section ?? '' } });
     } else {
       set({ modal: { kind } as ModalState });
     }

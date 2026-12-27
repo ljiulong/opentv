@@ -4,14 +4,35 @@ inputs:
   suite:
     description: Stable pool and shard identifier
     required: true
+  run:
+    description: Take the sample from this workflow run instead of the current job
+  results:
+    description: Directory under RUNNER_TEMP with the current job's sample
+    default: test-results
 runs:
   using: composite
   steps:
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    # Several suites can report in one job, so drop the previous one's history. A partial
+    # re-run keeps earlier attempts of the other suites. Take the latest attempt of this one.
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: ${{ inputs.run }}
+        SUITE: ${{ inputs.suite }}
+        RESULTS: ${{ inputs.run != '' && format('offline-{0}', inputs.suite) || inputs.results }}
+      run: |
+        rm -f "$RUNNER_TEMP/offline-history.json"
+        echo "OFFLINE_RESULTS=$RESULTS" >> "$GITHUB_ENV"
+        [[ -n "$RUN" ]] || exit 0
+        name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" \
+          --jq "[.artifacts[].name | select(startswith(\"offline-$SUITE-\"))] | max_by(split(\"-\") | last | tonumber) // empty")
+        [[ -z "$name" ]] || gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "$name" -D "$RUNNER_TEMP/$RESULTS"
+    - if: inputs.run == ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       continue-on-error: true
       with:
         name: offline-${{ inputs.suite }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/test-results/flaky-events.json
+        path: ${{ runner.temp }}/${{ inputs.results }}/flaky-events.json
         retention-days: 14
         if-no-files-found: warn
     # GitHub scopes cache writes to this ref. A new PR can read the base history.
@@ -22,7 +43,7 @@ runs:
         key: offline-v1-${{ inputs.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: offline-v1-${{ inputs.suite }}-
     - shell: bash
-      run: node --experimental-strip-types scripts/ci/offline-history.ts "$RUNNER_TEMP" "$GITHUB_STEP_SUMMARY" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      run: node --experimental-strip-types scripts/ci/offline-history.ts "$RUNNER_TEMP" "$GITHUB_STEP_SUMMARY" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$OFFLINE_RESULTS"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/offline-history.json

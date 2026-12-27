@@ -193,53 +193,25 @@ class PrismDevWarpClient:
             )
         return info
 
-    def get_editorial(self) -> dict[str, Any]:
-        url = _join_warp_path(
-            self.config.machine_warp_url,
-            f"/api/machine/{API_VERSION}/editorial",
-            query={
-                "workspaceId": self.config.workspace_id,
-                "resourceId": self.config.resource_id,
-                "environment": "dev",
-            },
-        )
+    def query_editorial(self, kind: str, **fields: str) -> dict[str, Any]:
         return self._request_json(
-            url,
-            method="GET",
+            _join_warp_path(
+                self.config.machine_warp_url, f"/api/machine/{API_VERSION}/editorial",
+                {"resourceId": self.config.resource_id, "kind": kind, **fields},
+            ),
             warp_token=self.config.machine_warp_token,
             include_prism_auth=True,
         )
 
-    def publish_editorial_dev(
-        self,
-        *,
-        content: dict[str, Any],
-        default_locale: str,
-        schema_id: str | None = None,
-        base_version_id: str | None = None,
-        commit_message: str,
-    ) -> dict[str, Any]:
-        url = _join_warp_path(self.config.machine_warp_url, f"/api/machine/{API_VERSION}/editorial")
-        payload: dict[str, Any] = {
-            "workspaceId": self.config.workspace_id,
-            "resourceId": self.config.resource_id,
-            "environment": "dev",
-            "channel": "default",
-            "action": "publish_dev",
-            "defaultLocale": default_locale,
-            "content": content,
-            "commitMessage": commit_message,
-        }
-        if schema_id:
-            payload["schemaId"] = schema_id
-        if base_version_id:
-            payload["baseVersionId"] = base_version_id
+    def command(self, operation: str, version_id: str, **fields: Any) -> dict[str, Any]:
+        if operation not in {"create-version", "replace-contents", "publish-dev"}:
+            raise PrismWarpError("Unsupported preview operation")
         return self._request_json(
-            url,
+            _join_warp_path(self.config.machine_warp_url, f"/api/machine/{API_VERSION}/editorial"),
             method="POST",
             warp_token=self.config.machine_warp_token,
             include_prism_auth=True,
-            payload=payload,
+            payload={**fields, "resourceId": self.config.resource_id, "versionId": version_id, "operation": operation},
         )
 
     def upload_file(self, file_path: Path, *, folder: str | None = None) -> dict[str, Any]:

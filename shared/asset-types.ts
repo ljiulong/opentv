@@ -28,6 +28,8 @@ export type AssetRole =
   | 'output';
 
 export interface AssetRef {
+  /** This expanded image was kept without restoring the original pixels. */
+  originalMissing?: true;
   /** Snapshot of this image's creation, independent of subsequent node edits.
    * Advisory only. This is not a provider verification or moderation result. */
   imageOrigin?: {

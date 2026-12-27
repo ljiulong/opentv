@@ -120,6 +120,7 @@ test('generic host handoffs use the managed launcher for authenticated Studio wi
   assert.equal(result.transport, 'stdio');
   assert.ok(result.agentRegistration && 'args' in result.agentRegistration.transport);
   assert.deepEqual(result.agentRegistration.transport.args, [result.launcherPath]);
+  assert.match(result.notes.join(' '), /\/mcp-hub/);
   assert.ok(!JSON.stringify(result).includes(session.token));
   const custom = await setupMcpHost({ ...options, endpoint: 'http://localhost:42000/mcp' });
   assert.equal(custom.transport, 'http');

@@ -316,8 +316,123 @@ test('URL and upload share verified content, keep the clip range, and remove eve
   assert.equal((await readdir(dir)).length, 3);
 });
 
+test('duplicating a run preserves the latest saved image choice without editing the source', async t => {
+  const { service, store, request, dir } = await fixture(t);
+  const { analysis } = await service.analyzeReference({ storyText });
+  const analysisId = analysis.id;
+  const first = await service.draftScript({ analysisId });
+  first.characters[0].photoUrl = `/api/remake/adapt/${analysisId}/media/cast.png`;
+  await writeFile(path.join(dir, analysisId, 'cast.png'), 'original portrait');
+  const source = await service.buildWorkflow({ analysisId, draft: first, imageModel: 'image-a', imageProviderId: 'provider-a' });
+  const { projectId, canvasId } = source;
+  const runId = source.runId!;
+  let draft = (await service.getSession(analysisId, runId)).draft!;
+  const canvas = await store.getCanvas(projectId, canvasId);
+  const editor = canvas.nodes.find(n => n.id === 'adapt-editor')!;
+  const portrait = canvas.nodes.find(n => n.type === 'image' && n.data.outputAssets?.length)?.data.outputAssets?.[0];
+  assert.ok(portrait);
+  const asset = path.join((await store.getProject(projectId)).rootDir, portrait.relativePath);
+  let updatedAt = source.imageChoiceUpdatedAt!;
+  for (const [imageModel, imageProviderId] of [
+    ['image-a', 'provider-b'], ['image-b', 'provider-c'], ['image-c', undefined],
+  ] as const) {
+    const choice = { imageModel, imageProviderId, imageChoiceUpdatedAt: ++updatedAt };
+    editor.data.adaptProduction = { ...editor.data.adaptProduction!, ...choice };
+    await store.updateCanvas(projectId, canvasId, { nodes: canvas.nodes });
+    const before = await store.getCanvas(projectId, canvasId);
+    const original = await service.getSession(analysisId, runId);
+    assert.equal(original.workflow?.imageModel, imageModel);
+    assert.equal(original.workflow?.imageProviderId, imageProviderId);
+    // Duplicate once while the draft is stale, then again after a successful PATCH.
+    const checkCopy = async (expectedDraft: AdaptDraft) => {
+      const copy = await service.duplicateRun(analysisId, runId);
+      assert.equal(copy.imageChoiceUpdatedAt, choice.imageChoiceUpdatedAt);
+      assert.equal(copy.imageModel, imageModel);
+      assert.equal(copy.imageProviderId, imageProviderId);
+      const built = await service.buildWorkflow({ analysisId, runId: copy.runId });
+      assert.notEqual(built.projectId, projectId);
+      assert.equal(built.imageModel, imageModel);
+      assert.equal(built.imageProviderId, imageProviderId);
+      assert.deepEqual(await store.getCanvas(projectId, canvasId), before);
+      const after = await service.getSession(analysisId, runId);
+      assert.deepEqual(after.draft, expectedDraft);
+      assert.deepEqual(after.workflow, original.workflow);
+      assert.equal(await readFile(asset, 'utf8'), 'original portrait');
+    };
+    await checkCopy(draft);
+    const saved = await request(analysisId + '/draft', { ...draft, ...choice }, 'PATCH');
+    assert.equal(saved.status, 200);
+    draft = (await saved.json() as { draft: AdaptDraft }).draft;
+    assert.equal(draft.imageChoiceUpdatedAt, choice.imageChoiceUpdatedAt);
+    assert.equal(draft.imageModel, imageModel);
+    assert.equal(draft.imageProviderId, imageProviderId);
+    await checkCopy(draft);
+  }
+  await service.saveDraft(analysisId, {
+    ...draft, imageModel: 'image-d', imageProviderId: 'provider-d',
+    imageChoiceUpdatedAt: updatedAt + 1, imageChoicePendingSync: true,
+  });
+  const newer = await service.duplicateRun(analysisId, runId);
+  assert.equal(newer.imageModel, 'image-d');
+  assert.equal(newer.imageProviderId, 'provider-d');
+  assert.equal(newer.imageChoicePendingSync, undefined);
+  await service.saveDraft(analysisId, {
+    ...draft, imageModel: 'pending', imageChoiceUpdatedAt: undefined, imageChoicePendingSync: true,
+  });
+  assert.equal((await service.duplicateRun(analysisId, runId)).imageModel, 'pending');
+});
+
+test('duplicates remain editable and buildable after a canvas choice fails draft validation', async t => {
+  const { service, store, request } = await fixture(t);
+  const { analysis: { id: analysisId } } = await service.analyzeReference({ storyText });
+  const source = await service.buildWorkflow({ analysisId, imageModel: 'image-a', imageProviderId: 'provider-a' });
+  const { projectId, canvasId, runId } = source;
+  const draft = (await service.getSession(analysisId, runId)).draft!;
+  const canvas = await store.getCanvas(projectId, canvasId);
+  const editor = canvas.nodes.find(n => n.id === 'adapt-editor')!;
+  for (const [imageModel, imageProviderId] of [
+    ['Custom Model', 'provider-b'], ['test+v2', 'provider-b'], ['image-b', 'x'.repeat(257)],
+  ]) {
+    const choice = { imageModel, imageProviderId, imageChoiceUpdatedAt: source.imageChoiceUpdatedAt! + 1 };
+    editor.data.adaptProduction = { ...editor.data.adaptProduction!, ...choice };
+    await store.updateCanvas(projectId, canvasId, { nodes: canvas.nodes });
+    assert.equal((await request(analysisId + '/draft', { ...draft, ...choice }, 'PATCH')).status, 400);
+    const duplicate = await request(`${analysisId}/runs/${runId}/duplicate`, {});
+    assert.equal(duplicate.status, 201);
+    const { draft: copy } = await duplicate.json() as { draft: AdaptDraft };
+    const edit = await request(analysisId + '/draft', { ...copy, adaptedTitle: 'Edited' }, 'PATCH');
+    assert.equal(edit.status, 200);
+    const { draft: edited } = await edit.json() as { draft: AdaptDraft };
+    assert.equal(edited.imageModel, draft.imageModel);
+    assert.equal(edited.imageProviderId, draft.imageProviderId);
+    assert.equal(edited.imageChoiceUpdatedAt, draft.imageChoiceUpdatedAt);
+    const build = await request('build-workflow', { analysisId, runId: copy.runId, draft: edited });
+    assert.equal(build.status, 201);
+  }
+});
+
+test('duplicating an intact draft tolerates damaged workflow or project metadata', async t => {
+  const { service, store, dir } = await fixture(t);
+  const { analysis: { id: analysisId } } = await service.analyzeReference({ storyText });
+  const source = await service.buildWorkflow({ analysisId, imageModel: 'image-a', imageProviderId: 'provider-a' });
+  const runId = source.runId!;
+  const draft = (await service.getSession(analysisId, runId)).draft!;
+  const project = await store.getProject(source.projectId);
+  const workflowFile = path.join(dir, analysisId, 'runs', runId, 'workflow.json');
+  const projectFile = path.join(project.rootDir, 'project.json');
+  for (const [file, contents] of [[workflowFile, '{'], [projectFile, '{'], [projectFile, '{}']]) {
+    const original = await readFile(file);
+    await writeFile(file, contents);
+    const copy = await service.duplicateRun(analysisId, runId);
+    assert.equal(copy.imageModel, draft.imageModel);
+    assert.equal(copy.imageProviderId, draft.imageProviderId);
+    assert.equal(await readFile(file, 'utf8'), contents);
+    await writeFile(file, original);
+  }
+});
+
 test('concurrent builds fork a bound run and snapshot failures propagate', async t => {
-  const { service, store } = await fixture(t);
+  const { service, store, dir } = await fixture(t);
   const { analysis } = await service.analyzeReference({ storyText });
   const analysisId = analysis.id;
   const draft = await service.draftScript({ analysisId });
@@ -334,13 +449,21 @@ test('concurrent builds fork a bound run and snapshot failures propagate', async
   await assert.rejects(service.buildWorkflow({ analysisId, draft }), { code: 'EEXIST' });
   assert.equal((await store.listProjects()).length, 2);
   const retry = await service.duplicateRun(analysisId, a.runId!);
+  const workflowFile = path.join(dir, analysisId, 'runs', retry.runId!, 'workflow.json');
+  const marker = path.join(workflowFile, 'keep.txt');
   store.createProject = async input => {
     const result = await create(input);
-    await mkdir(path.join(store.projectsRoot, '.adaptations', analysisId, 'runs', retry.runId!, 'workflow.json'));
+    await mkdir(workflowFile);
+    await writeFile(marker, 'existing data');
     return result;
   };
-  await assert.rejects(service.buildWorkflow({ analysisId, runId: retry.runId }), { code: 'EISDIR' });
-  assert.equal((await store.listProjects()).length, 2);
+  await assert.rejects(service.buildWorkflow({ analysisId, runId: retry.runId }), {
+    code: process.platform === 'win32' ? 'EPERM' : 'EISDIR',
+    syscall: 'rename',
+    dest: workflowFile,
+  });
+  assert.equal(await readFile(marker, 'utf8'), 'existing data');
+  assert.deepEqual((await store.listProjects()).map(p => p.id).sort(), [a.projectId, b.projectId].sort());
 });
 
 test('list caps at 100 while exact reuse can still find an older source', async t => {

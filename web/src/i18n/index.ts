@@ -85,6 +85,21 @@ const ja = { ...en, creationFailure: creationFailure['ja-JP'], missingVideoNodes
     summary: (images: number, videos: number, audio: number) => `参照画像 ${images} 枚 · 動画 ${videos} 件 · 音声 ${audio} 件`,
   },
   upscale: { resume: '既存の Runway タスクを照会して結果を取得します。画像は再送信しません。', replace: '元画像を再送信して新しいタスクを開始します。Runway で再度料金が発生する場合があります。', retry: '前回の送信結果は不明です。Runway で確認し、二重課金の可能性を承知の上で再送信します。', reused: 'すべての結果を再利用', limits: 'Runway はエンコード後 5 MiB 以下、各辺 300～8000 px の画像 1 枚に対応します。出力は 2530 万画素以下にしてください。', confirm: '送信前に画像と送信先を確認してください。Runway の料金が発生する場合があります。', image: '元画像 1 枚', output: '出力予定', setup: '設定で Runway の専用 API キーを入力して有効にしてください。' },
+  imageExpand: {
+    action: 'AI 拡張',
+    hint: '端や角をドラッグするか、比率を選択してください。元の画像はそのまま残り、周囲だけを AI が描きます。',
+    stage: '拡張範囲', edge: (names: string) => `${names}をドラッグ`,
+    edges: { left: '左', right: '右', top: '上', bottom: '下' },
+    ratio: 'アスペクト比', free: '自由', reset: 'リセット', model: 'モデル', resolution: '解像度', count: '枚数',
+    prompt: '追加したい内容（任意）', promptHint: '例：左側に砂浜、上に広い夕焼け空',
+    noModel: '画像編集に対応するモデルがありません。設定で追加してください。',
+    run: '拡張する', suffix: '拡張', failed: '画像を準備できませんでした。もう一度お試しください。',
+    unrestored: '元の画像を戻せなかったため、モデルが返した画像をそのまま表示しています。',
+    unrestoredBatch: (items: number[]) => items.length
+      ? `${items.join('、')} 枚目の画像で元の画像を復元できませんでした。`
+      : 'このグループの一部の画像で元の画像を復元できませんでした。',
+    instruction: en.imageExpand.instruction,
+  },
   imageMask: {
     first: '先頭画像', confirm: '選択したチャンネルに次の素材を送信して部分編集しますか？',
     upload: 'PNG マスク',
@@ -159,6 +174,21 @@ const ko = { ...en, creationFailure: creationFailure['ko-KR'], missingVideoNodes
     summary: (images: number, videos: number, audio: number) => `참조 이미지 ${images}장 · 동영상 ${videos}개 · 오디오 ${audio}개`,
   },
   upscale: { resume: '기존 Runway 작업을 조회하고 결과를 가져옵니다. 이미지를 다시 보내지 않습니다.', replace: '원본을 다시 보내 새 작업을 시작합니다. Runway에서 다시 요금이 청구될 수 있습니다.', retry: '이전 제출 결과가 불분명합니다. Runway에서 확인했으며 중복 과금 가능성을 이해하고 다시 제출합니다.', reused: '모든 결과 재사용', limits: 'Runway 원본은 인코딩 후 5 MiB 이하, 각 변 300~8000 px인 이미지 한 장이어야 합니다. 출력은 2530만 픽셀 이하여야 합니다.', confirm: '전송 전에 원본과 전송 대상을 확인하세요. Runway에서 요금이 부과될 수 있습니다.', image: '원본 이미지 1장', output: '예상 출력', setup: '설정에서 별도 API 키로 Runway를 활성화하세요.' },
+  imageExpand: {
+    action: 'AI 확장',
+    hint: '가장자리나 모서리를 끌거나 비율을 선택하세요. 원본 이미지는 그대로 두고 주변만 AI가 그립니다.',
+    stage: '확장 영역', edge: (names: string) => `${names} 끌기`,
+    edges: { left: '왼쪽', right: '오른쪽', top: '위쪽', bottom: '아래쪽' },
+    ratio: '화면 비율', free: '자유', reset: '초기화', model: '모델', resolution: '해상도', count: '장수',
+    prompt: '추가할 내용(선택)', promptHint: '예: 왼쪽에 해변, 위쪽에 넓은 노을 하늘',
+    noModel: '이미지 편집을 지원하는 모델이 없습니다. 설정에서 추가하세요.',
+    run: '확장하기', suffix: '확장', failed: '이미지를 준비하지 못했습니다. 다시 시도하세요.',
+    unrestored: '원본 픽셀을 되돌리지 못해 모델이 반환한 이미지를 그대로 표시합니다.',
+    unrestoredBatch: (items: number[]) => items.length
+      ? `${items.join(', ')}번 이미지에서 원본 픽셀을 복원하지 못했습니다.`
+      : '이 묶음에서 하나 이상의 이미지에 원본 픽셀을 복원하지 못했습니다.',
+    instruction: en.imageExpand.instruction,
+  },
   imageMask: {
     first: '첫 이미지', confirm: '다음 입력을 선택한 채널에 보내 마스크 편집을 진행할까요?',
     upload: 'PNG 마스크',

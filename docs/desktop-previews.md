@@ -32,7 +32,7 @@ node scripts/ci/preview-plane.ts --pr 123 --run 456
 node scripts/ci/preview-plane.ts --pr 123 --run 456 --apply OPEND-1234
 ```
 
-脚本要求当前非草稿 PR、预览运行成功、当前提交的包及截图未过期，且两条 CI 工作流均成功。OpenTV checks 必须实际通过。若 Windows platform tests 跳过，仅当同一次运行的 Check Windows test scope 成功时才放行，证据会标注 `Windows platform tests (skipped by scope)`。脚本查找唯一的“待测试”或“Ready for QA”状态，先写评论，再改状态。若状态更新失败，重跑同一条命令会复用已有证据评论。关闭的工单不会流转。两次独立构建请分别提交证据。
+脚本要求当前非草稿 PR、预览运行成功、当前提交的包及截图未过期，且 OpenTV CI 工作流成功。OpenTV checks 必须实际通过。若 Windows platform tests 跳过，仅当同一次运行的 Plan checks 成功时才放行，证据会标注 `Windows platform tests (skipped by scope)`。脚本查找唯一的“待测试”或“Ready for QA”状态，先写评论，再改状态。若状态更新失败，重跑同一条命令会复用已有证据评论。关闭的工单不会流转。两次独立构建请分别提交证据。
 
 ## 每日测试包
 

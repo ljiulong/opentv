@@ -52,6 +52,7 @@ interface NodeFrameProps {
   layoutSignature?: string;
   eyebrowRight?: string;
   onPreview?: () => void;
+  onExpand?: () => void;
   retryPreview?: () => void;
   children: React.ReactNode;
 }
@@ -67,6 +68,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
   layoutSignature,
   eyebrowRight,
   onPreview,
+  onExpand,
   retryPreview,
   children,
 }) => {
@@ -429,6 +431,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
           queued={isQueued}
           runDisabledReason={runDisabledReason}
           onPreview={previewKey && readyPreview !== previewKey ? undefined : onPreview}
+          onExpand={previewKey && readyPreview !== previewKey ? undefined : onExpand}
         />
       )}
 

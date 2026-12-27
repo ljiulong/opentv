@@ -17,7 +17,7 @@ import { getWindowsInstallationDirName } from 'app-builder-lib/out/targets/targe
 import { stageH3, useBundledEncoder } from './build-h3.mjs';
 import { generateLicenses } from './licenses.mjs';
 
-test('storage scans and native confirmation copy stay out of the startup import graph', async () => {
+test('storage, native confirmations and MCP deep links stay out of the startup import graph', async () => {
   const { metafile } = await build({
     absWorkingDir: path.resolve(import.meta.dirname, '..'),
     entryPoints: ['src/main.ts'], outdir: 'dist', platform: 'node', format: 'esm',
@@ -31,7 +31,8 @@ test('storage scans and native confirmation copy stay out of the startup import 
   }
   const copy = metafile.inputs['src/storage.ts'].imports.find(dep => dep.path === '../shared/storage.ts');
   assert.equal(copy?.kind, 'dynamic-import', 'a scan must not load confirmation strings');
-  for (const file of ['src/storage.ts', '../shared/storage.ts', '../shared/update-cache-text.json']) {
+  assert.ok(eager.has('../shared/web-external-url.ts'), 'keep the web popup guard available at startup');
+  for (const file of ['src/storage.ts', '../shared/storage.ts', '../shared/update-cache-text.json', '../shared/external-urls.ts']) {
     assert.ok(metafile.inputs[file], file + ' should be bundled');
     assert.ok(!eager.has(file), file + ' should load on demand');
   }

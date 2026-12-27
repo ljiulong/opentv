@@ -294,8 +294,8 @@ export async function confirmLibrary(location: ProjectsLocation, env: NodeJS.Pro
       if (copy) {
         const previous = location.knownRoots.at(-1);
         if (!previous?.id || !previous.volumeId || !matches(identifyLibrary(previous.path), previous)) problem('replaced');
-        await probe(location.dir);
-        guard = await (await import('./migrationGuard.ts')).guardCopy([previous.path, location.dir]);
+        const completed = await probe(location.dir);
+        guard = await (await import('./migrationGuard.ts')).guardCopy([previous.path, location.dir], completed);
       }
       const list = await inventory(location.dir);
       return copy ? (await loadMigration()).restartDigest(location, location.dir, list.digest, 'check') : list.digest;

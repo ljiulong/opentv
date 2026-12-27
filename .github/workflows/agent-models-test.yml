@@ -1,84 +1,25 @@
 name: Agent models
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - 'server/agents/**'
-      - 'server/providers/**'
-      - 'server/projects/account-models.ts'
-      - 'server/index.ts'
-      - 'shared/agent-*'
-      - 'shared/model-*'
-      - 'shared/types.ts'
-      - 'web/src/components/agent/**'
-      - 'web/src/components/settings/**'
-      - 'web/src/platform/**'
-      - 'web/src/store/useAppStore.ts'
-      - 'web/src/store/agentSend.ts'
-      - 'tests/agent-models/**'
-      - 'tests/agents/**'
-      - 'tests/helpers/browser.ts'
-      - 'tests/agent-stream-ui.test.ts'
-      - 'tests/pi-*.test.ts'
-      - 'scripts/test-*.mjs'
-      - 'package*.json'
-      - 'tsconfig*.json'
-      - '.github/workflows/agent-models-test.yml'
-      - '.github/actions/setup-test-browser/**'
-      - '!**/*.md'
-  push:
-    branches: [main]
-    paths:
-      - 'server/agents/**'
-      - 'server/providers/**'
-      - 'server/projects/account-models.ts'
-      - 'server/index.ts'
-      - 'shared/agent-*'
-      - 'shared/model-*'
-      - 'shared/types.ts'
-      - 'web/src/components/agent/**'
-      - 'web/src/components/settings/**'
-      - 'web/src/platform/**'
-      - 'web/src/store/useAppStore.ts'
-      - 'web/src/store/agentSend.ts'
-      - 'tests/agent-models/**'
-      - 'tests/agents/**'
-      - 'tests/helpers/browser.ts'
-      - 'tests/agent-stream-ui.test.ts'
-      - 'tests/pi-*.test.ts'
-      - 'scripts/test-*.mjs'
-      - 'package*.json'
-      - 'tsconfig*.json'
-      - '.github/workflows/agent-models-test.yml'
-      - '.github/actions/setup-test-browser/**'
-      - '!**/*.md'
   schedule:
     - cron: '23 4 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: agent-models-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  group: agent-models-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   test:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
-        # PRs and pushes to main: Linux + Windows. macOS runners are scarce
-        # (jobs get cancelled before starting under capacity pressure), so macOS
-        # runs only on the nightly schedule and manual dispatch.
-        os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-24.04","windows-latest"]' || '["ubuntu-24.04","windows-latest","macos-latest"]') }}
-    runs-on: >-
-      ${{
-        matrix.os == 'macos-latest' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'opentv-macos-arm64' || 'macos-latest') ||
-        matrix.os
-      }}
+        # PRs and the merge queue run these on Linux and Windows in ci.yml.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os == 'macos-latest' && 'opentv-macos-arm64' || matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

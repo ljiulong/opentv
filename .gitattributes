@@ -32,9 +32,13 @@ examples/comic-drama-cyber-changan/final.mp4 -filter binary
 examples/last-ferry/cassette.glb -filter binary
 examples/sets/cyber-street-lamp.glb -filter binary
 examples/sets/hero-prop-pedestal.glb -filter binary
+examples/sets/hospital-corridor.glb -filter binary
 examples/sets/interior-stage-room.glb -filter binary
 examples/sets/scifi-airlock-door.glb -filter binary
+examples/sets/skyline-penthouse.glb -filter binary
+examples/sets/storm-deck-helipad.glb -filter binary
 examples/sets/subway-platform.glb -filter binary
+examples/sets/sun-gate-hall.glb -filter binary
 examples/sets/tang-pavilion-base.glb -filter binary
 examples/short-drama-neon-rain/assets/videos/final-1797276721489.mp4 -filter binary
 examples/short-drama-neon-rain/assets/videos/neon-vid-1-1-f1b770.mp4 -filter binary

@@ -5,6 +5,7 @@ import { statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { digest, lockGuard, Reservations } from './media-guard.ts';
+import type { ImageExpand } from '../../shared/image-expand.ts';
 import type { AssetRef, CanvasDocument, CanvasNode } from '../../shared/types.ts';
 import type { ExecutionReceipt } from './execution-guard.ts';
 import type { ProviderGatewayLike } from './executor.ts';
@@ -26,6 +27,7 @@ type Batch = Scope & {
   warnedFor?: string; jobId: string; operation?: string;
   operations?: string[];
   staleRecoveryTake?: string;
+  expand?: ImageExpand;
 };
 
 export function imageLedger(root: string, canvasId: string, nodeId: string) {
@@ -263,6 +265,11 @@ export class ImageBatch {
     this.start = 0;
     this.batch = { id, jobId, operation, operations: operation ? [operation] : [], total, inputFingerprint, accountHash: '', model: '',
       items: Array.from({ length: total }, (_, i) => fresh(id, i)) };
+  }
+
+  /** Recovery reads the submitted geometry here, because the draft may have changed since. */
+  rememberExpand(expand?: ImageExpand) {
+    this.batch.expand = expand;
   }
 
   localFrame() {

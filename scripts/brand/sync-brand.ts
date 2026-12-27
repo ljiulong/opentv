@@ -108,7 +108,7 @@ export function brandEdits(root: string) {
 
   const latest = `${internal.updateFeedOrigin}/${internal.updateFeedPrefix}/stable/latest/${artifactPrefix}-`;
   const cli = 'skills/opentv-cli/SKILL.md';
-  for (const file of ['README.md', 'README.zh-CN.md', 'README.zh-TW.md', 'README.ja.md', 'README.ko.md', 'README.id.md', 'README.th.md', 'README.tr.md', 'README.es.md', 'README.de.md', cli]) {
+  for (const file of ['README.md', 'README.zh-CN.md', 'README.zh-TW.md', 'README.ja.md', 'README.ko.md', 'README.id.md', 'README.th.md', 'README.tr.md', 'README.es.md', 'README.de.md', 'README.pt-BR.md', cli]) {
     const source = read(file);
     const section = file === cli ? source : source.match(/<a id="quick-start"><\/a>[\s\S]*?(?=\n<a id=|$)/)?.[0];
     if (!section) throw new Error(`Missing Quick Start in ${file}`);

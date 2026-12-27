@@ -20,15 +20,14 @@ import { monitorDesktopStalls, monitorHeap } from './desktop-watchdog.ts';
 import { membershipRoutes } from './tv-membership.ts';
 import { rechargeRoutes } from './recharge.ts';
 import { desktopPolicy, desktopConsentChanged, desktopFailure } from './desktop-diagnostics.ts';
-import { mountLazyVoice } from './lazy-voice.ts';
+import { createVoiceHttpServer, mountLazyVoice } from './lazy-voice.ts';
 import { fileTranscriptionRoutes } from './file-transcription.ts';
 import { goPricing } from './go-pricing.ts';
 import { getOpenTvPricingConfig } from './pricing-cms.ts';
 import { catalogQuery } from './providers/catalog-query.ts';
 import { desktopSecrets, KeychainUnavailableError } from './providers/desktop-secrets.ts';
 import { rendererPolicy } from './renderer-policy.ts';
-import { getRequestListener } from '@hono/node-server';
-import { createServer as createHttpServer, type Server } from 'node:http';
+import type { Server } from 'node:http';
 import { httpShutdown } from './http-shutdown.ts';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
@@ -158,6 +157,7 @@ import { isModelAvailable } from '../shared/model-capabilities.ts';
 import { currentTextTarget } from './agents/text-target.ts';
 import { VideoRecoveryAccessError } from './providers/errors.ts';
 import { cancelPendingLogin, getCachedAccountUserId } from './providers/opendesign.ts';
+import type { SkillImportInput } from '../shared/skill-authoring.ts';
 import { SkillStore, SkillStoreError, type SkillStoreOptions } from './skills/store.ts';
 import {
   ALLOWED_SKILL_TEXT_EXTENSIONS,
@@ -396,7 +396,7 @@ export async function createServer(
   });
 
   const app = new Hono();
-  const server = createHttpServer(getRequestListener(app.fetch));
+  const { server, mountStream } = await createVoiceHttpServer(app, env, !!options.canAccessProject);
   boot?.watch(server);
   const http = httpShutdown(server);
   app.use('*', http.guard);
@@ -3074,25 +3074,9 @@ export async function createServer(
   });
 
   api.post('/skills/import', async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as {
-      sourceDir?: string;
-      id?: string;
-      category?: SkillCategory;
-      mediaType?: SkillMediaType;
-      executionBoundary?: SkillExecutionBoundary;
-      force?: boolean;
-    };
-    if (!body.sourceDir || typeof body.sourceDir !== 'string') {
-      return c.json({ error: 'sourceDir is required' }, 400);
-    }
-    const skill = await skillStore.importCustomSkill({
-      sourceDir: body.sourceDir,
-      id: body.id,
-      category: body.category,
-      mediaType: body.mediaType,
-      executionBoundary: body.executionBoundary,
-      force: body.force,
-    });
+    const body = await c.req.json<SkillImportInput>().catch(() => null);
+    if (!body) return c.json({ error: 'JSON object body is required' }, 400);
+    const skill = await skillStore.importCustomSkill(body);
     return c.json({ skill }, 201);
   });
 
@@ -3415,6 +3399,7 @@ export async function createServer(
     if (config().killSwitches?.openSkydive === false) return unavailable(c);
     return withJobSignal(voiceWork.signal, next);
   });
+  mountStream?.(isLocalStudio, () => AbortSignal.any([http.signal, voiceWork.signal]));
   const legacy = desktopApp && apiToken ? await (await import('./legacy-voice.ts')).legacyVoice(providers.configPath, env) : undefined;
   const { stopLocalModelProcesses, asrWsUrl } = mountLazyVoice(app, providers, process.env, legacy);
 

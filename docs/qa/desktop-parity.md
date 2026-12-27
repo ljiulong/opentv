@@ -15,7 +15,7 @@
 
 ## 自动检查
 
-打开对应提交的 [OpenTV CI](../../.github/workflows/ci.yml)、[Agent 测试](../../.github/workflows/agent-models-test.yml) 和 [Desktop candidates](../../.github/workflows/desktop-candidate.yml) 日志，按行核对实际执行的步骤。CI 按改动路径选测，文档 PR 通过不能证明桌面测试已执行。跳过的步骤不能记为通过。
+打开对应提交的 [OpenTV CI](../../.github/workflows/ci.yml)（含 PR 和合并队列的 Agent 测试）、[每日 Agent 测试](../../.github/workflows/agent-models-test.yml) 和 [Desktop candidates](../../.github/workflows/desktop-candidate.yml) 日志，按行核对实际执行的步骤。CI 按改动路径选测，文档 PR 通过不能证明桌面测试已执行。跳过的步骤不能记为通过。
 
 | 编号 | 核对步骤 | macOS | Windows |
 | --- | --- | --- | --- |
@@ -31,7 +31,7 @@
 
 - **单测**包括 [desktop 脚本测试](../../desktop/scripts) 与 [离线测试](../../scripts/test-offline.mjs)，含模拟宿主、接口和浏览器测试。**打包**和**验签**分别指 C02、C03。
 - **浏览器**指可单独运行的 [网页测试](../../scripts/browser-e2e.mjs)。Linux 用同一套 C05 检查，另在无系统 FFmpeg 的主机验证缺失提示。
-- A04 的 Windows 专项由 Agent 工作流在匹配的主分支推送或手动运行时执行，普通 PR 的该工作流只跑 Linux。另查 [Windows PR 测试](https://github.com/nexu-io/opentv/pull/367) 是否已接入并实际执行 A04 和 M03。
+- A04 的 Windows 专项由 OpenTV CI 的 `Windows platform tests` 在合并队列和匹配的 PR 中执行，每日及手动运行的 Agent 工作流也会执行。核对该任务是否实际执行 A04 和 M03。
 
 ## 安装与首次启动 · 6 项
 

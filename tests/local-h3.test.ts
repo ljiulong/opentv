@@ -1,5 +1,6 @@
 import { BRAND } from '../shared/brand.ts';
 import { createServer } from './fixtures/server.ts';
+import { VALID_MP4_BUFFER } from './fixtures/media.ts';
 import { reserveH3 } from '../server/storage-maintenance.ts';
 import { createHash } from 'node:crypto';
 import { cancelLocalH3, getLocalH3LaunchStatus, startLocalH3 } from '../server/providers/h3-install.ts';
@@ -1063,7 +1064,7 @@ describe('Local MiniMax H3 Deployment & Provider Suite', () => {
 
       if (req.method === 'GET' && url.pathname === '/files/sgl-job-99.mp4') {
         res.writeHead(200, { 'Content-Type': 'video/mp4' });
-        res.end(SYNTHETIC_MP4);
+        res.end(VALID_MP4_BUFFER);
         return;
       }
 
@@ -1098,7 +1099,7 @@ describe('Local MiniMax H3 Deployment & Provider Suite', () => {
     assert.equal(genRes.predictionId, 'sgl-job-99');
     assert.equal(genRes.outputs.length, 1);
     assert.equal(genRes.outputs[0].mimeType, 'video/mp4');
-    assert.deepEqual(genRes.outputs[0].buffer, SYNTHETIC_MP4);
+    assert.deepEqual(genRes.outputs[0].buffer, VALID_MP4_BUFFER);
   });
 
   it('only trusts an intact v0.1.2 custom --install-dir when the bundled helper is present', {

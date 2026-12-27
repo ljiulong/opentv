@@ -24,7 +24,7 @@
 
 <div align="center">
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [ภาษาไทย](README.th.md) · [Türkçe](README.tr.md) · **Español** · [Deutsch](README.de.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [ภาษาไทย](README.th.md) · [Türkçe](README.tr.md) · **Español** · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md)
 
 </div>
 
@@ -107,15 +107,17 @@ Para ejecutar desde el código fuente, instala **Node.js `>= 22.19.0`** y **FFmp
 ```sh
 git clone https://github.com/nexu-io/opentv.git
 cd opentv && npm install && npm run build
-cd desktop && npm install && npm run dev
+npm --prefix desktop install && npm --prefix desktop run dev
 ```
 
-### 2. Conecta 22 agentes de programación locales en un solo comando (BYOA)
+### 2. Conecta un agente de programación local (BYOA)
 
-Configura tu host, instala los Skills integrados y verifica el handshake MCP (consulta [`install.md`](install.md) o `/mcp-hub` dentro de Studio):
+Ejecuta ambos comandos desde la raíz del repositorio (la carpeta que contiene `desktop/`). Si la aplicación de escritorio sigue abierta, abre otra terminal allí. Para usar otro agente, sustituye `codex` por un solo nombre, por ejemplo `claude`, `agy`, `cursor`, `opencode`, `workbuddy` o `dsh`.
+
+La instalación añade los Skills integrados y prueba el servidor MCP local. Si aparece `agentRegistration`, elige la configuración de tu cliente en `/mcp-hub` de Studio o rellena los campos de transporte según [`install.md`](install.md). Actualiza MCP en el cliente y ejecuta allí `opentv_list_projects` para comprobar la conexión.
 
 ```sh
-npm run setup -- --host codex   # también: claude | agy | cursor | opencode | workbuddy | deepseek
+npm run setup -- --host codex
 npm run mcp:check
 ```
 
@@ -375,7 +377,7 @@ Construye el guion y storyboard una vez — usa OpenTV para generar doblajes mul
 
 ### Conecta tu agente local (sin QR · `/mcp-hub` dedicado)
 
-Expone control headless completo mediante Stdio gestionado (`~/.opentv/run-mcp.mjs`) o Streamable HTTP (`http://127.0.0.1:41730/mcp`): sin QR OAuth, importación directa de activos locales, ejecución local sin límites, bloqueo optimista SHA-256 y timeouts de renderizado de 1200s. Ejecuta `npm run setup -- --host <agent>` o abre `/mcp-hub`:
+Expone control headless completo mediante Stdio gestionado (`~/.opentv/run-mcp.mjs`) o Streamable HTTP (`http://127.0.0.1:41730/mcp`): sin QR OAuth, importación directa de activos locales, ejecución local sin límites, bloqueo optimista SHA-256 y timeouts de renderizado de 1200s. Ejecuta `npm run setup -- --host codex` o abre `/mcp-hub`:
 
 <p>
   <a href="#codex-setup"><img src="docs/assets/readme/agents/codex-badge.svg" width="138" height="32" alt="Codex CLI" /></a>&nbsp;&nbsp;
@@ -413,7 +415,9 @@ Expone control headless completo mediante Stdio gestionado (`~/.opentv/run-mcp.m
 - <a id="codex-setup"></a>**Codex CLI**: `npm run setup -- --host codex` (o `http://127.0.0.1:41730/mcp` + `tool_timeout_sec = 1200`)
 - <a id="claude-setup"></a>**Claude Code**: `npm run setup -- --host claude`, luego `/mcp`
 - <a id="antigravity-setup"></a>**Antigravity**: `npm run setup -- --host agy`
-- <a id="deepseek-setup"></a>**DeepSeek (DSH) / WorkBuddy / ChatGPT**: `npm run setup -- --host deepseek|workbuddy|chatgpt` o copia desde `/mcp-hub`
+- <a id="deepseek-setup"></a>**DeepSeek (DSH)** — `npm run setup -- --host dsh` o copia desde `/mcp-hub`
+- **WorkBuddy** — `npm run setup -- --host workbuddy`
+- **[ChatGPT ↗](https://developers.openai.com/plugins/deploy/connect-chatgpt)**
 
 <a id="manual-mcp"></a>
 
@@ -421,8 +425,8 @@ Expone control headless completo mediante Stdio gestionado (`~/.opentv/run-mcp.m
 {
   "mcpServers": {
     "opentv": {
-      "command": "node",
-      "args": ["--experimental-strip-types", "/absolute/path/to/opentv/mcp/index.ts"]
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/.opentv/run-mcp.mjs"]
     }
   }
 }

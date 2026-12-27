@@ -16,7 +16,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DesktopAppInfo, DesktopMenuAction, DesktopPlatform } from './preload.ts';
 import { parseUiLocale, type UiLocale } from '../../shared/ui-preferences.ts';
-import { isAllowedExternalUrl } from '../../shared/external-urls.ts';
 import type { UpdateChannel } from './updatePolicy.ts';
 import type { createDesktopUpdates } from './updates.ts';
 import { protectExit } from './exitWork.ts';
@@ -590,6 +589,7 @@ function registerIpc(): void {
   );
 
   handle('opentv:open-external', async (_win, url: string) => {
+    const { isAllowedExternalUrl } = await import('../../shared/external-urls.ts');
     if (!isAllowedExternalUrl(url)) {
       return { ok: false, error: 'Unsupported external URL protocol' };
     }

@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
+import re
 import sys
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +26,14 @@ from prism_dev_warp import PrismDevWarpClient, PrismWarpConfig, PrismWarpError
 
 DISPLAY_NAME = json.loads((Path(__file__).resolve().parents[1] / "shared/brand.json").read_text(encoding="utf-8"))["brand"]["displayName"]
 PAGE_ID = "templates.opentv"
-SUPPORTED_LOCALES = ("zh-CN", "en-US")
+
+
+def template_locales(content: dict[str, Any]) -> tuple[str, ...]:
+    # Only update delivered pages with a matching translation. Some previews are zh-CN only.
+    locales = tuple(key for key in content if key in {"zh-CN", "en", "en-US"})
+    if not locales:
+        raise PrismWarpError("No supported template page on the preview channel")
+    return locales
 
 
 def _extract_localized(card: dict[str, Any], locale: str) -> dict[str, Any]:
@@ -56,7 +67,9 @@ def _build_git_card_for_locale(
     is_new = existing is None
     merged["id"] = entry["id"]
     merged["source"] = "git"
-    merged["isVisible"] = bool(existing.get("isVisible", False)) if not is_new else False
+    # An omitted flag on an existing card means visible to the Studio catalog.
+    if is_new:
+        merged["isVisible"] = False
 
     def set_if_missing_or_empty(key: str, value: Any) -> None:
         if value is None or value == "":
@@ -142,7 +155,7 @@ def merge_editorial_content(
         "totalChanged": 0,
     }
 
-    for locale in SUPPORTED_LOCALES:
+    for locale in template_locales(next_content):
         page = next_content.get(locale)
         if not isinstance(page, dict):
             page = {"pageId": PAGE_ID, "templates": []}
@@ -237,7 +250,7 @@ def verify_dev_channel_readback(
         for entry in manifest.get("templates", [])
         if isinstance(entry, dict) and entry.get("id")
     }
-    for locale in SUPPORTED_LOCALES:
+    for locale in template_locales(content):
         page = content.get(locale)
         if not isinstance(page, dict) or page.get("pageId") != PAGE_ID:
             raise PrismWarpError(f"preview catalog readback missing page {PAGE_ID} for locale {locale}")
@@ -251,6 +264,110 @@ def verify_dev_channel_readback(
                 f"preview catalog readback for locale {locale} is missing synced templates: {missing_ids}"
             )
     return pub_id
+
+
+def check(condition: Any, message: str) -> None:
+    if not condition:
+        raise PrismWarpError(message)
+
+
+def preview_heads(client: PrismDevWarpClient, channel: dict[str, Any]) -> dict[str, Any]:
+    """Only merge against a delivered, matching dev/default snapshot."""
+    cfg = client.config
+    check(channel.get("resourceId") == cfg.resource_id and channel.get("environment") == "dev"
+          and channel.get("channel") == "default", "Unexpected preview channel")
+    check(all(channel.get(k) for k in ("publicationId", "versionId", "schemaId")), "Incomplete preview channel")
+    resource = client.query_editorial("resource")
+    info = resource.get("resource") or {}
+    check(info.get("id") == cfg.resource_id and info.get("workspace_id") == cfg.workspace_id,
+          "Preview resource or workspace mismatch")
+    heads = {h["environment"]: h for h in resource["heads"] if h.get("channel", "default") == "default"}
+    dev = heads.get("dev", {})
+    check(dev.get("current_publication_id") == channel["publicationId"]
+          and dev.get("version_id") == channel["versionId"] and dev.get("schema_id") == channel["schemaId"]
+          and dev.get("delivery_status") == "succeeded", "Preview head and delivered channel disagree")
+    return heads
+
+
+def publish_preview(
+    client: PrismDevWarpClient, base: dict[str, Any], pages: dict[str, Any],
+    commit: str, message: str, actor: str | None,
+) -> dict[str, Any]:
+    """Stage a fresh version. A rerun can resume only the same commit, base and content."""
+    heads = preview_heads(client, base)
+    current = base.get("version")
+    check(isinstance(current, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", current),
+          "Expected a semantic preview version")
+    prefix, patch = current.rsplit(".", 1)
+    version = f"{prefix}.{int(patch) + 1}"
+    schema = base["schemaId"]
+    plan = json.dumps([schema, pages], sort_keys=True, separators=(",", ":")).encode()
+    note = json.dumps({"base": base["publicationId"], "commit": commit, "message": message,
+                       "sha256": hashlib.sha256(plan).hexdigest()}, sort_keys=True)
+    key = f"opentv/{client.config.resource_id}/dev/default/{commit}"
+    version_id = "ver_" + uuid.uuid5(uuid.NAMESPACE_URL, key).hex
+
+    def draft() -> dict[str, Any] | None:
+        rows = client.query_editorial("version", id=version_id)["items"]
+        if not rows:
+            return None
+        check(len(rows) == 1 and rows[0]["id"] == version_id and rows[0].get("note") == note
+              and rows[0]["semantic_version"] == version, "Existing version belongs to a different preview plan")
+        return rows[0]
+
+    row = draft()
+    if row is None:
+        created = client.command(
+            "create-version", version_id, semanticVersion=version, note=note,
+            sourcePublicationId=heads.get("prod", {}).get("current_publication_id"),
+        )
+        check(created.get("id") == version_id and created.get("edit_revision") == 1, "Unexpected version creation")
+        row = draft()
+    if row and row.get("edit_revision") == 1:
+        saved = client.command(
+            "replace-contents", version_id, type="version", expectedRevision=1, schemaId=schema,
+            contents={k: json.dumps(v, ensure_ascii=False) for k, v in pages.items()},
+        )
+        check(saved.get("id") == version_id and saved.get("edit_revision") == 2, "Unexpected save revision")
+        row = draft()
+
+    check(row and row.get("edit_revision") == 2 and row.get("schema_id") == schema
+          and {item["locale"] for item in row["contents"]} == set(pages), "Unexpected draft revision, schema or locales")
+    for locale, page in pages.items():
+        stored = client.query_editorial("content", id=version_id, type="version", locale=locale)["content"]
+        check(stored and json.loads(stored["content"]) == page, f"Preview draft mismatch for {locale}")
+
+    # Publication receipts are scoped to the actor. Don't duplicate another actor's pending delivery.
+    prior = client.query_editorial("publications", versionId=version_id, environment="dev", channel="default")["items"]
+    if prior:
+        check(len(prior) == 1 and actor and prior[0].get("created_by") == actor
+              and prior[0].get("version_revision") == 2
+              and prior[0].get("delivery_status") in {"preparing", "pending", "delivering", "failed"},
+              "Inspect the existing publication before retrying")
+    # A different draft can be in flight while the previous head is still current.
+    channel = client.query_editorial("publications", environment="dev", channel="default")["items"]
+    for publication in channel:
+        if publication.get("delivery_status") in {"preparing", "pending", "delivering"}:
+            check(prior and prior[0].get("id") and publication.get("id") == prior[0]["id"],
+                  "Another publication is in flight on dev/default")
+    preview_heads(client, base)
+    result = client.command(
+        "publish-dev", version_id, channel="default", expectedRevision=2,
+        requestId=str(uuid.uuid5(uuid.NAMESPACE_URL, version_id + "/dev/default")),
+    )
+    check(result.get("id"), "Publish omitted the publication ID")
+    # Only poll the read endpoint while the previous delivery is still visible.
+    live = client.get_dev_channel_main()
+    for delay in (1, 2, 4, 8):
+        if live.get("publicationId") != base["publicationId"]:
+            break
+        time.sleep(delay)
+        live = client.get_dev_channel_main()
+    dev = preview_heads(client, live)["dev"]
+    check(live["publicationId"] == result["id"] and live["versionId"] == version_id
+          and live.get("version") == version and dev.get("version_revision") == 2
+          and live["schemaId"] == schema and live.get("content") == pages, "Published preview does not match the plan")
+    return live
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -271,46 +388,35 @@ def main(argv: list[str] | None = None) -> int:
     client = PrismDevWarpClient(config)
 
     whoami = client.whoami()
-    print(f"Authenticated Prism dev token (workspace={config.workspace_id}, resource={config.resource_id}, subject={whoami.get('name') or whoami.get('id') or 'ok'})")
+    permitted = whoami.get("resourceIds")
+    check(whoami.get("workspaceId") in (None, config.workspace_id)
+          and (permitted is None or isinstance(permitted, list) and config.resource_id in permitted),
+          "Token does not match preview workspace or resource")
+    print("Authenticated Prism preview client")
 
-    editorial = client.get_editorial()
-    current_content = editorial.get("content") or {}
-    default_locale = editorial.get("defaultLocale") or "zh-CN"
-    schema_id = editorial.get("schemaId")
-    base_version_id = editorial.get("versionId") or editorial.get("baseVersionId")
-
-    next_content, summary = merge_editorial_content(current_content, manifest)
+    base = client.get_dev_channel_main()
+    preview_heads(client, base)
+    pages = base.get("content")
+    check(isinstance(pages, dict) and pages, "Missing preview content")
+    for page in pages.values():
+        check(isinstance(page, dict) and page.get("pageId") == PAGE_ID and isinstance(page.get("templates"), list)
+              and all(isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"] for t in page["templates"]),
+              "Refusing to replace a malformed template page")
+    next_content, summary = merge_editorial_content(pages, manifest)
     print(json.dumps({"mode": args.mode, "commit": manifest.get("commit"), **summary}, indent=2, ensure_ascii=False))
-
     if args.mode == "plan":
         print("Plan complete (no changes published).")
         return 0
 
-    if summary["totalChanged"] == 0:
+    if summary["totalChanged"]:
+        commit = manifest.get("commit")
+        check(isinstance(commit, str) and commit.strip(), "Missing staged commit")
+        message = args.commit_message.strip() or f"sync opentv templates ({commit[:8]})"
+        base = publish_preview(client, base, next_content, commit, message, whoami.get("id"))
+    else:
         print("No editorial differences detected; skipping Prism dev publish.")
-        return 0
 
-    short_sha = str(manifest.get("commit", ""))[:8] or "manual"
-    commit_msg = args.commit_message.strip() or f"sync opentv templates ({short_sha})"
-    result = client.publish_editorial_dev(
-        content=next_content,
-        default_locale=default_locale,
-        schema_id=schema_id,
-        base_version_id=base_version_id,
-        commit_message=commit_msg,
-    )
-    print(f"Published {DISPLAY_NAME} templates to preview catalog: {json.dumps(result, ensure_ascii=False)[:400]}")
-
-    expected_pub_id = result.get("publicationId") or (
-        result.get("publication", {}).get("id") if isinstance(result.get("publication"), dict) else None
-    )
-    channel_doc = client.get_dev_channel_main()
-    pub_id = verify_dev_channel_readback(
-        channel_doc,
-        manifest,
-        resource_id=config.resource_id,
-        expected_publication_id=str(expected_pub_id) if expected_pub_id else None,
-    )
+    pub_id = verify_dev_channel_readback(base, manifest, resource_id=config.resource_id)
     print(f"Verified preview catalog readback (publicationId={pub_id})")
     return 0
 

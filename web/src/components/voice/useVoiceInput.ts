@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isIpv6Asr, streamingAsrPath } from '@shared/streaming-asr';
 import { getVoiceStatus, type VoiceStatus } from '../../api/voice';
 import type { OpenSkydiveSttEngine } from './openSkydivePrefs';
 
@@ -79,7 +80,7 @@ export function connectStreamingAsr(signal: AbortSignal, wsUrl?: string) {
   return new Promise<WebSocket>((resolve, reject) => {
     signal.throwIfAborted();
     if (!wsUrl) throw new Error('Streaming ASR is not configured');
-    const sock = new WebSocket(wsUrl);
+    const sock = new WebSocket(isIpv6Asr(wsUrl) ? streamingAsrPath : wsUrl);
     const cleanup = () => {
       window.clearTimeout(timer);
       signal.removeEventListener('abort', cancel);

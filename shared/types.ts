@@ -153,7 +153,7 @@ export interface NodeTake {
   /** Only file-derived dimensions and durations are present on these outputs.
    * Older video outputs may instead contain the requested duration. */
   outputMetadataSource?: 'file';
-  upscaleNeedsReview?: true;
+  upscaleNeedsReview?: true; /** An expanded picture kept as the model returned it. */ originalMissing?: true;
   outputAssets?: AssetRef[];
 }
 
@@ -401,7 +401,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   };
   adaptFrameReview?: { key: string; frameId: string; status: 'clear' | 'hold' | 'unavailable'; correction?: string };
   inputAssets?: AssetRef[];
-  imageMask?: import('./image-mask.ts').ImageMask;
+  imageMask?: import('./image-mask.ts').ImageMask; imageExpand?: import('./image-expand.ts').ImageExpand;
   outputAssets?: AssetRef[];
   outputText?: string;
   lastJobId?: string;

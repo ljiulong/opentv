@@ -10,6 +10,7 @@ import { checkSize, MAX_UPLOAD_BYTES, RemakeError } from './url-ingest.ts';
 import type { ProjectStore } from '../projects/store.ts';
 import type { ProviderService } from '../providers/store.ts';
 import { AdaptService } from './adapt.ts';
+import { draftImageChoice, label, model } from './adapt-input.ts';
 import { MAX_EPISODE_SEC, MAX_SHOT_SEC } from '../../shared/adapt-timing.ts';
 import { ADAPT_BEAT_STAGES } from '../../shared/remake-types.ts';
 import { cutToNextSchema } from './shot-continuity.ts';
@@ -95,8 +96,6 @@ async function streamLocalFile(
 }
 
 const text = z.string().trim().max(8000);
-const label = z.string().trim().max(256);
-const model = label.regex(/^[\w.:-][\w./:@-]*$/).optional();
 const lookupSchema = z.object({
   fileHash: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
   sampleId: label.optional(),
@@ -136,9 +135,7 @@ const draftAdaptScriptSchema = z.object({
 }).strict();
 const adaptDraftPayloadSchema = z.object({
   videoModelMode: z.enum(['auto', 'fixed']).optional(),
-  imageProviderId: label.optional(),
-  imageModel: model,
-  imageChoiceUpdatedAt: z.number().int().positive().optional(),
+  ...draftImageChoice.shape,
   imageChoicePendingSync: z.boolean().optional(),
   runId,
   revision: z.number().int().positive().optional(),

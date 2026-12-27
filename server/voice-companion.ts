@@ -28,7 +28,7 @@ import {
 
 const voiceEnv = process.env;
 const voice = voiceServices(voiceEnv);
-export const streamingAsrWsUrl = () => voice.streaming?.replace(/^http/, 'ws');
+export const streamingAsrWsUrl = () => voice.streamingWsUrl;
 const LOCAL_MLX_MODEL =
   process.env.OPENTV_VOICE_LOCAL_MLX_MODEL ||
   path.join(resolveOpenSkydiveHome(), 'mlx-router', 'qwen2.5-3b-4bit');

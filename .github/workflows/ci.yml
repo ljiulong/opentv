@@ -24,6 +24,9 @@ jobs:
     name: Plan checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       run_core: ${{ steps.scope.outputs.run_core }}
       run_readme: ${{ steps.scope.outputs.run_readme }}
@@ -37,6 +40,9 @@ jobs:
       run_ui_lint: ${{ steps.scope.outputs.run_ui_lint }}
       run_templates: ${{ steps.scope.outputs.run_templates }}
       run_harness: ${{ steps.scope.outputs.run_harness }}
+      run_agents: ${{ steps.scope.outputs.run_agents }}
+      run_windows: ${{ steps.windows.outputs.run_windows }}
+      queue_run: ${{ steps.queue.outputs.run }}
       base_ref: ${{ steps.scope.outputs.base_ref }}
     steps:
       - name: Checkout repository
@@ -46,9 +52,23 @@ jobs:
           sparse-checkout: tests
           persist-credentials: false
 
+      # The merge queue pushes the exact commit it tested. Without a green run to
+      # reuse, or if the lookup fails, main runs everything itself.
+      - name: Find the merge queue run of this commit
+        id: queue
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=merge_group&head_sha=$GITHUB_SHA" \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | .id') || run=""
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Merge queue run to reuse: ${run:-none}"
+
       - name: Detect changed scope
         id: scope
         env:
+          QUEUE_RUN: ${{ steps.queue.outputs.run }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -80,7 +100,7 @@ jobs:
           changed=$(mktemp "$RUNNER_TEMP/opentv-changes.XXXXXXXX")
           if [[ -z "$BASE_SHA" ]] || ! git diff --no-renames --name-only -z "$BASE_SHA" HEAD -- > "$changed"; then
             echo "::warning::No usable diff. Running all checks."
-            printf '%s\n' run_core=true run_readme=false run_guidance=false run_release=false run_supply_chain=false run_browser=true run_heavy_3d=true run_desktop=true run_product=true run_ui_lint=true run_templates=true run_harness=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' run_core=true run_readme=false run_guidance=false run_release=false run_supply_chain=false run_browser=true run_heavy_3d=true run_desktop=true run_product=true run_ui_lint=true run_templates=true run_harness=true run_agents=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -101,6 +121,7 @@ jobs:
             run_desktop=false
             run_product=false
             run_ui_lint=false
+            run_agents=false
             # Template index validation skips only Markdown/docs-only diffs.
             run_templates=false
 
@@ -112,7 +133,7 @@ jobs:
                   ;;
               esac
               case "$file" in
-                README.md|README.zh-CN.md|README.ja.md|README.ko.md|README.id.md|README.th.md|README.tr.md|README.es.md|README.de.md|install.md)
+                README.md|README.zh-CN.md|README.zh-TW.md|README.ja.md|README.ko.md|README.id.md|README.th.md|README.tr.md|README.es.md|README.de.md|README.pt-BR.md|install.md)
                   run_readme=true
                   ;;
               esac
@@ -165,6 +186,15 @@ jobs:
               esac
 
               case "$file" in
+                *.md) ;;
+                server/agents/*|server/providers/*|server/projects/account-models.ts|server/index.ts|shared/agent-*|shared/model-*|shared/types.ts|web/src/components/agent/*|web/src/components/settings/*|web/src/platform/*|web/src/store/useAppStore.ts|web/src/store/agentSend.ts|tests/agent-models/*|tests/agents/*|tests/helpers/browser.ts|tests/agent-stream-ui.test.ts|tests/pi-*.test.ts|scripts/test-*.mjs|package*.json|tsconfig*.json|.github/workflows/ci.yml|.github/actions/setup-test-browser/*)
+                  # Agent tests share the second browser shard.
+                  run_agents=true
+                  run_browser=true
+                  ;;
+              esac
+
+              case "$file" in
                 web/*|shared/*|packages/opentv/*|scripts/product-size.mjs|package.json|package-lock.json|.github/workflows/ci.yml)
                   run_product=true
                   ;;
@@ -179,7 +209,7 @@ jobs:
           }
 
           # Guard README-only PRs with the fast README checks instead of full FFmpeg/Chrome/product builds.
-          for doc in README.md README.zh-CN.md README.ja.md README.ko.md README.id.md README.th.md README.tr.md README.es.md README.de.md install.md; do
+          for doc in README.md README.zh-CN.md README.zh-TW.md README.ja.md README.ko.md README.id.md README.th.md README.tr.md README.es.md README.de.md README.pt-BR.md install.md; do
             detect_scope "$doc"
             echo "$doc alone: run_core=$run_core run_readme=$run_readme"
             [[ "$run_readme" == true ]]
@@ -195,16 +225,56 @@ jobs:
               run_browser=true
               run_heavy_3d=true
               run_product=true
+              run_agents=true
             fi
           fi
-          printf '%s\n' "run_core=$run_core" "run_readme=$run_readme" "run_guidance=$run_guidance" "run_release=$run_release" "run_supply_chain=$run_supply_chain" "run_browser=$run_browser" "run_heavy_3d=$run_heavy_3d" "run_desktop=$run_desktop" "run_product=$run_product" "run_ui_lint=$run_ui_lint" "run_templates=$run_templates" >> "$GITHUB_OUTPUT"
-          echo "Scope: run_core=$run_core run_readme=$run_readme run_guidance=$run_guidance run_release=$run_release run_supply_chain=$run_supply_chain run_browser=$run_browser run_heavy_3d=$run_heavy_3d run_desktop=$run_desktop run_product=$run_product run_ui_lint=$run_ui_lint run_templates=$run_templates run_harness=$run_harness"
+          if [[ -n "${QUEUE_RUN:-}" ]]; then
+            # The gates on the pristine checkout and the harness still run on main.
+            for flag in core readme guidance release supply_chain browser heavy_3d desktop product ui_lint templates agents; do
+              printf -v "run_$flag" false
+            done
+          fi
+          printf '%s\n' "run_core=$run_core" "run_readme=$run_readme" "run_guidance=$run_guidance" "run_release=$run_release" "run_supply_chain=$run_supply_chain" "run_browser=$run_browser" "run_heavy_3d=$run_heavy_3d" "run_desktop=$run_desktop" "run_product=$run_product" "run_ui_lint=$run_ui_lint" "run_templates=$run_templates" "run_agents=$run_agents" >> "$GITHUB_OUTPUT"
+          echo "Scope: run_core=$run_core run_readme=$run_readme run_guidance=$run_guidance run_release=$run_release run_supply_chain=$run_supply_chain run_browser=$run_browser run_heavy_3d=$run_heavy_3d run_desktop=$run_desktop run_product=$run_product run_ui_lint=$run_ui_lint run_templates=$run_templates run_harness=$run_harness run_agents=$run_agents"
+
+      # Compare the PR merge commit with its base parent. Only PRs may skip
+      # Windows, and main when it reuses a queue run.
+      - name: Detect Windows scope
+        id: windows
+        env:
+          QUEUE_RUN: ${{ steps.queue.outputs.run }}
+        run: |
+          if [[ -n "$QUEUE_RUN" ]] || { [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet --no-renames HEAD^1 HEAD -- \
+            desktop server shared packages/opentv mcp integrations/dsh \
+            package.json package-lock.json scripts/local-h3 scripts/windows-signing \
+            'scripts/*mcp.ts' 'scripts/test-*.mjs' tests/agents tests/agent-models tests/fixtures \
+            tests/helpers/browser.ts tests/opendesign-fixture.ts web/src/api/job-poll.ts web/src/api/transport.ts \
+            web/src/store/preferences.ts web/src/utils/monetization.ts \
+            'tests/agent-*.test.ts' 'tests/pi-*.test.ts' 'tests/project-*.test.ts' \
+            'tests/media-*.test.ts' 'tests/ffmpeg-*.test.ts' tests/unit.test.ts \
+            tests/desktop-credentials.test.ts tests/atomic-rename.test.ts tests/concurrent-node-write.test.ts tests/desktop-watchdog.test.ts \
+            tests/desktop-tools.test.ts tests/http-shutdown.test.ts tests/media-processes.test.ts \
+            tests/opend-7133-asset-processes.test.ts tests/opend-7136-media-recovery.test.ts \
+            .github/scripts/check-harness.sh tests/check-harness.test.ts \
+            .github/workflows/pr-desktop-preview.yml .github/scripts/desktop-preview.ts \
+            scripts/ci/preview-plane.ts tests/desktop-preview.test.ts \
+            tests/dsh-integration.test.ts tests/local-h3.test.ts .github/workflows/ci.yml \
+            'tsconfig*.json' .github/actions/setup-test-browser web/src/components/agent web/src/components/settings \
+            web/src/platform web/src/store/useAppStore.ts web/src/store/agentSend.ts \
+            ':(exclude,icase)*.md' ':(exclude,icase)*.mdx' ':(exclude)*.css'; }; then
+            echo "run_windows=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+          fi
 
   core:
     name: Core, desktop and product
     needs: scope
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -496,6 +566,12 @@ jobs:
           npm --prefix packages/opentv test
           npm --prefix packages/opentv run check
 
+      # A cache key is saved once, so it needs the packages of every lockfile in it.
+      - name: Fetch the packages of skipped steps for the npm cache
+        if: needs.scope.outputs.queue_run != '' && steps.npm_cache.outputs.cache-hit != 'true'
+        run: |
+          npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+          npm --prefix packages/opentv ci --include=optional --ignore-scripts --no-audit --no-fund
       - name: Save npm cache (main only)
         if: github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.install.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -509,6 +585,35 @@ jobs:
         uses: ./.github/actions/offline-history
         with:
           suite: core
+      # PRs restore history from main, and cannot read what a queue run cached.
+      - name: Keep the queue run's core history on main
+        if: needs.scope.outputs.queue_run != ''
+        continue-on-error: true
+        uses: ./.github/actions/offline-history
+        with:
+          suite: core
+          run: ${{ needs.scope.outputs.queue_run }}
+      - name: Keep the queue run's browser-1 history on main
+        if: needs.scope.outputs.queue_run != ''
+        continue-on-error: true
+        uses: ./.github/actions/offline-history
+        with:
+          suite: browser-1
+          run: ${{ needs.scope.outputs.queue_run }}
+      - name: Keep the queue run's browser-2 history on main
+        if: needs.scope.outputs.queue_run != ''
+        continue-on-error: true
+        uses: ./.github/actions/offline-history
+        with:
+          suite: browser-2
+          run: ${{ needs.scope.outputs.queue_run }}
+      - name: Keep the queue run's agents-Linux history on main
+        if: needs.scope.outputs.queue_run != ''
+        continue-on-error: true
+        uses: ./.github/actions/offline-history
+        with:
+          suite: agents-Linux
+          run: ${{ needs.scope.outputs.queue_run }}
       - name: Upload core test log
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -565,6 +670,7 @@ jobs:
       - name: Ensure FFmpeg is available
         run: *ensure-ffmpeg
       - uses: ./.github/actions/setup-test-browser
+        id: browser
       - name: Run offline browser tests
         timeout-minutes: 15
         env:
@@ -605,11 +711,182 @@ jobs:
             node_modules/.bin/playwright install --only-shell chromium
           fi
           node_modules/.bin/playwright test -c visual/playwright.config.mjs --output="$RUNNER_TEMP/test-results/visual"
+      - name: Test agent models with a temporary home
+        if: ${{ !cancelled() && matrix.shard == 2 && needs.scope.outputs.run_agents != 'false' && steps.browser.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          OPENTV_AGENT_MODELS: '1'
+          OPENTV_TEST_ARTIFACTS: ${{ runner.temp }}/test-results/agents
+          OPENTV_TEST_CONCURRENCY: '4'
+          HOME: ${{ runner.temp }}/opentv-home
+          USERPROFILE: ${{ runner.temp }}/opentv-home
+          APPDATA: ${{ runner.temp }}/opentv-home/AppData/Roaming
+          LOCALAPPDATA: ${{ runner.temp }}/opentv-home/AppData/Local
+          XDG_CONFIG_HOME: ${{ runner.temp }}/opentv-home/.config
+          CODEX_HOME: ''
+          CLAUDE_CONFIG_DIR: ''
+          OPENCODE_CONFIG_DIR: ''
+          OPENCODE_CONFIG: ''
+          OPENCODE_CONFIG_CONTENT: ''
+          HERMES_HOME: ''
+          HERMES_DATA_DIR_SUFFIX: ''
+          AGY_CONFIG_DIR: ''
+          OPENTV_HOME: ''
+          AMR_HOME: ${{ runner.temp }}/opentv-home/.amr
+          OPENTV_TELEMETRY: '0'
+          DO_NOT_TRACK: '1'
+          # Keep Node HTTP(S) and fetch on loopback during tests.
+          NODE_USE_ENV_PROXY: '1'
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          NO_PROXY: localhost,127.0.0.1,[::1]
+        run: |
+          mkdir -p "$HOME" "$APPDATA" "$LOCALAPPDATA" "$XDG_CONFIG_HOME" "$AMR_HOME"
+          node scripts/test-offline.mjs --agents
+      - name: Report agent test history
+        if: ${{ !cancelled() && matrix.shard == 2 && needs.scope.outputs.run_agents != 'false' }}
+        continue-on-error: true
+        uses: ./.github/actions/offline-history
+        with:
+          suite: agents-Linux
+          results: test-results/agents
       - name: Upload browser diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows platform tests
+    needs: scope
+    # Also run if planning failed: a skipped required check would count as passed.
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && needs.scope.outputs.run_windows != 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+      - name: Typecheck
+        if: needs.scope.outputs.run_agents != 'false'
+        run: npm run typecheck
+
+      # The release R2 build omits fixture codecs and libass. Cache the pinned
+      # test-only archive and check the WinGet SHA-256 even on cache hits.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ffmpeg.zip
+          key: ffmpeg-windows-essentials-8.1.1
+      - name: Set up FFmpeg and FFprobe
+        id: media
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          if (!(Test-Path ffmpeg.zip)) {
+            curl.exe -fsSL --retry 3 -o ffmpeg.zip https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-essentials_build.zip
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if ((Get-FileHash ffmpeg.zip).Hash -ne '6F58CE889F59C311410F7D2B18895B33C03456463486F3B1EBC93D97A0F54541') {
+            throw 'FFmpeg archive checksum mismatch'
+          }
+          Expand-Archive ffmpeg.zip -DestinationPath media
+          $bin = Resolve-Path media/ffmpeg-8.1.1-essentials_build/bin
+          "FFMPEG_PATH=$bin\ffmpeg.exe" >> $env:GITHUB_ENV
+          "FFPROBE_PATH=$bin\ffprobe.exe" >> $env:GITHUB_ENV
+
+      - name: Prepare test diagnostics
+        run: New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/test-results"
+      - name: Desktop update tests
+        run: |
+          npm --prefix desktop run test:updates 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/test-results/desktop-updates.log"
+          exit $LASTEXITCODE
+      - name: Desktop tool tests
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        run: |
+          npm --prefix desktop run test:tools 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/test-results/desktop-tools.log"
+          exit $LASTEXITCODE
+      - name: Desktop startup tests
+        run: >-
+          node --experimental-strip-types --test --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=tap "--test-reporter-destination=$env:RUNNER_TEMP/test-results/startup.tap"
+          desktop/scripts/startup.test.mjs
+      - name: Build desktop for startup and size budgets
+        run: npm --prefix desktop run build
+      - name: Check desktop startup and size budgets
+        run: node --experimental-strip-types desktop/scripts/check-budgets.mjs
+      - name: Server paths, subprocesses, project storage and media
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        run: >-
+          node --experimental-strip-types --test --test-concurrency=4 --test-timeout=120000
+          --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=tap "--test-reporter-destination=$env:RUNNER_TEMP/test-results/server.tap"
+          tests/unit.test.ts tests/desktop-credentials.test.ts tests/atomic-rename.test.ts tests/concurrent-node-write.test.ts tests/desktop-watchdog.test.ts
+          tests/desktop-tools.test.ts tests/http-shutdown.test.ts tests/media-processes.test.ts
+          tests/library-lock.test.ts tests/library-tools.test.ts tests/projects-location.test.ts
+          tests/library-media.test.ts tests/library-write-paths.test.ts tests/project-migration.test.ts
+          tests/project-asset-index.test.ts tests/project-import.test.ts tests/project-share-bundle.test.ts
+          tests/opend-7133-asset-processes.test.ts tests/opend-7136-media-recovery.test.ts
+          tests/media-input-validation.test.ts tests/media-recovery.test.ts tests/ffmpeg-burn-subtitles.test.ts
+          tests/agent-acp-mcp.test.ts tests/agent-stdio.test.ts tests/agent-hermes.test.ts
+          tests/dsh-integration.test.ts tests/local-h3.test.ts tests/desktop-preview.test.ts tests/check-harness.test.ts
+      - name: Offline agents and agent models
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        env:
+          OPENTV_TEST_ARTIFACTS: ${{ runner.temp }}/test-results
+          OPENTV_AGENT_MODELS: '1'
+          OPENTV_TEST_CONCURRENCY: '4'
+          HOME: ${{ runner.temp }}/opentv-home
+          USERPROFILE: ${{ runner.temp }}/opentv-home
+          APPDATA: ${{ runner.temp }}/opentv-home/AppData/Roaming
+          LOCALAPPDATA: ${{ runner.temp }}/opentv-home/AppData/Local
+          XDG_CONFIG_HOME: ${{ runner.temp }}/opentv-home/.config
+          CODEX_HOME: ''
+          CLAUDE_CONFIG_DIR: ''
+          OPENCODE_CONFIG_DIR: ''
+          OPENCODE_CONFIG: ''
+          OPENCODE_CONFIG_CONTENT: ''
+          HERMES_HOME: ''
+          HERMES_DATA_DIR_SUFFIX: ''
+          AGY_CONFIG_DIR: ''
+          OPENTV_HOME: ''
+          AMR_HOME: ${{ runner.temp }}/opentv-home/.amr
+          OPENTV_TELEMETRY: '0'
+          DO_NOT_TRACK: '1'
+          NODE_USE_ENV_PROXY: '1'
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          NO_PROXY: localhost,127.0.0.1,[::1]
+        run: |
+          node -e "for (const name of ['HOME','APPDATA','LOCALAPPDATA','XDG_CONFIG_HOME','AMR_HOME']) require('node:fs').mkdirSync(process.env[name], { recursive: true })"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($attempt in 1..3) {
+            node --test --test-name-pattern="DSH cancellation wins" tests/agents/local-model-launch.test.ts
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          node scripts/test-offline.mjs --agents
+      - name: Report offline test history
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        continue-on-error: true
+        uses: ./.github/actions/offline-history
+        with:
+          suite: windows-agents
+      - name: Upload Windows test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-windows-${{ github.run_attempt }}
           path: ${{ runner.temp }}/test-results/
           retention-days: 7
           if-no-files-found: ignore

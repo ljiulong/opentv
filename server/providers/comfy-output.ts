@@ -178,6 +178,23 @@ function couldBeImage({ filename, format }: ComfyHistoryOutputItem) {
   return !extraSidecars.has(path.extname(filename).toLowerCase());
 }
 
+// An error page can have any label, and even the MIME type of the clip. Every video
+// container has control bytes in its header, such as sizes and version numbers. Text
+// has none, except for the zero next to each Latin character in UTF-16.
+function isText(buffer: Buffer) {
+  const prefix = buffer.toString('latin1', 0, 512);
+  return /^(?:\xff\xfe|\xfe\xff)/.test(prefix) || /^[^\x00-\x08\x0b\x0e-\x1f\x7f]+$/.test(prefix)
+    || /^(?:[\t\n\r -~\xa0-\xff]\0)+$/.test(prefix) || /^(?:\0[\t\n\r -~\xa0-\xff])+$/.test(prefix);
+}
+
+// The file name or history format says video, whatever the /view response claims to be.
+function declaresVideo({ filename, format }: ComfyHistoryOutputItem) {
+  const mime = typeof format === 'string' ? format.split(';')[0].trim().toLowerCase() : undefined;
+  // ComfyUI also exports animated GIFs as video.
+  return /^(?:video\/|image\/gif$)/.test(mime ?? '') || /\.gif$/i.test(filename)
+    || classifyDroppedFile(filename)?.assetKind === 'video';
+}
+
 // Preview files can expire independently. Only fall back to them if no saved result succeeded.
 export async function collectComfyOutputs(
   items: ComfyHistoryOutputItem[], image: boolean, signal: AbortSignal | undefined,
@@ -188,7 +205,7 @@ export async function collectComfyOutputs(
   let downloadError: Error | undefined, invalidOutput: Error | undefined, previewError: Error | undefined;
   for (const batch of [saved, previews]) {
     const outputs = [];
-    let missingImage: Error | undefined;
+    let missingOutput: Error | undefined;
     for (const item of batch) {
       const { filename } = item;
       const checkImageSlot = image && couldBeImage(item);
@@ -200,12 +217,14 @@ export async function collectComfyOutputs(
         if (!(error instanceof Error)) throw error;
         if (batch === previews) previewError ??= error;
         else downloadError ??= error;
-        if (checkImageSlot) missingImage ??= error;
+        if (checkImageSlot) missingOutput ??= error;
         continue;
       }
       const { buffer, header, sourceUrl } = file;
+      // An empty file can come from a placeholder node, so it is not a failed clip.
+      const failedClip = !image && isText(buffer) && (declaresVideo(item) || /^video\//i.test(header?.trim() ?? ''));
       const mimeType = matchingComfyMime(buffer, header, filename, image);
-      if (mimeType) {
+      if (mimeType && !failedClip) {
         outputs.push({ buffer, mimeType, sourceUrl });
         continue;
       }
@@ -215,11 +234,12 @@ export async function collectComfyOutputs(
       const error = Object.assign(new Error('Local generation completed without usable output'), { code: 'LOCAL_OUTPUT_INVALID' });
       if (batch === saved) invalidOutput ??= error;
       const otherMedia = /^(audio|video)\//i.test(header?.trim() ?? '');
-      if (checkImageSlot && (declared || (!otherMedia && invalidLocalImage(buffer)))) missingImage ??= error;
+      if (checkImageSlot && (declared || (!otherMedia && invalidLocalImage(buffer)))) missingOutput ??= error;
+      if (failedClip) missingOutput ??= error;
     }
     if (outputs.length) {
-      // The saver numbers files by position. Dropping a failed image would shift later frames.
-      if (missingImage) throw missingImage;
+      // The saver numbers files by position. Dropping a failed output would shift later ones.
+      if (missingOutput) throw missingOutput;
       return outputs;
     }
   }

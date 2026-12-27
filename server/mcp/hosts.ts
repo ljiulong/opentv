@@ -769,7 +769,7 @@ async function setupMcpHostUnlocked(
   } else {
     notes.push(options.launcherOnly
       ? `Prepared managed launcher at ${launcherPath} without modifying ${host} config file.`
-      : `No dedicated config adapter for "${host}". Register agentRegistration in your Agent's MCP settings.`);
+      : `No dedicated config adapter for "${host}". Choose your client in Studio /mcp-hub or map agentRegistration.transport to its MCP settings. Verify opentv_list_projects in the client.`);
   }
 
   if (!dryRun) {

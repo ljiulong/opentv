@@ -1,8 +1,20 @@
+import { createServer } from 'node:http';
+import { getRequestListener } from '@hono/node-server';
+import { isIpv6Asr } from '../shared/streaming-asr.ts';
 import type { legacyVoice } from './legacy-voice.ts';
 import { voiceEnvironment, voiceServices } from './voice-services.ts';
 import { Hono, type Context } from 'hono';
 import { standaloneApiPrefix } from '../shared/api-prefix.ts';
 import type { ProviderService } from './providers/store.ts';
+
+export async function createVoiceHttpServer(app: Hono, env: NodeJS.ProcessEnv, hosted: boolean) {
+  const endpoint = voiceServices(env).streamingWsUrl;
+  if (!hosted && endpoint && isIpv6Asr(endpoint)) {
+    const { createStreamingServer } = await import('./streaming-asr.ts');
+    return createStreamingServer(app, endpoint);
+  }
+  return { server: createServer(getRequestListener(app.fetch)), mountStream: undefined };
+}
 
 export function mountLazyVoice(app: Hono, providers: ProviderService, env: NodeJS.ProcessEnv, legacy?: Awaited<ReturnType<typeof legacyVoice>>) {
   const prefix = standaloneApiPrefix + '/voice-companion';
@@ -39,7 +51,7 @@ export function mountLazyVoice(app: Hono, providers: ProviderService, env: NodeJ
   app.post(prefix + '/transcribe', dispatch);
   return {
     // Keep the CSP in sync with voice-companion without importing the engine.
-    asrWsUrl: voiceServices(legacy?.env ?? env).streaming?.replace(/^http/, 'ws'),
+    asrWsUrl: voiceServices(legacy?.env ?? env).streamingWsUrl,
     async stopLocalModelProcesses() {
       // fail-open: a failed import already rejects its request and never starts a model.
       if (pending) await pending.then(voice => voice.stopLocalModelProcesses(), () => undefined);

@@ -14,6 +14,7 @@ import { BUILTIN_WORKFLOW_TEMPLATES } from '../server/projects/templates.ts';
 import { TurnGuard } from '../server/agents/turn-guard.ts';
 import { workflowPreflight } from '../server/agents/turn-policy.ts';
 import { createServer } from './fixtures/server.ts';
+import { RUNTIME_SESSIONS } from '../server/projects/session-files.ts';
 import { eventBus } from '../server/events.ts';
 import { callOpenTvMcpTool } from '../server/mcp/tools.ts';
 import { OpenDesignMediaError } from '../server/providers/opendesign.ts';
@@ -25,7 +26,7 @@ async function fixture(t: TestContext) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'opentv-guard-'));
   loadLocalEnvOnce(home);
   const env = process.env;
-  process.env = { HOME: home, USERPROFILE: home, OPENTV_HOME: home, OPENTV_TELEMETRY: '0', OPENTV_PI_AGENT: '0', PATH: home };
+  process.env = { HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home, OPENTV_HOME: home, OPENTV_TELEMETRY: '0', OPENTV_PI_AGENT: '0', PATH: home };
   const server = await createServer({
     projectsDir: home, configPath: path.join(home, 'config.json'), enableWatcher: false, writeRuntimeState: false,
     templatesPath: path.join(home, 'templates.json'),
@@ -515,7 +516,7 @@ test('a missing or unreadable target canvas rejects the draft before it reaches 
 });
 
 test('hosted and standalone Studio requests keep MCP bound to the listening server', { timeout: 10_000 }, async t => {
-  const { server, providers, projectId, session, canvasId } = await fixture(t);
+  const { server, providers, projectId, canvasId } = await fixture(t);
   const { url } = await server.listen(0, '127.0.0.1');
   const root = '/projects/' + projectId + '/agent/sessions/';
   const post = (path: string, content: string) => server.app.request(path, {
@@ -526,6 +527,8 @@ test('hosted and standalone Studio requests keep MCP bound to the listening serv
   const runtime = server.agentRuntime as unknown as { runLocalCliTurn: typeof server.agentRuntime['runLocalCliTurn'] };
   const cli = t.mock.method(runtime, 'runLocalCliTurn', async () => {});
   for (const prefix of ['/api', '/api/opentv']) {
+    // Reusing a session would let the next /messages call drain the previous prefix's queued message.
+    const session = await server.agentRuntime.createSession(projectId, { agentId: 'opentv-native', modelId: 'test' });
     const base = prefix + root;
     assert.equal((await post(base + session.id + '/messages?wait=1', 'hello')).status, 200);
     const next = await server.agentRuntime.createSession(projectId, { agentId: 'codex', canvasId });
@@ -878,6 +881,30 @@ test('an active native agent turn blocks update readiness independently of workf
     await completion;
   }
   assert.deepEqual(await readiness(), { idle: true });
+});
+
+test('a saved numeric request ID does not block the queue or match a string stop', { timeout: 15_000 }, async t => {
+  const { server, providers, store, projectId, session, canvasId } = await fixture(t);
+  const runtime = server.agentRuntime;
+  t.mock.method(providers, 'generateText', async () => ({ content: 'ok', toolCalls: [] }));
+  const queued = (id: string, requestId: number | string) => ({
+    id, requestId, content: id, canvasId, createdAt: 1, updatedAt: 1,
+  });
+  const file = path.join(store.projectsRoot, projectId, RUNTIME_SESSIONS, session.id + '.json');
+  await writeFile(file, JSON.stringify({
+    ...session, queuedMessages: [queued('first', 123), queued('cancel', '123'), queued('second', 'next')],
+  }));
+  const stopped = await runtime.stopSession(projectId, session.id, '123');
+  assert.deepEqual(stopped?.queuedMessages?.map(q => q.id), ['first', 'second']);
+
+  const drained = Promise.withResolvers<void>();
+  t.after(runtime.subscribeSession(projectId, session.id, s => {
+    if (s.state === 'idle' && !s.queuedMessages?.length) drained.resolve();
+  }));
+  await runtime.sendQueuedMessageNow(projectId, session.id, 'first');
+  await drained.promise;
+  const after = await runtime.getSession(projectId, session.id);
+  assert.deepEqual(after?.messages.filter(m => m.role === 'user').map(m => m.content), ['first', 'second']);
 });
 
 test('an enqueue accepted during turn completion is drained after its session edit finishes', async t => {

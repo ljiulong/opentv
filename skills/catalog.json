@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "namespace": "opentv-skills",
-  "catalogVersion": "b8cc563703079144",
-  "generatedAt": "2026-12-23T10:30:45.792Z",
+  "catalogVersion": "4396a1f7c07567fc",
+  "generatedAt": "2026-12-26T17:52:39.916Z",
   "hostedBaseUrl": "https://releases.open-design.ai/open-tv/skills",
   "categories": [
     {
@@ -1828,6 +1828,95 @@
           "sha256": "d49638c68f132ef2f0bf0c51245515fd95eefdb267fa52950438e9e71bca6cc5",
           "mediaType": "text/markdown; charset=utf-8",
           "objectKey": "objects/d49638c68f132ef2f0bf0c51245515fd95eefdb267fa52950438e9e71bca6cc5"
+        }
+      ],
+      "coverImage": "assets/cover.webp"
+    },
+    {
+      "id": "stage3d-action-blocking",
+      "resourceSlug": "stage3d-action-blocking",
+      "slashCommand": "/stage-blocking",
+      "version": "1.0.0",
+      "category": "film-directing",
+      "mediaType": "workflow",
+      "executionBoundary": "canvas-confirm",
+      "triggersGenerationCost": false,
+      "estimatedCostHint": "$0.00 (本地排演与分镜草稿)",
+      "titleZh": "从 3D 走位到二维动作分镜",
+      "titleEn": "Stage 3D Blocking for 2D Action Panels",
+      "summaryZh": "用 Sculta 布景排演追逐和闪避，逐镜检查人物遮挡与运动方向，把机位截图分别绑定到二维分镜草稿。",
+      "summaryEn": "Rehearse a chase or near miss in a Sculta set. Check silhouettes and screen direction, then pin each 2D panel to its own camera capture.",
+      "applicableScenariosZh": [
+        "追逐或交手时人物左右关系容易颠倒",
+        "需要从多个机位截图重绘漫画分镜"
+      ],
+      "applicableScenariosEn": [
+        "Maintaining screen direction through an action cut",
+        "Redrawing multiple camera captures as comic panels"
+      ],
+      "requiredInputsZh": [
+        "人物、动作节拍和目标画幅",
+        "已有的 3D 片场或要搭建的场景描述"
+      ],
+      "requiredInputsEn": [
+        "Characters, action beats and delivery aspect ratio",
+        "An existing stage or a description of the set"
+      ],
+      "expectedDeliverablesZh": [
+        "逐镜站位、机位与遮挡检查",
+        "经核对的截图路径与二维重绘提示词，可按需创建未运行的分镜草稿"
+      ],
+      "expectedDeliverablesEn": [
+        "Actor marks, camera pins and visibility checks for each beat",
+        "Verified capture paths and redraw prompts, with optional unrun panel drafts"
+      ],
+      "starterPromptZh": "在 3D 片场排演一场擦肩闪避，保持人物左右关系。把两个机位的截图分别用作分镜参考图，先停在草稿阶段。",
+      "starterPromptEn": "Block a near miss in Stage 3D. Keep the actors on the same sides of the frame and use separate camera captures for the two panel drafts. Stop before generation.",
+      "mcpTools": [
+        "opentv_get_canvas",
+        "opentv_create_canvas",
+        "opentv_get_node",
+        "opentv_build_3d_sculta",
+        "opentv_render_3d_views",
+        "opentv_stage_update",
+        "opentv_update_node",
+        "opentv_add_node",
+        "opentv_validate_canvas",
+        "opentv_list_models"
+      ],
+      "recommendedModels": [
+        "google/nano-banana-3/edit"
+      ],
+      "aspectRatios": [
+        "16:9",
+        "9:16"
+      ],
+      "tags": [
+        "3D 走位",
+        "Sculta",
+        "动作分镜",
+        "机位截图"
+      ],
+      "author": {
+        "name": "nateEc",
+        "official": false
+      },
+      "featured": false,
+      "entryFile": "SKILL.md",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "bytes": 5507,
+          "sha256": "5b094f4d21f7ab962fd9bf9893e4d464462cb283b80a7141c4980be3d583043b",
+          "mediaType": "text/markdown; charset=utf-8",
+          "objectKey": "objects/5b094f4d21f7ab962fd9bf9893e4d464462cb283b80a7141c4980be3d583043b"
+        },
+        {
+          "path": "assets/cover.webp",
+          "bytes": 127530,
+          "sha256": "0e3d4e30046222ca12db85125e31f48b076703c5a31c6ea449e437416026dd89",
+          "mediaType": "image/webp",
+          "objectKey": "objects/0e3d4e30046222ca12db85125e31f48b076703c5a31c6ea449e437416026dd89"
         }
       ],
       "coverImage": "assets/cover.webp"

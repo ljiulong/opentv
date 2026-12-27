@@ -30,7 +30,7 @@ test('a rename updates only managed fields and can be round-tripped without refo
     'web/public/robots.txt', 'web/public/sitemap.xml',
     '.claude-plugin/plugin.json', '.claude-plugin/marketplace.json', '.cursor-plugin/plugin.json', '.codex-plugin/plugin.json',
     'packages/opentv/open-design.json', '.github/ISSUE_TEMPLATE/config.yml',
-    'README.md', 'README.zh-CN.md', 'README.zh-TW.md', 'README.ja.md', 'README.ko.md', 'README.id.md', 'README.th.md', 'README.tr.md', 'README.es.md', 'README.de.md', 'skills/opentv-cli/SKILL.md',
+    'README.md', 'README.zh-CN.md', 'README.zh-TW.md', 'README.ja.md', 'README.ko.md', 'README.id.md', 'README.th.md', 'README.tr.md', 'README.es.md', 'README.de.md', 'README.pt-BR.md', 'skills/opentv-cli/SKILL.md',
   ];
   for (const file of files) if (!file.endsWith('.nsh')) write(file, read(file));
   const config = JSON.parse(read('shared/brand.json'));

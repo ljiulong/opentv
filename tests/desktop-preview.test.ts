@@ -318,7 +318,7 @@ test('only a successful Windows scope check justifies a skipped job in the evide
   const lookup = (scope: string, windows = 'skipped', core = 'success') => (path: string) =>
     path.includes('/jobs') ? { jobs: [
       { name: 'OpenTV checks', conclusion: core },
-      { name: 'Check Windows test scope', conclusion: scope },
+      { name: 'Plan checks', conclusion: scope },
       { name: 'Windows platform tests', conclusion: windows },
     ] } : github(path);
   const { html } = handoff(32, '99', undefined, lookup('success'));

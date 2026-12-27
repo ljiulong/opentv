@@ -48,8 +48,9 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 test('streaming speech is offered only for WebSocket origins allowed by Studio CSP', async () => {
   const { voiceServices } = await import('../server/voice-services.ts');
   const service = (url: string) => voiceServices({ OPENTV_VOICE_STREAMING_ASR_URL: url }).streaming;
-  for (const url of ['http://localhost:9080/asr', 'http://127.0.0.1:8082']) assert.equal(service(url), url);
-  for (const url of ['https://example.org/asr', 'http://[::1]:8082', 'http://example.org']) assert.equal(service(url), undefined);
+  for (const url of ['http://localhost:9080/asr', 'http://127.0.0.1:8082', 'http://[::1]:8082']) assert.equal(service(url), url);
+  for (const url of ['https://example.org/asr', 'http://[::2]:8082', 'http://example.org',
+    'https://[::1]:8082', 'http://[::1]:0', 'http://user@[::1]:8082', 'http://[::1]:8082/#fragment']) assert.equal(service(url), undefined);
 });
 
 test('explicit transcription servers can omit GET / while still accepting audio', async () => {

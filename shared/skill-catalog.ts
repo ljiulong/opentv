@@ -347,7 +347,13 @@ export function isSkillCatalogTime(value: unknown): value is string {
 export const SKILL_CATALOG_CLOCK_SKEW_MS = 5 * 60_000;
 
 // The first-party adaptation playbook ships with agents and backs a static MCP resource outside the marketplace.
-export const BUNDLED_ONLY_SKILLS: readonly string[] = ['opentv-drama-adaptation'];
+export const ADAPTATION_GUIDE = { id: 'opentv-drama-adaptation', resourceSlug: 'drama-adaptation' } as const;
+export const BUNDLED_ONLY_SKILLS: readonly string[] = [ADAPTATION_GUIDE.id];
+
+// MCP accepts both the catalog ID and resource slug when resolving a guide.
+export function isBundledOnlySkillKey(key: string) {
+  return BUNDLED_ONLY_SKILLS.includes(key) || key === ADAPTATION_GUIDE.resourceSlug;
+}
 
 export function bundledSkillIds(catalog: SkillCatalogManifest) {
   const ids = new Set(BUNDLED_ONLY_SKILLS);

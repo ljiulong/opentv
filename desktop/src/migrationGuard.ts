@@ -7,14 +7,28 @@ import { stop } from './migrationTypes.ts';
 
 // Watch before the last full traversal. A second traversal alone has the same
 // race: a writer can edit an early entry while the other tree is still being read.
-export async function guardCopy(roots: string[]) {
+export async function guardCopy(roots: string[], probe: { dir: string; name: string }) {
+  const removed = new Set([probe.name, probe.name + '.check']);
   const watchers: FSWatcher[] = [];
   const recursive = process.platform === 'win32' || process.platform === 'darwin';
   let failure: string | undefined;
   const close = () => { for (const watcher of watchers) watcher.close(); };
   const stamp = (dir: string) => version(fs.lstatSync(dir, { bigint: true }));
   function watch(dir: string) {
-    const watcher = fs.watch(dir, { recursive }, () => { failure = 'changed'; });
+    const watcher = fs.watch(dir, { recursive }, (event, name) => {
+      // macOS can deliver the pre-watch probe's rename and unlink after
+      // registration. Consume each exact name once, only in its own root.
+      // A new entry or a changed root stamp must still stop publication.
+      if (dir === probe.dir && event === 'rename' && name && removed.delete(name)) {
+        try {
+          if (!fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false })) return;
+        } catch {
+          failure = 'watch';
+          return;
+        }
+      }
+      failure = 'changed';
+    });
     watcher.on('error', () => { failure = 'watch'; });
     watcher.on('close', () => { failure = 'watch'; });
     watchers.push(watcher);

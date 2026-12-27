@@ -111,9 +111,13 @@ function run(group, batch, concurrency, classify = false) {
     // Node flushes reporter destinations with fsync, which fails on Windows NUL.
     args.push('--test-reporter=' + reporter, '--test-reporter-destination=' + join(dir || scratch, group + '.tap'));
   }
-  const result = spawnSync(process.execPath, [...args, ...batch], {
-    stdio: 'inherit', env: { ...process.env, OPENTV_TEST_MODE: '1', OPENTV_BROWSER_REPORT: report },
-  });
+  const env = { ...process.env, OPENTV_TEST_MODE: '1', OPENTV_BROWSER_REPORT: report };
+  // Reuse compilation across isolated Node workers. Coverage needs fresh compilation.
+  if (group === 'node' && env.NODE_COMPILE_CACHE === undefined &&
+      env.NODE_DISABLE_COMPILE_CACHE !== '1' && !env.NODE_V8_COVERAGE) {
+    env.NODE_COMPILE_CACHE = scratch;
+  }
+  const result = spawnSync(process.execPath, [...args, ...batch], { stdio: 'inherit', env });
   if (result.error) throw result.error;
   if (result.signal) throw new Error(group + ' interrupted by ' + result.signal);
   if (result.status !== 1 || !classify) return { ok: result.status === 0, retry: [] };

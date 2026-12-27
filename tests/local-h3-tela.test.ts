@@ -19,17 +19,12 @@ import {
   testLocalVideoConnection,
 } from '../server/providers/local-video.ts';
 import { createServer } from './fixtures/server.ts';
+import { VALID_MP4_BUFFER } from './fixtures/media.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
-
-const SYNTHETIC_MP4 = Buffer.from([
-  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
-  0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
-  0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
-]);
 
 const SYNTHETIC_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -155,7 +150,7 @@ describe('Local MiniMax H3 BYO Tela Server Suite', () => {
         calls.push(init.method + ' ' + path);
         if (init.method === 'POST') return Response.json({ id: 'mine', status: 'queued' });
         if (init.method === 'DELETE') return new Response(null, { status: 204 });
-        if (path.endsWith('/content')) return new Response(new Uint8Array(SYNTHETIC_MP4));
+        if (path.endsWith('/content')) return new Response(new Uint8Array(VALID_MP4_BUFFER));
         if (outcome === 'poll timeout') {
           poll.abort(new DOMException('Poll timed out', 'TimeoutError'));
           init.signal?.throwIfAborted();
@@ -164,7 +159,7 @@ describe('Local MiniMax H3 BYO Tela Server Suite', () => {
         return Response.json({ status: outcome });
       });
       const render = generateLocalVideo({ notes: 'engine=tela', model: 'local-h3', prompt: 'test' });
-      if (outcome === 'completed') assert.deepEqual((await render).outputs[0].buffer, SYNTHETIC_MP4);
+      if (outcome === 'completed') assert.deepEqual((await render).outputs[0].buffer, VALID_MP4_BUFFER);
       else if (outcome === 'poll timeout') await assert.rejects(render, { name: 'TimeoutError' });
       else await assert.rejects(render, outcome === 'failed' ? /job failed/ : /job mine timed out/);
       const expected = ['POST /v1/videos', 'GET /v1/videos/mine'];
@@ -280,7 +275,7 @@ describe('Local MiniMax H3 BYO Tela Server Suite', () => {
 
       if (req.method === 'GET' && url.pathname === '/v1/videos/vid_tela_01/content') {
         res.writeHead(200, { 'Content-Type': 'video/mp4' });
-        res.end(SYNTHETIC_MP4);
+        res.end(VALID_MP4_BUFFER);
         return;
       }
 
@@ -338,7 +333,7 @@ describe('Local MiniMax H3 BYO Tela Server Suite', () => {
       },
     });
     assert.equal(videoRes.outputs.length, 1);
-    assert.deepEqual(videoRes.outputs[0].buffer, SYNTHETIC_MP4);
+    assert.deepEqual(videoRes.outputs[0].buffer, VALID_MP4_BUFFER);
     assert.equal(captured.videoPayload?.model, checkpoints[1]);
     // tela requires both dimensions to be multiples of 32 (720 -> 736).
     assert.equal(captured.videoPayload?.size, '1280x736');

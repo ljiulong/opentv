@@ -1,5 +1,6 @@
 import { NodeToolbar, useStore } from '@xyflow/react';
 import RiDeleteBinLine from 'open-design-ui/icons/delete-bin-line';
+import RiExpandDiagonalLine from 'open-design-ui/icons/expand-diagonal-line';
 import RiGitBranchLine from 'open-design-ui/icons/git-branch-line';
 import RiPlayLine from 'open-design-ui/icons/play-line';
 import RiZoomInLine from 'open-design-ui/icons/zoom-in-line';
@@ -7,6 +8,7 @@ import { DuplicateIcon } from '@/components/common/ToolIcons';
 import { IconButton } from 'open-design-ui/icon-button';
 import { getQueueCopy } from '@/i18n/video-orders';
 import { useAppStore } from '@/store/useAppStore';
+import { useI18n } from '@/store/useI18n';
 
 interface NodeActionsProps {
   id: string;
@@ -15,11 +17,13 @@ interface NodeActionsProps {
   hovered: boolean;
   runDisabledReason?: string;
   onPreview?: () => void;
+  onExpand?: () => void;
 }
 
-export function NodeActions({ id, busy, queued = false, hovered, runDisabledReason, onPreview }: NodeActionsProps) {
+export function NodeActions({ id, busy, queued = false, hovered, runDisabledReason, onPreview, onExpand }: NodeActionsProps) {
   const zh = useAppStore(s => s.locale === 'zh-CN');
   const qCopy = getQueueCopy(zh);
+  const expandLabel = useI18n().imageExpand.action;
   const run = useAppStore(s => s.runNode);
   const branch = useAppStore(s => s.branchNode);
   const duplicate = useAppStore(s => s.duplicateNode);
@@ -49,8 +53,8 @@ export function NodeActions({ id, busy, queued = false, hovered, runDisabledReas
     const clampedOffset = Math.min(idealOffset, top - 44);
     const overlapsEyebrow = clampedOffset < idealOffset - 2;
     const center = left + width / 2;
-    // Keep the full five-button bar reachable at the viewport edges.
-    const inset = 86;
+    // Keep the full bar reachable at the viewport edges.
+    const inset = onExpand ? 100 : 86;
     const desiredX = overlapsEyebrow ? left + width - inset : center;
     return Math.max(inset, Math.min(s.width - inset, desiredX)) - center;
   });
@@ -58,6 +62,7 @@ export function NodeActions({ id, busy, queued = false, hovered, runDisabledReas
 
   const actions = [
     ...(onPreview ? [{ label: zh ? '放大预览' : 'Expand preview', icon: RiZoomInLine, click: onPreview }] : []),
+    ...(onExpand ? [{ label: expandLabel, icon: RiExpandDiagonalLine, click: onExpand }] : []),
     {
       label: zh ? '运行此节点' : 'Run node',
       title: queued

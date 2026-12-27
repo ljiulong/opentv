@@ -49,11 +49,11 @@ exit ${code}
   }
 
   const read = (file: string) => readFileSync(join(cwd, file), 'utf8').trim();
-  function plan(event: string, before = '', branch = defaultBranch) {
+  function plan(event: string, before = '', branch = defaultBranch, queueRun = '') {
     const scope = jobs.scope.steps.find((s: { id?: string }) => s.id === 'scope');
     writeFileSync(join(cwd, 'output'), '');
-    const result = run('EVENT_NAME="$1" PUSH_BEFORE_SHA="$2" DEFAULT_BRANCH="$3"\n' + scope.run,
-      event, before, branch);
+    const result = run('EVENT_NAME="$1" PUSH_BEFORE_SHA="$2" DEFAULT_BRANCH="$3" QUEUE_RUN="$4"\n' + scope.run,
+      event, before, branch, queueRun);
     assert.equal(result.status, 0, result.log);
     const outputs = Object.fromEntries(read('output').split(/\r?\n/).map(line => line.split('=')));
     return { outputs, log: result.log };
@@ -141,6 +141,67 @@ test('push scope enables harness and passes the previous tip', t => {
   const check = steps.find((s: { name?: string }) => s.name === 'Check harness on changed files');
   assert.match(check.env.BASE, /'pull_request' && 'HEAD\^1' \|\| github.event.before/);
   assert.match(check.env.DEFAULT_BRANCH, /github.event.repository.default_branch/);
+});
+
+test('main reuses a green queue run for everything but the gates and the harness', t => {
+  const { git, plan, parent, commit } = fixture(t);
+  git('mv', 'oxlint-suppressions.json', 'package.json');
+  commit();
+  const full = plan('push', parent).outputs;
+  for (const gate of ['core', 'browser', 'desktop', 'product', 'templates', 'agents']) assert.equal(full[`run_${gate}`], 'true', gate);
+  const reused = plan('push', parent, 'trunk', '123').outputs;
+  assert.equal(reused.base_ref, parent);
+  for (const [name, value] of Object.entries(reused)) {
+    if (name.startsWith('run_')) assert.equal(value, String(name === 'run_harness'), name);
+  }
+  // A failed lookup must leave the run empty, not fail the plan.
+  const queue = jobs.scope.steps.find((s: { id?: string }) => s.id === 'queue');
+  assert.equal(queue.if, "github.event_name == 'push'");
+  assert.match(queue.run, /event=merge_group&head_sha=\$GITHUB_SHA/);
+  assert.match(queue.run, /\|\| run=""/);
+});
+
+test('Windows and lockfile scopes skip only unrelated changes and run after a diff error', t => {
+  const { git, commit, run, read } = fixture(t);
+  const review = parse(readFileSync('.github/workflows/dependency-review.yml', 'utf8')).jobs.review;
+  const step = (job: { steps: { id?: string; run: string }[] }, id: string) => job.steps.find(s => s.id === id)!.run;
+  const scopes = (event = 'pull_request', queueRun = '') => {
+    writeFileSync(join(git('rev-parse', '--show-toplevel'), 'output'), '');
+    for (const script of [step(jobs.scope, 'windows'), step(review, 'inputs')]) {
+      const result = run(`GITHUB_EVENT_NAME="$1" QUEUE_RUN="$2"\n${script}`, event, queueRun);
+      assert.equal(result.status, 0, result.log);
+    }
+    return read('output').split(/\r?\n/);
+  };
+  const change = (file: string) => {
+    const root = git('rev-parse', '--show-toplevel');
+    mkdirSync(join(root, file, '..'), { recursive: true });
+    writeFileSync(join(root, file), file);
+    git('add', file);
+    commit();
+  };
+  change('web/src/pages/Home.tsx');
+  assert.deepEqual(scopes(), ['run_windows=false', 'audit=false']);
+  for (const event of ['merge_group', 'push']) assert.deepEqual(scopes(event), ['run_windows=true', 'audit=false'], event);
+  for (const [file, windows, audit] of [
+    ['server/index.ts', true, false], ['web/src/components/agent/Panel.tsx', true, false], ['desktop/README.md', false, false],
+    ['.github/workflows/ci.yml', true, false], ['integrations/dsh/package-lock.json', true, true],
+    ['packages/opentv/.npmrc', true, true], ['npm-shrinkwrap.json', false, true], ['scripts/ci/verify-lockfile-signatures.ts', false, true],
+  ] as const) {
+    change(file);
+    assert.deepEqual(scopes(), [`run_windows=${windows}`, `audit=${audit}`], file);
+  }
+  assert.deepEqual(scopes('push', '123')[0], 'run_windows=false');
+  git('checkout', '-q', '--orphan', 'orphan');
+  commit('root');
+  assert.deepEqual(scopes(), ['run_windows=true', 'audit=true']);
+});
+
+test('a failed plan still starts the required Windows job and the lockfile audit', () => {
+  assert.match(jobs.windows.if, /!cancelled\(\).*run_windows != 'false'/s);
+  assert.equal(jobs.windows.name, 'Windows platform tests');
+  const { audit } = parse(readFileSync('.github/workflows/dependency-review.yml', 'utf8')).jobs;
+  assert.match(audit.if, /!cancelled\(\).*outputs.audit != 'false'/s);
 });
 
 for (const [event, before] of [['workflow_dispatch', ''], ['push', '0'.repeat(40)]]) {

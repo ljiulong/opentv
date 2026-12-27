@@ -21,6 +21,7 @@ import { identifyLibrary, withLibraryMaintenance } from '../server/projects/libr
 import { exportProjectZip } from '../server/projects/archive.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
+import { childCompileCache } from './fixtures/compile-cache.ts';
 import { directorySafe, pruneCache } from '../server/storage-maintenance.ts';
 import { cleanupServerHome, createServer } from './fixtures/server.ts';
 import { VALID_PNG_BUFFER } from './fixtures/media.ts';
@@ -409,9 +410,14 @@ test('headless open verifies a standalone PORT even without runtime.json', async
   assert.equal(new URL((await open(old)).studioUrl).origin, url);
 });
 
+function cliEnvironment(env: NodeJS.ProcessEnv) {
+  const runtime = rawProcessEnv();
+  return { ...env, SystemRoot: runtime.SystemRoot, ...childCompileCache(runtime) };
+}
+
 function local(env: NodeJS.ProcessEnv, ...args: string[]) {
   return spawnSync(process.execPath, ['--experimental-strip-types', 'cli/index.ts', 'project', ...args, '--local'],
-    { env: { ...env, SystemRoot: rawProcessEnv().SystemRoot }, timeout: 30_000, encoding: 'utf8' });
+    { env: cliEnvironment(env), timeout: 30_000, encoding: 'utf8' });
 }
 
 for (const override of ['env', 'argument', 'alias']) {
@@ -576,7 +582,7 @@ test('CLI keeps HTTP transport for hosted servers without projectsDir', async t 
 function cliChild(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]) {
   return new Promise<{ exit: number; code?: string; message?: string; data?: { projects: { name: string }[] } }>((resolve, reject) => {
     execFile(process.execPath, ['--experimental-strip-types', path.resolve('cli/index.ts'), ...args], {
-      cwd, env: { ...env, SystemRoot: rawProcessEnv().SystemRoot }, timeout: 30_000,
+      cwd, env: cliEnvironment(env), timeout: 30_000,
     }, (error, stdout, stderr) => {
       try {
         const result = JSON.parse(stdout);
