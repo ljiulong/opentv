@@ -13,6 +13,7 @@ import { WorkflowExecutor, type ProviderGatewayLike } from '../server/workflows/
 import { formatAgentToolSummary, formatConsumerAgentError } from '../shared/agent-utils.ts';
 import { sanitizeUserErrorMessage } from '../shared/media-limit.ts';
 import { VALID_PNG_BUFFER } from './fixtures/media.ts';
+import { createServer } from './fixtures/server.ts';
 
 async function setupTwoShotCanvas(t: TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'opentv-concurrent-write-'));
@@ -507,4 +508,96 @@ test('HTTP MCP locked turn stops without refresh/retry instructions while recove
   assert.equal(recoverable.isError, true);
   assert.equal(recoverable.structuredContent?.code, 'CANVAS_REVISION_CONFLICT');
   assert.match(String(recoverable.structuredContent?.hint ?? ''), /opentv_get_canvas/);
+});
+
+test('AgentRuntime.stopSession cancels queued HTTP MCP deletions behind an unfinished update', { timeout: 15_000 }, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'opentv-stop-queued-mcp-'));
+  const server = await createServer({
+    projectsDir: home,
+    configPath: path.join(home, 'config.json'),
+    enableWatcher: false,
+    writeRuntimeState: false,
+    templatesPath: path.join(home, 'templates.json'),
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const { store, providers, executor, agentRuntime: runtime } = server;
+  const { project, canvas } = await store.createProject({ name: 'Stop queued MCP writes' });
+  const ids = [project.id, canvas.id] as const;
+  for (let i = 1; i <= 5; i += 1) {
+    await store.addNode(...ids, { id: `node-${i}`, type: 'image', data: { prompt: `shot ${i}` } });
+  }
+
+  const turnUrlReady = Promise.withResolvers<string>();
+  const runtimeInternal = runtime as unknown as {
+    runLocalCliTurn: (...args: unknown[]) => Promise<void>;
+  };
+  t.mock.method(runtimeInternal, 'runLocalCliTurn', async (...args: unknown[]) => {
+    const mcpUrl = String(args[4]);
+    const signal = args[6] as AbortSignal;
+    turnUrlReady.resolve(mcpUrl);
+    await new Promise<void>((_, reject) => {
+      const abort = () => reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    });
+  });
+
+  const updateEntered = Promise.withResolvers<void>();
+  const releaseUpdate = Promise.withResolvers<void>();
+  let pausedFirstUpdate = false;
+  const origMutateCanvas = store.mutateCanvas.bind(store);
+  t.mock.method(store, 'mutateCanvas', async (...args: Parameters<ProjectStore['mutateCanvas']>) => {
+    if (!pausedFirstUpdate) {
+      pausedFirstUpdate = true;
+      updateEntered.resolve();
+      await releaseUpdate.promise;
+    }
+    return origMutateCanvas(...args);
+  });
+
+  const session = await runtime.createSession(project.id, { agentId: 'codex', canvasId: canvas.id });
+  await runtime.startTurn(project.id, session.id, { canvasId: canvas.id, content: 'update then delete nodes' });
+  const mcpUrl = await turnUrlReady.promise;
+  const peer = { remoteAddress: '127.0.0.1', localPort: 41730 };
+  const callHttp = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await handleMcpHttp(
+      new Request(mcpUrl, {
+        method: 'POST',
+        headers: { host: '127.0.0.1:41730', 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+      }),
+      { store, providers, executor, peer, agentRuntime: runtime },
+    );
+    return (await res.json()) as { result?: { isError?: boolean; structuredContent?: Record<string, unknown> } };
+  };
+
+  // Start an unfinished update, then queue three HTTP MCP deletions behind it.
+  const pendingUpdate = callHttp(1, 'opentv_update_node', {
+    projectId: project.id, canvasId: canvas.id, nodeId: 'node-1', prompt: 'updated node 1',
+  });
+  await updateEntered.promise;
+  const queuedDeletes = ['node-2', 'node-3', 'node-4'].map((nodeId, idx) =>
+    callHttp(idx + 2, 'opentv_delete_node', { projectId: project.id, canvasId: canvas.id, nodeId }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  // Stop the session while the update is still unfinished and verify cancellation confirms with 5 nodes.
+  const stopped = await runtime.stopSession(project.id, session.id);
+  assert.equal(stopped?.state, 'cancelled');
+  assert.equal((await store.getCanvas(...ids)).nodes.length, 5);
+
+  // Finish the pending update and wait for all queued HTTP calls to drain.
+  releaseUpdate.resolve();
+  const [updateRes, ...deleteResults] = await Promise.all([pendingUpdate, ...queuedDeletes]);
+  assert.notEqual(updateRes.result?.isError, true);
+  for (const res of deleteResults) {
+    assert.equal(res.result?.isError, true);
+  }
+  const finalCanvas = await store.getCanvas(...ids);
+  assert.equal(finalCanvas.nodes.length, 5);
+  assert.deepEqual(finalCanvas.nodes.map((n) => n.id), ['node-1', 'node-2', 'node-3', 'node-4', 'node-5']);
 });

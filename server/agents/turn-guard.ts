@@ -122,12 +122,17 @@ export class TurnGuard {
   private structuralRevision?: string;
   private nonTransientRevision?: string;
   private layoutDrifted = false;
+  private closed = false;
+  private readonly signal?: AbortSignal;
+  private readonly stoppedGate = Promise.withResolvers<void>();
+  private readonly onSignalAbort?: () => void;
 
   readonly checkLogin?: () => Promise<void>;
 
   constructor(
     binding: TurnBinding, turn: string, checkLogin?: () => Promise<void>,
     onReceipt?: (receipt: AgentCanvasReceipt) => void,
+    signal?: AbortSignal,
   ) {
     this.checkLogin = checkLogin;
     this.onReceipt = onReceipt;
@@ -135,6 +140,33 @@ export class TurnGuard {
     this.structuralRevision = binding.structuralRevision;
     this.nonTransientRevision = binding.nonTransientRevision;
     this.progress = new TurnProgress(turn);
+    this.signal = signal;
+    if (signal) {
+      if (signal.aborted) {
+        this.close();
+      } else {
+        this.onSignalAbort = () => this.close();
+        signal.addEventListener('abort', this.onSignalAbort, { once: true });
+      }
+    }
+  }
+
+  get stopped() {
+    return this.closed || Boolean(this.signal?.aborted);
+  }
+
+  close() {
+    if (!this.closed) {
+      this.closed = true;
+      this.stoppedGate.resolve();
+    }
+    if (this.signal && this.onSignalAbort) {
+      this.signal.removeEventListener('abort', this.onSignalAbort);
+    }
+  }
+
+  private assertActive() {
+    if (this.stopped) throw new Error('This Studio turn has stopped.');
   }
 
   acceptTransientDrift(canvas: CanvasDocument, options?: { allowLayout?: boolean }): boolean {
@@ -282,6 +314,7 @@ export class TurnGuard {
     store: ProjectStore, name: string, args: Record<string, unknown>, run: () => Promise<T>,
     getJob?: (id: string) => WorkflowJob | undefined,
   ): Promise<T> {
+    this.assertActive();
     const b = this.binding;
     if ((args.projectId !== undefined && args.projectId !== b.projectId)
       || (args.canvasId !== undefined && args.canvasId !== b.canvasId)) {
@@ -300,6 +333,7 @@ export class TurnGuard {
     }
     if (readTools.has(name)) {
       await this.checkLogin?.();
+      this.assertActive();
       return run();
     }
     if (b.mode === 'plan' || (b.mode === 'canvas-only' && executeTools.has(name))) {
@@ -321,6 +355,7 @@ export class TurnGuard {
     }
     if (name === 'cancel_job') {
       await this.checkLogin?.();
+      this.assertActive();
       return run();
     }
     const graphEdit = serializableGraphEdits.has(name);
@@ -330,18 +365,24 @@ export class TurnGuard {
     );
     let concurrentGraphRevs: Set<string> | undefined;
     while (canWaitForWrite()) {
+      this.assertActive();
       if (graphEdit && this.writing?.kind === 'graph' && !concurrentGraphRevs) {
         concurrentGraphRevs = new Set([b.revision, ...this.transientRevisions]);
       }
-      await this.writing!.done.promise;
+      await Promise.race([this.writing!.done.promise, this.stoppedGate.promise]);
+      this.assertActive();
     }
     await this.checkLogin?.();
+    this.assertActive();
     while (canWaitForWrite()) {
+      this.assertActive();
       if (graphEdit && this.writing?.kind === 'graph' && !concurrentGraphRevs) {
         concurrentGraphRevs = new Set([b.revision, ...this.transientRevisions]);
       }
-      await this.writing!.done.promise;
+      await Promise.race([this.writing!.done.promise, this.stoppedGate.promise]);
+      this.assertActive();
     }
+    this.assertActive();
     if (this.canvasGuidance) throw new Error(this.canvasGuidance);
     if (this.revisionConflict && isConflictBlockedTool(name)) {
       throw new CanvasRevisionConflictError(b.revision, this.conflictCurrentRevision, { turnLocked: true });
@@ -350,6 +391,7 @@ export class TurnGuard {
     this.writing = { kind: graphEdit ? 'graph' : 'tool', done: Promise.withResolvers<void>() };
     try {
       const canvas = await store.getCanvas(b.projectId, b.canvasId);
+      this.assertActive();
       if (canvas.revision !== b.revision) {
         if (!this.acceptTransientDrift(canvas, { allowLayout: !layoutMutation })) {
           const currentRevision = canvas.revision ?? '';

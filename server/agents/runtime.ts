@@ -4719,8 +4719,9 @@ ${choiceHint}
         abortController.abort(current && identity && current.owner !== identity.owner ? new WorkspaceUnavailableError() : undefined);
       }
       abortController.signal.throwIfAborted();
-    } : undefined, receipt => { userMsg.canvasReceipt = receipt; });
+    } : undefined, receipt => { userMsg.canvasReceipt = receipt; }, abortController.signal);
     if (existingRun) {
+      guard.close();
       await existingRun.guard.checkLogin?.();
       const live = existingRun.session;
       const binding = existingRun.guard.binding;
@@ -5195,7 +5196,7 @@ ${choiceHint}
         abortController.signal.throwIfAborted();
         this.activeTurns.set(key, context.guard);
         const unregister = registerTurn(url.href);
-        const revoke = () => { unregister(); this.activeTurns.delete(key); };
+        const revoke = () => { unregister(); this.activeTurns.delete(key); context.guard.close(); };
         abortController.signal.addEventListener('abort', revoke, { once: true });
         try {
           await this.runLocalCliTurn(turn, context.projectDir, context.turn, instructions, url.href,
@@ -5295,6 +5296,7 @@ ${choiceHint}
       } });
       throw error;
     } finally {
+      context.guard.close();
       try {
         const cancelled = abortController.signal.aborted || session.state === 'cancelled';
         const activeEntry = this.activeRuns.get(runKey(projectId, sessionId));
