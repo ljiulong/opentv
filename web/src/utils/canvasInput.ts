@@ -126,6 +126,7 @@ const DOUBLE_CLICK_EXCLUDED_SELECTOR = [
   '.otv-dock-expanded-backdrop',
   '.otv-canvas-bottom-bar',
   '.otv-multiselect-bar',
+  '.otv-group',
   '.otv-quick-connect-menu',
   '.otv-ctx-menu',
   '.otv-spawn-picker',

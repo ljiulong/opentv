@@ -6,6 +6,8 @@ import type { explicitFrameIssue } from '../../shared/video-frames.ts';
 import { resolveInputAsset, type ProjectAccess } from '../projects/source-access.ts';
 import type { ProjectStore } from '../projects/store.ts';
 
+export { plannedInputPaths } from '../../shared/video-frames.ts';
+
 export interface ImageEditInputs {
   resolvedMask?: { path: string; route: string };
   expandInput?: { path: string; expand: ImageExpand };

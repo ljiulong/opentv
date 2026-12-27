@@ -2926,21 +2926,20 @@ async function collectImage(imageTaskId: string, auth: VideoAuth, opts: import('
   };
 }
 
-function checkVideoImages(
-  modelId: string,
-  frames: number,
-  references: number,
-  model?: ModelDescriptor,
-  hasVideoInput = false,
-) {
+export function videoImageLimitError(modelId: string, count: number, model?: ModelDescriptor) {
+  const limit = model?.capabilities?.maxInputImages;
+  if (limit !== undefined && count > limit) {
+    return `${model?.displayName || modelId} 最多支持 ${limit} 张输入图片，请移除多余图片、关闭角色一致性参考或切换模型。`;
+  }
+}
+
+function checkVideoImages(modelId: string, frames: number, references: number, model?: ModelDescriptor, hasVideoInput = false) {
   if (frames && references) {
     const conflict = videoFrameReferenceError(`opendesign:${modelId}`, model);
     if (conflict) throw new Error(conflict);
   }
-  const limit = model?.capabilities?.maxInputImages;
-  if (limit !== undefined && frames + references > limit) {
-    throw new Error(`${model?.displayName || modelId} 最多支持 ${limit} 张输入图片，请移除多余图片、关闭角色一致性参考或切换模型。`);
-  }
+  const limitError = videoImageLimitError(modelId, frames + references, model);
+  if (limitError) throw new Error(limitError);
   if (
     references > 0 &&
     !frames &&

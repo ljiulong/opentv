@@ -1,13 +1,14 @@
 import { upscaleInputIssue, videoUpscaleProtocol } from './video-upscale.ts';
 import { workflowLevels, referencePlan, withReferenceDependencies, assetEntryKey, isFramePort, upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
 export { upstreamTextParts, connectedImageAssets, referenceRoleConflict } from './canvas-inputs.ts';
-import { referenceIssue, referenceLinkIssue, referenceProtocol, unsupportedReferenceOptions, validReferenceLinks } from './video-references.ts';
+import { referenceImageIssue, referenceIssue, referenceLinkIssue, referenceProtocol, unsupportedReferenceOptions, validReferenceLinks } from './video-references.ts';
 import singleImage from './single-reference-image.json' with { type: 'json' };
 import referenceLinkCopy from './reference-link-copy.json' with { type: 'json' };
 import videoErrorCopy from './video-error-copy.json' with { type: 'json' };
-import { compatibleVideoModel, isCompatibleVideoEdit, missingCompatibleVideo } from './media-model.ts';
+import { compatibleVideoModel, isCompatibleVideoEdit, matchMedia, missingCompatibleVideo } from './media-model.ts';
 import { explicitFrameIssue, resolveFirstLastFrameEntries } from './video-frames.ts';
 export { explicitFrameIssue, resolveFirstLastFrameEntries } from './video-frames.ts';
+import { canvasFrameIssue, plannedInputPaths } from './video-frames.ts';
 import { BRAND } from './brand.ts';
 import { canvasPortMode, getNodeOutputPorts } from './canvas-ports.ts';
 import { hasAnySelectedPreset } from './node-presets.ts';
@@ -821,10 +822,10 @@ export function validateResolvedNodeInputs(
           if (!trimmedPrompt) return makeIssue('video_t2v_missing_prompt', videoMode);
           return null;
         }
-        if (input.directImageCount < 1) {
-          return makeIssue('video_ref_missing_image', videoMode);
-        }
-        return null;
+        const { providerId, model: raw } = node.data;
+        const entry = matchMedia(input.models ?? [], 'video', { model: raw?.trim() ?? '', providerId }).entry;
+        const issue = referenceImageIssue(node.data, entry ?? model, input.directImageCount);
+        return issue ? makeIssue(issue, videoMode) : null;
       }
       if (videoMode === 'video-extend') {
         if (input.directVideoCount < 1) {
@@ -1282,7 +1283,7 @@ export function canvasMediaInputs(
     const imageAssets = connectedImageAssets(up, effectiveNode.type, targetHandle);
     if (imageAssets) {
       if (willRunUpstream) {
-        imageEntries.push({ key: `__planned_image__:${up.id}`, targetHandle });
+        for (const key of plannedInputPaths(undefined, effectiveNode, up)) imageEntries.push({ key, targetHandle });
       } else {
         for (const ref of imageAssets) {
           if (ref.kind !== 'image' || !assetEntryKey(ref)) continue;
@@ -1401,25 +1402,23 @@ export function validateCanvasNodeInputs(
     return { nodeId: effectiveNode.id, nodeType: effectiveNode.type, code, mode: videoMode,
       message: validationMessage(code, options.locale ?? 'zh-CN') };
   }
-  const resolvedIssue = validateResolvedNodeInputs(
-    {
-      node: effectiveNode,
-      models: options.models,
-      videoMode,
-      combinedPrompt: promptParts.join('\n\n'),
-      directImageCount: refs?.images ?? imageEntries.length,
-      hasDirectFirstFrame: Boolean(firstFrame),
-      hasDirectLastFrame: Boolean(lastFrame),
-      hasExtraReference: imageEntries.some(({ key }) =>
-        key !== firstFrame?.key && (videoMode !== 'first-last-frame' || key !== lastFrame?.key)),
-      directVideoCount: refs?.videos.length ?? directVideoCount,
-      directAudioCount: refs?.audio.length ?? directAudioCount,
-    },
-    options.locale ?? 'zh-CN',
-  );
+  const resolvedIssue = validateResolvedNodeInputs({
+    node: effectiveNode,
+    models: options.models,
+    videoMode,
+    combinedPrompt: promptParts.join('\n\n'),
+    directImageCount: refs?.images ?? imageEntries.length,
+    hasDirectFirstFrame: Boolean(firstFrame),
+    hasDirectLastFrame: Boolean(lastFrame),
+    hasExtraReference: imageEntries.some(({ key }) =>
+      key !== firstFrame?.key && (videoMode !== 'first-last-frame' || key !== lastFrame?.key)),
+    directVideoCount: refs?.videos.length ?? directVideoCount,
+    directAudioCount: refs?.audio.length ?? directAudioCount,
+  }, options.locale ?? 'zh-CN');
   if (resolvedIssue) return resolvedIssue;
-
-  return validateCanvasNodeMediaHealth(canvas, effectiveNode, { ...options, overrides: undefined });
+  const frameIssue = model ? undefined : canvasFrameIssue(canvas, effectiveNode, videoMode, options, imageEntries,
+    firstFrame?.key, lastFrame?.key);
+  return frameIssue ?? validateCanvasNodeMediaHealth(canvas, effectiveNode, { ...options, overrides: undefined });
 }
 
 export function formatWorkflowValidationIssue(

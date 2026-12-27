@@ -2,8 +2,9 @@ import type { StoreApi } from 'zustand';
 import type { AppState } from './useAppStore';
 import { getTranslations } from '../i18n';
 
-export function confirmAmbiguousSave(locale: AppState['locale']) {
-  return window.confirm(getTranslations(locale).canvasDraft.ambiguous);
+export function confirmAmbiguousSave(locale: AppState['locale'], groupConflict = false) {
+  const copy = getTranslations(locale).canvasDraft;
+  return window.confirm(groupConflict ? copy.groupConflict : copy.ambiguous);
 }
 
 export function confirmCanvasDiscard(store: StoreApi<AppState>) {

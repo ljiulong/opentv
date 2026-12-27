@@ -50,7 +50,7 @@ export function useTemplateAutoLayout({
   // Safeguard newly instantiated templates once React Flow measures real card DOM sizes.
   useEffect(() => {
     if (!canvas || !canvasKey || !pendingTemplateLayout) return;
-    if (canvas.nodes.length < 2) {
+    if (canvas.groups?.length || canvas.nodes.length < 2) {
       pendingTemplateLayoutKeys.delete(canvasKey);
       return;
     }

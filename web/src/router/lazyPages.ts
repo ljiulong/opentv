@@ -1,4 +1,5 @@
 import { lazyWithRetry } from '../utils/lazyWithRetry';
+import { loadCanvasClipboard } from '../store/useAppStore';
 import type { HomeTab } from './paths';
 
 export const HomeShell = lazyWithRetry(
@@ -40,9 +41,10 @@ export const PricingPage = mounted ? NotFoundPage : lazyWithRetry(() => import('
   name: 'PricingPage',
 });
 
-export const WorkspaceLayout = lazyWithRetry(() => import('../layouts/WorkspaceLayout'), {
-  name: 'WorkspaceLayout',
-});
+export const WorkspaceLayout = lazyWithRetry(async () => {
+  const [layout] = await Promise.all([import('../layouts/WorkspaceLayout'), loadCanvasClipboard()]);
+  return layout;
+}, { name: 'WorkspaceLayout' });
 export const CanvasPage = lazyWithRetry(() => import('../pages/CanvasPage'), {
   name: 'CanvasPage',
 });

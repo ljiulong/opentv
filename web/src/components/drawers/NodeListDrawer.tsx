@@ -1,3 +1,11 @@
+import { useI18n } from '@/store/useI18n';
+import { PortalContainer } from '@/productRoot';
+import { Dropdown, DropdownContent, DropdownItem, DropdownTrigger } from 'open-design-ui/dropdown';
+import Locate from 'open-design-ui/icons/send-plane-line';
+import Grid from 'open-design-ui/icons/grid-line';
+import Down from 'open-design-ui/icons/arrow-down-s-line';
+import Right from 'open-design-ui/icons/arrow-right-s-line';
+import { normalizeGroups } from '@shared/canvas-groups';
 import { MediaThumbnail } from '@/components/common/MediaThumbnail';
 import React, { useMemo, useState } from 'react';
 import RiFileList3Line from 'open-design-ui/icons/file-list-3-line';
@@ -72,7 +80,16 @@ export function focusCanvasNode(nodeId: string) {
   useAppStore.getState().uiEvents.dispatchEvent(new CustomEvent('opentv:focus-node', { detail: { nodeId } }));
 }
 
-export const NodeListDrawer: React.FC = () => {
+interface NodeListDrawerProps {
+  folded: Set<string>;
+  setFolded: (ids: Set<string>) => void;
+  grids: Set<string>;
+  setGrids: (ids: Set<string>) => void;
+}
+
+export const NodeListDrawer: React.FC<NodeListDrawerProps> = ({ folded, setFolded, grids, setGrids }) => {
+  const { canvasGroup: t } = useI18n();
+  const portal = React.use(PortalContainer);
   const locale = useAppStore((s) => s.locale);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const canvas = useAppStore((s) => s.getActiveCanvas());
@@ -89,21 +106,24 @@ export const NodeListDrawer: React.FC = () => {
 
   const isZh = locale === 'zh-CN';
   const typeLabels = isZh ? NODE_TYPE_LABELS_ZH : NODE_TYPE_LABELS_EN;
-  const nodes: CanvasNode[] = canvas?.nodes ?? [];
+  const nodes = useMemo(() => canvas?.nodes ?? [], [canvas?.nodes]);
 
+  const groups = useMemo(() => normalizeGroups(canvas?.groups, nodes), [canvas?.groups, nodes]);
+  const owners = useMemo(() => new Map(groups.flatMap(g => g.nodeIds.map(id => [id, g] as const))), [groups]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return nodes.filter((n) => {
       if (typeFilter !== 'all' && n.type !== typeFilter) return false;
       if (!q) return true;
       return (
+        owners.get(n.id)?.name.toLowerCase().includes(q) ||
         displayNodeLabel(n.data).toLowerCase().includes(q) ||
         n.type.toLowerCase().includes(q) ||
         (n.data.prompt ?? '').toLowerCase().includes(q) ||
         (n.data.model ?? '').toLowerCase().includes(q)
       );
     });
-  }, [nodes, query, typeFilter]);
+  }, [nodes, owners, query, typeFilter]);
 
   const statusIndicator = (status: CanvasNode['data']['status']) => {
     if (status === 'running' || status === 'queued') {
@@ -127,8 +147,99 @@ export const NodeListDrawer: React.FC = () => {
     return null;
   };
 
+  const matching = new Map(filtered.map(n => [n.id, n]));
+  const rendered = new Set<string>();
+  const renderNode = (node: CanvasNode, grid = false) => {
+    const active = selectedNodeId === node.id;
+    const firstAsset = node.data.outputAssets?.[0];
+    const thumbUrl =
+      firstAsset && (firstAsset.kind === 'image' || firstAsset.kind === 'video') && activeProjectId
+        ? api.getAssetFileUrl(activeProjectId, firstAsset)
+        : '';
+
+    const thumbnail = thumbUrl && firstAsset?.kind === 'image' ? (
+      <MediaThumbnail src={thumbUrl} alt="" />
+    ) : thumbUrl && firstAsset?.kind === 'video' ? (
+      <MediaThumbnail src={thumbUrl} kind="video" />
+    ) : (
+      getNodeTypeIcon(node.type)
+    );
+    function locate() {
+      selectNode(node.id);
+      focusCanvasNode(node.id);
+    }
+    if (grid) return (
+      <Button key={node.id} variant="plain" className="otv-grid-member" onClick={locate} title={displayNodeLabel(node.data)}>
+        <span className="otv-node-thumb">{thumbnail}</span>
+        <span className="otv-node-row-label">{displayNodeLabel(node.data)}</span>
+      </Button>
+    );
+
+    return (
+      <div key={node.id} className={cn('otv-list-row', compact && 'otv-list-row-compact', active && 'active')} onClick={locate}>
+        <div className="otv-node-row-lead">
+          <span className={cn('otv-node-thumb', compact && 'otv-node-thumb-compact')}>
+            {thumbnail}
+          </span>
+
+          <div className="otv-node-row-meta">
+            <div className="otv-node-row-title-line">
+              {statusIndicator(node.data.status)}
+              <span className="otv-node-row-label">{displayNodeLabel(node.data)}</span>
+              {!compact && statusBadge(node.data.status)}
+            </div>
+            {!compact && (
+              <span className="otv-subtle otv-node-row-sub">
+                {typeLabels[node.type]}
+                {node.data.model ? ` · ${node.data.model.split('/').pop()}` : ''}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="otv-list-row-actions" onClick={(e) => e.stopPropagation()}>
+          <IconButton
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={isZh ? '运行节点' : 'Run node'}
+            title={isZh ? '运行节点' : 'Run node'}
+            icon={<RiPlayLine size={12} aria-hidden="true" />}
+            onClick={() => void runNode(node.id)}
+          />
+          <IconButton
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={isZh ? '复制节点' : 'Duplicate node'}
+            title={isZh ? '复制节点' : 'Duplicate node'}
+            icon={<DuplicateIcon size={12} aria-hidden="true" />}
+            onClick={() => duplicateNode(node.id)}
+          />
+          <IconButton
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={isZh ? '删除节点' : 'Delete node'}
+            title={isZh ? '删除节点' : 'Delete node'}
+            icon={<RiDeleteBinLine size={12} aria-hidden="true" />}
+            onClick={() => deleteNode(node.id)}
+          />
+        </div>
+      </div>
+    );
+  };
+
   const headerActions = (
     <>
+      {groups.length > 0 && <Dropdown>
+        <DropdownTrigger render={<IconButton type="button" variant="ghost" size="xs" aria-label={t.toggle} title={t.toggle}
+          icon={<RiStackLine size={14} />} />} />
+        <DropdownContent container={portal} placement="bottom-end" className="otv-select-menu" positionerClassName="otv-od-positioner">
+          <DropdownItem onClick={() => setFolded(new Set())}>{t.expand}</DropdownItem>
+          <DropdownItem onClick={() => setFolded(new Set(groups.map(g => g.id)))}>{t.collapse}</DropdownItem>
+        </DropdownContent>
+      </Dropdown>}
       <IconButton
         type="button"
         variant="ghost"
@@ -168,7 +279,7 @@ export const NodeListDrawer: React.FC = () => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={isZh ? '搜索节点名称、提示词或模型...' : 'Search nodes, prompts, models...'}
+            placeholder={t.search}
           />
         </div>
       )}
@@ -209,80 +320,48 @@ export const NodeListDrawer: React.FC = () => {
         </div>
       ) : (
         <div className={compact ? 'otv-drawer-stack-xs' : 'otv-drawer-stack-sm'}>
-          {filtered.map((node) => {
-            const active = selectedNodeId === node.id;
-            const firstAsset = node.data.outputAssets?.[0];
-            const thumbUrl =
-              firstAsset && (firstAsset.kind === 'image' || firstAsset.kind === 'video') && activeProjectId
-                ? api.getAssetFileUrl(activeProjectId, firstAsset)
-                : '';
-
-            return (
-              <div
-                key={node.id}
-                className={cn('otv-list-row', compact && 'otv-list-row-compact', active && 'active')}
-                onClick={() => {
-                  selectNode(node.id);
-                  focusCanvasNode(node.id);
-                }}
-              >
-                <div className="otv-node-row-lead">
-                  <span className={cn('otv-node-thumb', compact && 'otv-node-thumb-compact')}>
-                    {thumbUrl && firstAsset?.kind === 'image' ? (
-                      <MediaThumbnail src={thumbUrl} alt="" />
-                    ) : thumbUrl && firstAsset?.kind === 'video' ? (
-                      <MediaThumbnail src={thumbUrl} kind="video" />
-                    ) : (
-                      getNodeTypeIcon(node.type)
-                    )}
-                  </span>
-
-                  <div className="otv-node-row-meta">
-                    <div className="otv-node-row-title-line">
-                      {statusIndicator(node.data.status)}
-                      <span className="otv-node-row-label">{displayNodeLabel(node.data)}</span>
-                      {!compact && statusBadge(node.data.status)}
-                    </div>
-                    {!compact && (
-                      <span className="otv-subtle otv-node-row-sub">
-                        {typeLabels[node.type]}
-                        {node.data.model ? ` · ${node.data.model.split('/').pop()}` : ''}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="otv-list-row-actions" onClick={(e) => e.stopPropagation()}>
-                  <IconButton
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    aria-label={isZh ? '运行节点' : 'Run node'}
-                    title={isZh ? '运行节点' : 'Run node'}
-                    icon={<RiPlayLine size={12} aria-hidden="true" />}
-                    onClick={() => void runNode(node.id)}
-                  />
-                  <IconButton
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    aria-label={isZh ? '复制节点' : 'Duplicate node'}
-                    title={isZh ? '复制节点' : 'Duplicate node'}
-                    icon={<DuplicateIcon size={12} aria-hidden="true" />}
-                    onClick={() => duplicateNode(node.id)}
-                  />
-                  <IconButton
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    aria-label={isZh ? '删除节点' : 'Delete node'}
-                    title={isZh ? '删除节点' : 'Delete node'}
-                    icon={<RiDeleteBinLine size={12} aria-hidden="true" />}
-                    onClick={() => deleteNode(node.id)}
-                  />
-                </div>
+          {filtered.map(node => {
+            const group = owners.get(node.id);
+            if (!group) return renderNode(node);
+            if (rendered.has(group.id)) return null;
+            rendered.add(group.id);
+            const open = !folded.has(group.id);
+            const Arrow = open ? Down : Right;
+            const grid = grids.has(group.id);
+            const toggle = () => {
+              const next = new Set(folded);
+              if (open) next.add(group.id);
+              else next.delete(group.id);
+              setFolded(next);
+            };
+            return <React.Fragment key={group.id}>
+              <div className="otv-list-group">
+                <IconButton size="xs" variant="ghost" aria-label={t.toggle + ' ' + group.name} aria-expanded={open}
+                  icon={<Arrow size={14} />} onClick={toggle} />
+                <IconButton size="sm" variant="ghost" className="otv-group-preview" aria-pressed={grid}
+                  aria-label={t.preview + ' ' + group.name} title={t.preview} icon={grid ? <Grid size={15} /> : <span className="otv-group-glyph" aria-hidden="true" />} onClick={() => {
+                    const next = new Set(grids);
+                    if (grid) next.delete(group.id);
+                    else next.add(group.id);
+                    setGrids(next);
+                    if (!open) toggle();
+                  }} />
+                <Button variant="plain" size="sm" className="otv-group-name" aria-expanded={open} title={group.name} onClick={toggle}>
+                  <span>{group.name}</span>
+                </Button>
+                <IconButton variant="ghost" size="xs" className="otv-group-locate" icon={<Locate size={15} />}
+                  title={t.locate} aria-label={t.locate + ' ' + group.name} onClick={() => {
+                    const state = useAppStore.getState();
+                    state.setSelectedEdgeIds([]);
+                    state.setSelectedNodeIds(group.nodeIds, 'group');
+                    focusCanvasNode(group.id);
+                  }} />
               </div>
-            );
+              {open && <div className={grid ? 'otv-list-grid' : 'otv-list-members'}>{group.nodeIds.map(id => {
+                const member = matching.get(id);
+                return member && renderNode(member, grid);
+              })}</div>}
+            </React.Fragment>;
           })}
         </div>
       )}

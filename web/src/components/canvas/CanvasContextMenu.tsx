@@ -1,3 +1,4 @@
+import { useI18n } from '@/store/useI18n';
 import React, { useEffect, useRef } from 'react';
 import RiClipboardLine from 'open-design-ui/icons/clipboard-line';
 import RiDeleteBinLine from 'open-design-ui/icons/delete-bin-line';
@@ -33,12 +34,14 @@ export type CanvasContextMenuTarget =
       runDisabledReason?: string;
       runFromNodeDisabledReason?: string;
     }
+  | { kind: 'group'; screenX: number; screenY: number; nodeIds: string[]; name: string }
   | { kind: 'edge'; screenX: number; screenY: number; edgeId: string };
 
 export interface CanvasContextMenuProps {
   target: CanvasContextMenuTarget;
   stageWidth: number;
   stageHeight: number;
+  onGroup?: () => void;
   isZh: boolean;
   hasClipboard: boolean;
   staleCount: number;
@@ -50,9 +53,9 @@ export interface CanvasContextMenuProps {
   onRunNode: (nodeId: string) => void;
   onRunFromNode: (nodeId: string) => void;
   onBranchNode: (nodeId: string) => void;
-  onDuplicateNode: (nodeId: string) => void;
-  onCopyNode: (nodeId: string) => void;
-  onDeleteNode: (nodeId: string) => void;
+  onDuplicateNode: () => void;
+  onCopyNode: () => void;
+  onDeleteNode: () => void;
   onDeleteEdge: (edgeId: string) => void;
   onClose: () => void;
 }
@@ -71,6 +74,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   target,
   stageWidth,
   stageHeight,
+  onGroup,
   isZh,
   hasClipboard,
   staleCount,
@@ -88,6 +92,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   onDeleteEdge,
   onClose,
 }) => {
+  const { canvasGroup, app } = useI18n();
   const { workspace } = getTranslations(isZh ? 'zh-CN' : 'en-US');
   const showBatchRegenerate = staleCount > 1;
   const menuRef = useRef<HTMLDivElement>(null);
@@ -104,7 +109,26 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
         ev.preventDefault();
         ev.stopPropagation();
         onClose();
+        return;
       }
+      const menu = menuRef.current;
+      if (!menu || ev.target instanceof HTMLElement && (ev.target.matches('input, textarea, select') || ev.target.isContentEditable)) return;
+      const mod = ev.metaKey || ev.ctrlKey;
+      const key = ev.key.toLowerCase();
+      // Group menus already validate their selection before allowing group/ungroup.
+      if (mod && key === 'g' && target.kind === 'group') return;
+      const command = mod && ['c', 'd', 'v', 'g', '0'].includes(key);
+      const layout = !mod && ev.shiftKey && key === 'l';
+      // Keep the canvas deletion guard in charge unless focus is inside the menu.
+      const remove = !mod && !ev.shiftKey && key === 'delete' && menu.contains(document.activeElement);
+      if (!command && !layout && !remove) return;
+      // Don't let an unavailable menu action fall through to the previous selection.
+      ev.stopPropagation();
+      if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.altKey || (mod && ev.shiftKey)) return;
+      if (key === 'c' && window.getSelection()?.toString()) return;
+      const item = menu.querySelector<HTMLButtonElement>(`[data-menu-key="${key}"]`);
+      if (item || key === 'd') ev.preventDefault();
+      if (!ev.repeat) item?.click();
     };
 
     window.addEventListener('mousedown', handleMouseDown, true);
@@ -113,17 +137,17 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
       window.removeEventListener('mousedown', handleMouseDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [onClose]);
+  }, [onClose, target.kind]);
 
   const estimatedHeight =
     target.kind === 'pane'
       ? 340 + (hasClipboard ? 32 : 0) + (showBatchRegenerate ? 32 : 0)
       : target.kind === 'node'
         ? 250
-        : 84;
+        : target.kind === 'group' ? 162 : 84;
 
   const left = Math.min(Math.max(12, target.screenX), Math.max(12, stageWidth - 240));
-  const top = Math.min(Math.max(12, target.screenY), Math.max(12, stageHeight - estimatedHeight));
+  const top = Math.min(Math.max(12, target.screenY), Math.max(12, stageHeight - estimatedHeight - (onGroup ? 36 : 0)));
 
   const runAndClose = (fn: () => void) => {
     fn();
@@ -139,6 +163,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
       style={{ left, top }}
       onContextMenu={(e) => e.preventDefault()}
     >
+      {onGroup && <Button role="menuitem" data-menu-key="g" variant="plain" className="otv-ctx-item" onClick={() => runAndClose(onGroup)}>{canvasGroup.create}</Button>}
+      {target.kind === 'group' && <div className="otv-ctx-header"><span className="otv-ctx-header-title">{target.name}</span></div>}
       {target.kind === 'pane' && (
         <>
           <div className="otv-ctx-header">
@@ -171,6 +197,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
               role="menuitem"
               variant="plain"
               className="otv-ctx-item"
+              data-menu-key="v"
               onClick={() => runAndClose(() => onPaste(target.flowX, target.flowY))}
             >
               <span className="otv-ctx-item-main">
@@ -186,6 +213,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             role="menuitem"
             variant="plain"
             className="otv-ctx-item"
+            data-menu-key="l"
             onClick={() => runAndClose(onAutoLayout)}
           >
             <span className="otv-ctx-item-main">
@@ -200,6 +228,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             role="menuitem"
             variant="plain"
             className="otv-ctx-item"
+            data-menu-key="0"
             onClick={() => runAndClose(onFitView)}
           >
             <span className="otv-ctx-item-main">
@@ -281,6 +310,11 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             </span>
           </Button>
 
+        </>
+      )}
+
+      {(target.kind === 'node' || target.kind === 'group') && (
+        <>
           <Divider hairline="subtle" className="otv-ctx-divider" />
 
           <Button
@@ -288,7 +322,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             role="menuitem"
             variant="plain"
             className="otv-ctx-item"
-            onClick={() => runAndClose(() => onCopyNode(target.nodeId))}
+            data-menu-key="c"
+            onClick={() => runAndClose(onCopyNode)}
           >
             <span className="otv-ctx-item-main">
               <RiFileCopyLine size={13} className="otv-ctx-item-icon" aria-hidden="true" />
@@ -302,7 +337,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             role="menuitem"
             variant="plain"
             className="otv-ctx-item"
-            onClick={() => runAndClose(() => onDuplicateNode(target.nodeId))}
+            data-menu-key="d"
+            onClick={() => runAndClose(onDuplicateNode)}
           >
             <span className="otv-ctx-item-main">
               <DuplicateIcon size={13} className="otv-ctx-item-icon" aria-hidden="true" />
@@ -318,11 +354,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             role="menuitem"
             variant="plain"
             className="otv-ctx-item danger"
-            onClick={() => runAndClose(() => onDeleteNode(target.nodeId))}
+            data-menu-key="delete"
+            onClick={() => runAndClose(onDeleteNode)}
           >
             <span className="otv-ctx-item-main">
               <RiDeleteBinLine size={13} className="otv-ctx-item-icon" aria-hidden="true" />
-              <span>{isZh ? '删除节点' : 'Delete'}</span>
+              <span>{target.kind === 'group' ? app.delete : isZh ? '删除节点' : 'Delete'}</span>
             </span>
             <span className="otv-ctx-shortcut">Del</span>
           </Button>
@@ -340,6 +377,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
             role="menuitem"
             variant="plain"
             className="otv-ctx-item danger"
+            data-menu-key="delete"
             onClick={() => runAndClose(() => onDeleteEdge(target.edgeId))}
           >
             <span className="otv-ctx-item-main">

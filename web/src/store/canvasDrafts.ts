@@ -4,19 +4,11 @@ import {
 } from '../../../shared/canvas-drafts.ts';
 export { draftScope, draftMatches, decodeDraft, type CanvasDraft, type DraftKey } from '../../../shared/canvas-drafts.ts';
 import { localPreferences, type Preferences } from './preferences';
-import { reconcileCanvas } from './reconcileCanvas';
+import { normalizeGroups } from '../../../shared/canvas-groups.ts';
+import { reconcileWithConflicts } from './reconcileCanvas';
+import { sameJson } from './sameJson';
 import type { CanvasDocument } from '@shared/types';
 import type { CanvasHistorySnapshot } from './useAppStore';
-
-// Both documents came from JSON. Object member order can change on save,
-// but array order (including the stacking order of nodes) is significant.
-function sameJson(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length && keys.every(key =>
-    Object.hasOwn(b, key) && sameJson(Reflect.get(a, key), Reflect.get(b, key)));
-}
 
 // A PUT can commit before its ACK reaches the renderer. Only the server's
 // write metadata may differ. In particular, revision alone omits viewport.
@@ -43,7 +35,8 @@ export function encodeDraft(canvas: CanvasDocument, past: CanvasHistorySnapshot[
   function recent(items: CanvasHistorySnapshot[]) {
     const values: string[] = [];
     for (const item of items) {
-      const json = snapshots.get(item) ?? JSON.stringify(item);
+      // A missing field in older drafts inherits saved groups during recovery.
+      const json = snapshots.get(item) ?? JSON.stringify({ ...item, groups: item.groups ?? [] });
       if (!fits(json)) break;
       snapshots.set(item, json);
       values.push(json);
@@ -60,10 +53,25 @@ export function recoveryFields({ name, viewport, consistencyLock }: Pick<CanvasD
 }
 
 export function recoveryHistory(current: CanvasDocument) {
-  return [{ nodes: current.nodes, edges: current.edges, fields: recoveryFields(current) }];
+  return [{ nodes: current.nodes, edges: current.edges, ...(current.groups && { groups: current.groups }), fields: recoveryFields(current) }];
 }
 
-export function recoverDraft(draft: CanvasDraft, current: CanvasDocument) {
+export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
+  const base = raw.base && repairGroups(raw.base);
+  // On conflict, replay no deletion for a damaged group. Its latest members
+  // may exist only in the remote document, outside the draft's node set.
+  const fallback = base && raw.canvas.revision !== current.revision ? base.groups : current.groups;
+  // Discard damaged history without blocking recovery of the canvas.
+  function repairHistory(items: CanvasHistorySnapshot[]) {
+    return items.every(validGroupEdit) ? items.map(item => repairGroups(item, current.groups)) : [];
+  }
+  const draft = {
+    ...raw,
+    canvas: repairGroups(raw.canvas, fallback),
+    base,
+    past: repairHistory(raw.past),
+    future: repairHistory(raw.future),
+  };
   if (draft.canvas.revision === current.revision) {
     // The revision omits viewport changes saved by other editors.
     const before = draft.base?.viewport;
@@ -75,9 +83,25 @@ export function recoverDraft(draft: CanvasDraft, current: CanvasDocument) {
   }
   // A background job may have added outputs since the crash. Avoid replaying
   // old undo entries across revisions. One Undo returns to the disk snapshot.
-  const canvas = draft.base ? reconcileCanvas(draft.canvas, current, draft.base) :
-    { ...draft.canvas, revision: current.revision };
-  return { canvas, past: recoveryHistory(current), future: [] };
+  const result = draft.base ? reconcileWithConflicts(draft.canvas, current, draft.base) :
+    { canvas: { ...draft.canvas, revision: current.revision } };
+  return { ...result, past: recoveryHistory(current), future: [] };
+}
+
+// Only an explicit empty array means "ungroup all". Wait for the disk snapshot
+// before repairing damage so valid local groups and unrelated saved groups survive.
+function repairGroups<T extends CanvasHistorySnapshot>(graph: T, saved?: CanvasDocument['groups']): T {
+  if (graph.groups === undefined && !saved?.length) return graph;
+  const groups = normalizeGroups(graph.groups, graph.nodes);
+  const intact = Array.isArray(graph.groups) && graph.groups.length === groups.length;
+  return { ...graph, groups: intact || !saved?.length ? groups : normalizeGroups([...groups, ...saved], graph.nodes) };
+}
+
+function validGroupEdit({ groupEdit, nodes }: CanvasHistorySnapshot) {
+  if (groupEdit === undefined) return true;
+  return Array.isArray(groupEdit?.groups) && normalizeGroups(groupEdit.groups, nodes).length === groupEdit.groups.length &&
+    Array.isArray(groupEdit.moved) && groupEdit.moved.every(n => typeof n?.id === 'string' &&
+      Number.isFinite(n.position?.x) && Number.isFinite(n.position?.y));
 }
 
 let connection: Promise<IDBDatabase> | undefined;

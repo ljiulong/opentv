@@ -1,3 +1,4 @@
+import type { TemplateInput } from '../shared/canvas-groups.ts';
 import { rm, readFile, stat } from './projects/project-files.ts';
 import { projectListResponse } from './projects/listing.ts';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -992,6 +993,7 @@ export async function createServer(
       duplicateFromCanvasId?: string; locale?: string;
       nodes?: CanvasDocument['nodes'];
       edges?: CanvasDocument['edges'];
+      groups?: CanvasDocument['groups'];
     };
     const canvas = body.duplicateFromCanvasId
       ? await store.duplicateCanvas(projectId, body.duplicateFromCanvasId, body.name, body.locale)
@@ -999,6 +1001,7 @@ export async function createServer(
           name: body.name, locale: body.locale,
           nodes: body.nodes,
           edges: body.edges,
+          groups: body.groups,
         });
 
     const project = await store.getProject(projectId);
@@ -1092,7 +1095,7 @@ export async function createServer(
     const projectId = c.req.param('id');
     const canvasId = c.req.param('cid');
     const body = (await c.req.json()) as Partial<
-      Pick<CanvasDocument, 'name' | 'nodes' | 'edges' | 'viewport' | 'consistencyLock'>
+      Pick<CanvasDocument, 'name' | 'nodes' | 'edges' | 'groups' | 'viewport' | 'consistencyLock'>
     > & { expectedRevision?: string; clientSaveId?: string; preserveLipsyncConflicts?: boolean };
     const headerRevision = c.req
       .header('if-match')
@@ -1111,6 +1114,7 @@ export async function createServer(
             ? { nodes: executor.mergeClientCanvasNodes(existing, body.nodes) }
             : {}),
           ...(body.edges !== undefined ? { edges: body.edges } : {}),
+          ...(body.groups !== undefined ? { groups: body.groups } : {}),
           ...(body.viewport !== undefined ? { viewport: body.viewport } : {}),
           ...(body.consistencyLock !== undefined
             ? { consistencyLock: body.consistencyLock }
@@ -2135,16 +2139,7 @@ export async function createServer(
   });
 
   api.post('/templates', async (c) => {
-    const body = (await c.req.json()) as {
-      id?: string;
-      name: string;
-      description?: string;
-      category?: WorkflowTemplate['category'];
-      aspectRatio?: AspectRatio;
-      tags?: string[];
-      nodes: CanvasDocument['nodes'];
-      edges: CanvasDocument['edges'];
-    };
+    const body = await c.req.json<TemplateInput>();
     const template = await templateStore.saveTemplate(body);
     return c.json({ template }, 201);
   });

@@ -1378,7 +1378,7 @@ describe('OpenDesign TV History Router & SPA Fallback Tests', () => {
         }
       });
 
-      // 1. Load Home `/` and assert History URL (no `#`) and xyflow is NOT loaded yet
+      // 1. Home uses a History URL and skips workspace chunks.
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
       await page.waitForSelector('[data-testid="home-view"]', { timeout: 10_000 });
       const initialLoc = await page.evaluate(() => ({
@@ -1387,10 +1387,9 @@ describe('OpenDesign TV History Router & SPA Fallback Tests', () => {
       }));
       assert.equal(initialLoc.pathname, '/');
       assert.equal(initialLoc.hash, '');
-      assert.ok(
-        !requestedAssets.some((p) => p.includes('vendor-xyflow') || p.includes('CanvasPage')),
-        `Expected Home route not to load xyflow/CanvasPage, saw: ${requestedAssets.join(', ')}`,
-      );
+      const workspaceChunks = ['vendor-xyflow', 'CanvasPage', 'pasteCanvas', 'group-placement'];
+      const loaded = (chunk: string) => requestedAssets.some((path) => path.includes(chunk));
+      for (const chunk of workspaceChunks) assert.ok(!loaded(chunk), `Home loaded ${chunk}`);
 
       // 2. Navigate via sidebar NavLinks -> URLs update cleanly without `#`
       await page.click('[data-testid="nav-mcp"]');
@@ -1430,10 +1429,7 @@ describe('OpenDesign TV History Router & SPA Fallback Tests', () => {
         new RegExp(`^/projects/${project.id}/canvas/[^/]+$`),
         `Expected redirect to concrete canvas path, got ${redirectedPath}`,
       );
-      assert.ok(
-        requestedAssets.some((p) => p.includes('vendor-xyflow')),
-        'Expected vendor-xyflow chunk to load lazily when entering canvas workspace',
-      );
+      for (const chunk of workspaceChunks) assert.ok(loaded(chunk), `Expected workspace to load ${chunk}`);
 
       // 4. Deep-link visit + reload on `/projects/:id/canvas/:canvas2`
       const canvas2Path = `/projects/${project.id}/canvas/${canvas2.id}`;

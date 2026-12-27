@@ -6,7 +6,6 @@ import { ThumbnailFallback } from '@/components/common/MediaThumbnail';
 import { api } from '@/api/client';
 import { getUploadPreviewUrl } from '@/utils/uploadPreviewCache';
 import { useAppStore } from '@/store/useAppStore';
-import './recoverable-media.css';
 
 export function useMediaPreviewUrl(projectId: string | null, id: string, data: CanvasNodeData) {
   const asset = data.outputAssets?.[0];

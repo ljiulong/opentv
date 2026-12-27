@@ -26,6 +26,17 @@ export function referenceProtocol(value?: string): value is ReferenceProtocol {
   return value === 'runway-reference' || value === 'openrouter-reference';
 }
 
+export function singleReferenceProvider(kind?: string) {
+  return kind === 'fal' || kind === 'wavespeed';
+}
+
+export function referenceImageIssue(data: CanvasNodeData, model: ModelDescriptor | undefined, images: number) {
+  if (images < 1) return 'video_ref_missing_image';
+  const kind = model?.providerKind ?? data.providerId ?? data.model?.trim().match(/^(fal|wavespeed):/)?.[1];
+  const limit = singleReferenceProvider(kind) ? 1 : model?.capabilities?.maxInputImages;
+  if (limit !== undefined && images > limit) return limit === 1 ? 'video_ref_single_image' : 'video_ref_unsupported';
+}
+
 export function hasReferenceMedia(refs?: VideoReferences) {
   return Boolean(refs && (refs.links.length || refs.videos.length || refs.audio.length));
 }

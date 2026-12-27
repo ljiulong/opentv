@@ -1,3 +1,4 @@
+import type { TemplateInput } from '@shared/canvas-groups';
 import { normalizeProjectList, type ProjectListResponse } from '@shared/project-list';
 import type { CreateSessionInput, UpdateAgentSessionPatch } from '@shared/agent-session-utils';
 import type { Locale } from '../i18n/locale';
@@ -26,7 +27,6 @@ import type {
   AssetRef,
   AssetRecoveryStatus,
   CanvasDocument,
-  CanvasEdge,
   CanvasNode,
   ImportedBlockedNode,
   LocalAgentInfo,
@@ -739,15 +739,7 @@ export const api = {
     return templates;
   },
 
-  async saveTemplate(input: {
-    name: string;
-    description?: string;
-    category?: WorkflowTemplate['category'];
-    aspectRatio?: AspectRatio;
-    tags?: string[];
-    nodes: CanvasNode[];
-    edges: CanvasEdge[];
-  }): Promise<WorkflowTemplate> {
+  async saveTemplate(input: TemplateInput): Promise<WorkflowTemplate> {
     const data = await request<unknown>('/templates', {
       method: 'POST',
       body: JSON.stringify(input),

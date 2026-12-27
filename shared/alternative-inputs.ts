@@ -37,7 +37,7 @@ export function alternativeInputs(
     return { ...common, images, directImages, lockedImages };
   }
   let images = media.imageEntries.length;
-  if (node.type === 'video' && images && canonicalizeVideoMode(node.data.mode) === 'reference-to-video') {
+  if (node.type === 'video' && canonicalizeVideoMode(node.data.mode) === 'reference-to-video') {
     images = compatibleImageCount(node, canvas, planned, entities) ?? images;
   }
   return { ...common, images, firstFrame: Boolean(firstFrame), lastFrame: Boolean(lastFrame) };

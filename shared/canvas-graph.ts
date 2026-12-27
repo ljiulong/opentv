@@ -41,7 +41,7 @@ export function getDefaultNodeDimensions(
   return { width, height: 248 };
 }
 
-function getNodeDimensions(
+export function getNodeDimensions(
   node: CanvasNode,
   measured: Record<string, { width?: number; height?: number }>,
 ): { width: number; height: number } {

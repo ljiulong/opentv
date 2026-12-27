@@ -4,6 +4,9 @@ import { isTemplateMedia, mediaHealthKey } from '../../shared/media-refs.ts';
 import { isModelAvailable, matchOpenDesignModel } from '../../shared/model-capabilities.ts';
 import { resolveModelAlias } from '../../shared/model-presets.ts';
 import {
+  canvasMediaInputs,
+  getOrderedIncomingEntries,
+  resolveCanvasVideoMode,
   collectConsumedNodeMediaRefs,
   formatWorkflowValidationIssue,
   isWorkflowSource,
@@ -431,6 +434,25 @@ export function createValidateCanvasMcpTools(): McpToolDefinition[] {
         const { models, warnings: catalogWarnings } = await deps.providers.listModelsWithWarnings({
           signal: deps.signal,
         });
+        // Resolve unpinned and AtlasCloud frame routes on this validation snapshot only.
+        for (const node of canvas.nodes) {
+          const { providerId, model, mode } = node.data;
+          if (node.type !== 'video' || (nodeIds && !nodeIds.includes(node.id)) ||
+              (providerId && providerId !== 'atlascloud' && model) || model?.startsWith('opendesign:')) continue;
+          const videoMode = resolveCanvasVideoMode(canvas, node, true);
+          if (videoMode !== 'image-to-video' && videoMode !== 'first-last-frame') continue;
+          const incoming = getOrderedIncomingEntries(canvas, node.id);
+          if (!canvasMediaInputs(node, incoming, new Set(incoming.map(entry => entry.source.id))).imageEntries.length) continue;
+          try {
+            const binding = await deps.providers.resolveModel(model, 'video', providerId, deps.signal, {
+              mode: videoMode, nodeMode: mode ?? '', hasFirstFrame: true, hasLastFrame: videoMode === 'first-last-frame',
+            });
+            node.data = { ...node.data, model: binding.model.id, providerId: binding.provider.id };
+          } catch (error) {
+            if (deps.signal?.aborted) throw error;
+            // Retain the saved selection for the catalog diagnostics below.
+          }
+        }
         const consumedRefs = collectWorkflowConsumedMediaRefs(canvas, {
           nodeIds,
           entities: project.entities,

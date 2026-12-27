@@ -63,7 +63,7 @@ export function referenceRoleConflict(canvas: CanvasDocument | undefined, node: 
   });
 }
 
-function lockedReferenceImages(canvas: CanvasDocument, entities?: readonly StoryEntity[]) {
+export function lockedReferenceImages(canvas: CanvasDocument, entities?: readonly StoryEntity[]) {
   const lock = canvas.consistencyLock;
   if (!lock?.locked || !entities?.length) return [];
   const sources = new Set(entities.filter(e => lock.characterIds?.includes(e.id)).map(e => e.refNodeId));
@@ -86,9 +86,19 @@ export function withReferenceDependencies(canvas: CanvasDocument, entities?: rea
   return { ...canvas, edges };
 }
 
+function plannedImageCount(source: CanvasNode) {
+  return source.type === 'image' ? Math.max(1, Math.min(4, Math.round(source.data.batchCount ?? 1))) : 1;
+}
+
+// Use the same placeholder for each output whether it arrives by wire or character lock.
+export function plannedImagePaths(source: CanvasNode) {
+  return Array.from({ length: plannedImageCount(source) }, (_, index) => `__planned_image__:${index}:${source.id}`);
+}
+
 export function referencePlan(canvas: CanvasDocument | undefined, node: CanvasNode, planned?: ReadonlySet<string>,
   entities?: readonly StoryEntity[], consumed: readonly { kind: string }[] = []) {
   const kinds = consumed.map(ref => ref.kind);
+  let images = kinds.filter(kind => kind === 'image').length;
   let batched = (node.data.batchCount ?? 1) !== 1;
   if (canvas && planned?.size) {
     const ids = new Set(canvas.edges.filter(edge => edge.target === node.id).map(edge => edge.source));
@@ -98,11 +108,12 @@ export function referencePlan(canvas: CanvasDocument | undefined, node: CanvasNo
       if (source.type === 'stage3d' && !connectedImageAssets(source, node.type)?.length) continue;
       const kind = source.type === 'editor' ? 'video' : source.type === 'stage3d' ? 'image' : source.type;
       if (kind !== 'image' && kind !== 'video' && kind !== 'audio') continue;
-      kinds.push(kind);
+      if (kind === 'image') images += plannedImageCount(source);
+      else kinds.push(kind);
       if ((source.data.batchCount ?? 1) !== 1) batched = true;
     }
   }
-  return { batched, images: kinds.filter(k => k === 'image').length,
+  return { batched, images,
     videos: kinds.filter(k => k === 'video'), audio: kinds.filter(k => k === 'audio') };
 }
 

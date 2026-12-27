@@ -6,7 +6,7 @@ import { thumbnailServer } from './fixtures/thumbnail-server.ts';
 import { answerAppConfirmation } from './helpers/app-confirmation.ts';
 import { launchBrowser, resolveChromeBinary } from './helpers/browser.ts';
 
-async function openCanvas(t: TestContext, scene: 'image' | 'stage3d' | 'preview' | 'pair' | 'editor' | 'confirmation') {
+async function openCanvas(t: TestContext, scene: 'image' | 'stage3d' | 'preview' | 'pair' | 'group' | 'editor' | 'confirmation') {
   const executablePath = resolveChromeBinary();
   if (!executablePath || !existsSync('web/dist/index.html')) {
     t.skip('Requires Chrome and npm run build');
@@ -29,9 +29,15 @@ async function openCanvas(t: TestContext, scene: 'image' | 'stage3d' | 'preview'
       },
     }) },
   });
-  if (scene === 'pair') {
+  const pair = scene === 'pair' || scene === 'group';
+  if (pair) {
     await store.addNode(project.id, canvas.id, {
       id: 'second', type: 'editor', position: { x: 555, y: 160 }, data: { label: 'Second' },
+    });
+  }
+  if (scene === 'group') {
+    await store.updateCanvas(project.id, canvas.id, {
+      groups: [{ id: 'group', name: 'Pair', color: '#648afa', nodeIds: ['first', 'second'] }],
     });
   }
   const { url } = await listen(0, '127.0.0.1');
@@ -41,12 +47,12 @@ async function openCanvas(t: TestContext, scene: 'image' | 'stage3d' | 'preview'
   await page.setViewport({ width: 1600, height: 960 });
   await page.goto(url + '/projects/' + project.id + '/canvas/' + canvas.id + '?lang=en');
   const first = '.react-flow__node[data-id="first"]';
-  if (scene !== 'pair') {
+  if (!pair) {
     await page.locator(first + ' .otv-node-eyebrow-title').click();
     await page.waitForSelector(first + '.selected');
   }
   const expectPreserved = async () => {
-    const ids = scene === 'pair' ? ['first', 'second'] : ['first'];
+    const ids = pair ? ['first', 'second'] : ['first'];
     assert.equal(await page.evaluate(() =>
       (window as Window & { flushCanvasSaves?: () => Promise<boolean> }).flushCanvasSaves?.()), true);
     const selected = await page.$$eval('.react-flow__node.selected', nodes =>
@@ -418,6 +424,26 @@ test('hidden overlays allow deletion without checkVisibility', async t => {
   await page.focus(first);
   await page.keyboard.press('Delete');
   await page.waitForSelector(first, { hidden: true });
+});
+
+test('group toolbar follows pan, member clicks select one card and only blank double-clicks open the picker', async t => {
+  const fixture = await openCanvas(t, 'group');
+  if (!fixture) return;
+  const { page, first } = fixture;
+  await page.locator('.otv-group-title').click();
+  await page.waitForSelector('.otv-group-bar');
+  const left = await page.$eval('.otv-group-bar', el => el.getBoundingClientRect().left);
+  await page.mouse.wheel({ deltaX: 32 });
+  await page.waitForFunction(x => document.querySelector('.otv-group-bar')!.getBoundingClientRect().left < x - 1, {}, left);
+  const doubleClick = (selector: string) => page.$eval(selector, el =>
+    el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, button: 0, clientX: 100, clientY: 200 })));
+  await doubleClick('.otv-group');
+  assert.equal(await page.$('.otv-spawn-picker'), null);
+  await page.locator(first + ' .otv-node-eyebrow-title').click();
+  await page.waitForSelector('.otv-group-bar', { hidden: true });
+  assert.deepEqual(await page.$$eval('.react-flow__node.selected', els => els.map(el => el.getAttribute('data-id'))), ['first']);
+  await doubleClick('.react-flow__pane');
+  await page.waitForSelector('.otv-spawn-picker');
 });
 
 test('partial single-node marquee omits selection overlay, node scrollables consume wheel, and pan mode unmounts handle zones', async t => {

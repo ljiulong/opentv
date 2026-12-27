@@ -1,3 +1,12 @@
+import type { useCanvasGroups } from './useCanvasGroups';
+import Grid from 'open-design-ui/icons/grid-fill';
+import Horizontal from 'open-design-ui/icons/layout-column-line';
+import Vertical from 'open-design-ui/icons/layout-row-line';
+import Down from 'open-design-ui/icons/arrow-down-s-line';
+import { groupColors } from './groupPalette';
+import { PortalContainer } from '@/productRoot';
+import { Dropdown, DropdownContent, DropdownItem, DropdownTrigger } from 'open-design-ui/dropdown';
+import { useI18n } from '@/store/useI18n';
 import React from 'react';
 import RiCarouselView from 'open-design-ui/icons/carousel-view';
 import RiAlignItemLeftLine from 'open-design-ui/icons/align-item-left-line';
@@ -14,6 +23,8 @@ import type { AlignMode } from '@shared/canvas-graph';
 
 export interface MultiSelectBarProps {
   selectedCount: number;
+  grouping?: ReturnType<typeof useCanvasGroups>;
+  style?: React.CSSProperties;
   isZh: boolean;
   runDisabledReason?: string;
   onAlign: (mode: AlignMode) => void;
@@ -25,6 +36,7 @@ export interface MultiSelectBarProps {
 
 export const MultiSelectBar: React.FC<MultiSelectBarProps> = ({
   selectedCount,
+  grouping, style,
   isZh,
   runDisabledReason,
   onAlign,
@@ -33,14 +45,64 @@ export const MultiSelectBar: React.FC<MultiSelectBarProps> = ({
   onDeleteSelected,
   onClearSelection,
 }) => {
+  const { canvasGroup } = useI18n();
+  const portal = React.use(PortalContainer);
+  const group = grouping?.selected;
+  if (group && grouping) {
+    const preset = group.color.toLowerCase();
+    const choices = [['grid', Grid], ['horizontal', Horizontal], ['vertical', Vertical]] as const;
+    return (
+      <div className="otv-multiselect-bar otv-group-bar nowheel" style={style} role="toolbar" aria-label={canvasGroup.actions}>
+        <Dropdown>
+          <DropdownTrigger render={<IconButton size="sm" variant="ghost" aria-label={canvasGroup.color} title={canvasGroup.color}
+            icon={<span className="otv-group-swatch" style={{ background: group.color }} />} />} />
+          <DropdownContent container={portal} placement="bottom-start" positionerClassName="otv-od-positioner" className="otv-group-palette">
+            {groupColors.map(color => (
+              <DropdownItem key={color} aria-label={color} onClick={() => grouping.color(color)}>
+                <span className="otv-group-swatch" style={{ background: color }} data-active={preset === color} />
+              </DropdownItem>
+            ))}
+          </DropdownContent>
+        </Dropdown>
+        <Dropdown>
+          <DropdownTrigger render={<Button size="sm" variant="plain" aria-label={canvasGroup.grid} title={canvasGroup.grid}>
+            <span className="otv-grid-glyph" aria-hidden="true" /><Down size={13} />
+          </Button>} />
+          <DropdownContent container={portal} placement="bottom-start" positionerClassName="otv-od-positioner">
+            {choices.map(([mode, Icon]) => (
+              <DropdownItem key={mode} onClick={() => grouping.arrange(mode)}><Icon size={16} />{canvasGroup[mode]}</DropdownItem>
+            ))}
+          </DropdownContent>
+        </Dropdown>
+        <Divider orientation="vertical" hairline="subtle" className="h-4" />
+        <Button size="sm" variant="plain" icon={<RiPlayLine size={16} />} disabled={Boolean(runDisabledReason)}
+          title={runDisabledReason ?? canvasGroup.run} onClick={onRunSelected}>{canvasGroup.run}</Button>
+        <Button size="sm" variant="plain" icon={<span className="otv-frame-glyph otv-ungroup-glyph" aria-hidden="true" />} onClick={grouping.ungroup}>{canvasGroup.remove}</Button>
+      </div>
+    );
+  }
   if (selectedCount <= 1) return null;
+  if (grouping?.multiBounds) {
+    return (
+      <div className="otv-multiselect-bar otv-group-bar nowheel" style={style} role="toolbar" aria-label={canvasGroup.actions}>
+        <Button size="sm" variant="plain" icon={<RiPlayLine size={16} />} disabled={Boolean(runDisabledReason)}
+          title={runDisabledReason ?? canvasGroup.runSelected} onClick={onRunSelected}>{canvasGroup.runSelected}</Button>
+        <Button size="sm" variant="plain" icon={<DuplicateIcon size={16} />} onClick={onDuplicateSelected}>
+          {canvasGroup.duplicate}
+        </Button>
+        <Divider orientation="vertical" hairline="subtle" className="h-4" />
+        <Button size="sm" variant="plain" icon={<span className="otv-frame-glyph" aria-hidden="true" />} onClick={grouping.create}>{canvasGroup.create}</Button>
+      </div>
+    );
+  }
 
   return (
     <div
-      className="otv-multiselect-bar nowheel"
+      className="otv-multiselect-bar nowheel" style={style}
       role="toolbar"
       aria-label={isZh ? '多选节点操作栏' : 'Multi-select node actions'}
     >
+      {grouping?.create && <Button size="sm" variant="plain" onClick={grouping.create}>{canvasGroup.create}</Button>}
       <span className="otv-multiselect-badge">
         {isZh ? `已选 ${selectedCount} 个节点` : `${selectedCount} selected`}
       </span>

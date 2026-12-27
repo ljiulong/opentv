@@ -3,7 +3,8 @@ import type { CanvasDocument } from '@shared/types';
 import { api } from '../api/client';
 import type { AppState } from './useAppStore';
 import { captureDraft, draftMatches, draftScope, draftWriter, recoverDraft, type DraftKey } from './canvasDrafts';
-import { canvasBase, originals, rememberCanvasBase } from './canvasBase';
+import { canvasBase, canvasUpdate, originals, rememberCanvasBase } from './canvasBase';
+import type { UnconfirmedWrite } from './writeCanvas';
 
 declare const __OPENTV_MOUNTED__: boolean;
 const mounted = typeof __OPENTV_MOUNTED__ !== 'undefined' && __OPENTV_MOUNTED__;
@@ -37,13 +38,12 @@ export function matchesSavedCanvas(
 export function canvasPersistence({
   get, set, signal, canvasSaves, clientSaveId, deletingCanvases, acknowledged, hosted, canvasKey,
 }: Context): Pick<AppState, 'saveCanvas' | 'saveActiveCanvas' | 'restoreCanvasDraft'> {
-  const { hasUnsavedChanges } = canvasSaves;
   const queued = new Map<string, CanvasDocument>();
   const slots = new WeakMap<CanvasDocument, DraftKey>();
   // A PUT may already be on disk even if its response never arrives. Until
   // the ACK, a subsequent edit cannot safely be diffed against the old base.
   // Omit it so a revision change requires the explicit replacement prompt.
-  const unacknowledged = new Map<string, CanvasDocument[]>();
+  const unacknowledged = new Map<string, UnconfirmedWrite[]>();
   let warned = false;
   function warnDraft() {
     if (warned || signal.aborted) return;
@@ -79,28 +79,30 @@ export function canvasPersistence({
     originals.set(saved, saved);
     // A rebase can replace the queued snapshot without replacing its write closure.
     acknowledged.set(sent, saved);
-    set(state => ({ canvases: { ...state.canvases, [key]: saved } }));
+    set(state => canvasUpdate(state, key, saved));
     return true;
   }
 
   return {
-    restoreCanvasDraft: (draftKey, draft, expected) => {
+    restoreCanvasDraft: (draftKey, draft, expected, confirmGroupConflict) => {
       if (mounted) return false;
       const state = get();
       const key = canvasKey(expected.projectId, expected.id);
       const scope = draftScope(state.accountStatus);
       const root = state.getActiveProject()?.rootDir;
-      if (signal.aborted || hosted || state.getActiveCanvas() !== expected || hasUnsavedChanges(key) ||
+      if (signal.aborted || hosted || state.getActiveCanvas() !== expected || canvasSaves.hasUnsavedChanges(key) ||
           deletingCanvases.has(key) || !draftMatches(draftKey, scope, root, expected) ||
           !draftMatches(draftKey, scope, root, draft.canvas)) return false;
-      const { canvas, past, future } = recoverDraft(draft, expected);
+      const recovered = recoverDraft(draft, expected);
+      if ('groupConflict' in recovered && recovered.groupConflict && !confirmGroupConflict?.()) return false;
+      const { canvas, past, future } = recovered;
       rememberCanvasBase(expected, canvas);
       set({
         canvases: { ...state.canvases, [key]: canvas },
         historyPast: { ...state.historyPast, [key]: past },
         historyFuture: { ...state.historyFuture, [key]: future },
         canUndo: past.length > 0, canRedo: future.length > 0,
-        selectedNodeIds: [], selectedNodeId: null, selectedEdgeIds: [],
+        groupSelection: false, selectedNodeIds: [], selectedNodeId: null, selectedEdgeIds: [],
       });
       void get().saveActiveCanvas();
       return true;
@@ -121,11 +123,11 @@ export function canvasPersistence({
         await canvasSaves.flush(key, { resetFailures: true });
         return;
       }
-      const { accountStatus, bootstrapped, startupDraftScope } = get();
-      const scope = !mounted && !hosted && (accountStatus || bootstrapped ? draftScope(accountStatus) : startupDraftScope);
-      const root = scope && get().projects.find(project => project.id === activeProjectId)?.rootDir;
       let retireDraft: ReturnType<typeof persist>;
       if (!mounted && !hosted) {
+        const { accountStatus, bootstrapped, startupDraftScope, projects } = get();
+        const scope = accountStatus || bootstrapped ? draftScope(accountStatus) : startupDraftScope;
+        const root = scope && projects.find(project => project.id === activeProjectId)?.rootDir;
         try {
           if (scope && root && doc.projectId === activeProjectId && doc.id === activeCanvasId) {
             retireDraft = persist(doc, [scope, root, activeProjectId, activeCanvasId, draftWriter()]);
@@ -150,13 +152,15 @@ export function canvasPersistence({
           // A fresh copy of an already committed snapshot needs no retry.
           const snapshot = JSON.stringify(sent);
           if (JSON.stringify(base) === snapshot && JSON.stringify(current) === snapshot &&
-              !unacknowledged.get(key)?.some(edit => edit !== sent)) return;
+              !unacknowledged.get(key)?.some(edit => edit.canvas !== sent)) return;
           if (!base || canvasBase(current) !== base) throw new Error();
         }
         const attempts = unacknowledged.get(key) ?? [];
         unacknowledged.set(key, attempts);
         let response;
-        if (attempts.length < 5) {
+        // A lost group write may have been reverted to its starting revision.
+        // Read before retrying it, even when a PUT would not return 409.
+        if (attempts.length < 5 && !attempts.some(edit => edit.groupsChanged)) {
           try {
             const saved = await api.saveCanvas(activeProjectId, sent, clientSaveId);
             if (acknowledge(key, sent, saved)) return;
@@ -167,7 +171,7 @@ export function canvasPersistence({
         }
         const { finishCanvasWrite } = await import('./writeCanvas');
         await finishCanvasWrite({
-          activeProjectId, get, set, key, clientSaveId, unacknowledged, rebase, originals, queued, acknowledge,
+          activeProjectId, get, set, key, clientSaveId, unacknowledged, rebase, originals, queued, acknowledge, canvasUpdate,
         }, sent, response);
       }, retireDraft, () => {
         queued.delete(key);

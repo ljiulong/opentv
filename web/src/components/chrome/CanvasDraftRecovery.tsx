@@ -1,5 +1,5 @@
 import { Dialog } from '@base-ui/react/dialog';
-import '../common/confirm-dialog.css';
+import { ConfirmDialogStyles } from '../common/ConfirmDialogStyles';
 import { Button } from 'open-design-ui/button';
 import { use, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
@@ -81,8 +81,14 @@ export function CanvasDraftRecovery() {
         return;
       }
       if (discard) await discardOrphan(key);
-      else if (current && !await claimDraft(key, latest => restore(key, latest, current))) {
-        pushToast(copy.blocked, 'error');
+      else if (current) {
+        let cancelled = false;
+        const claimed = await claimDraft(key, latest => restore(key, latest, current, () => {
+          cancelled = !window.confirm(copy.restoreGroupConflict);
+          return !cancelled;
+        }));
+        if (cancelled) return;
+        if (!claimed) pushToast(copy.blocked, 'error');
       }
       dismiss();
     } catch {
@@ -96,6 +102,7 @@ export function CanvasDraftRecovery() {
   return (
     <Dialog.Root open onOpenChange={open => { if (!open && !pending.current) dismiss(); }}>
       <Dialog.Portal container={use(PortalContainer)}>
+        <ConfirmDialogStyles />
         <Dialog.Backdrop className="otv-modal-backdrop otv-confirm-backdrop" />
         <Dialog.Viewport className="otv-confirm-viewport">
           <Dialog.Popup className="otv-modal otv-modal-sm otv-confirm-dialog" onKeyDown={e => e.stopPropagation()}>

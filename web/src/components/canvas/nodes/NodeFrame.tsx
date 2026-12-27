@@ -105,7 +105,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
   const isMultiSelect = useAppStore((s) => s.selectedNodeIds.length > 1);
   const active = useAppStore((s) => s.selectedNodeIds.length === 1 && s.selectedNodeId === id);
   const runNode = useAppStore((s) => s.runNode);
-  const { activeConnect, pendingConnect, directorBranches, onPortQuickAdd } = useCanvasInteraction();
+  const { groupSelected, activeConnect, pendingConnect, directorBranches, onPortQuickAdd } = useCanvasInteraction();
   const updateNodeInternals = useUpdateNodeInternals();
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
   const leftHandleRef = useRef<HTMLDivElement | null>(null);
@@ -369,7 +369,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
         'otv-node',
         mediaFrameless && 'otv-node-frameless',
         wide && 'wide',
-        selected && 'selected',
+        selected && !groupSelected && 'selected',
         isActive && 'running',
         isQueued && 'queued',
         isError && 'error',
@@ -423,7 +423,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
         </div>
       </div>
 
-      {!activeConnect && !isMultiSelect && (hovered || active) && (
+      {!activeConnect && !groupSelected && !isMultiSelect && (hovered || active) && (
         <NodeActions
           id={id}
           hovered={hovered}

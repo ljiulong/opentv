@@ -14,6 +14,14 @@ import { zhStageActors, zhStageRecording } from './stage3d.ts';
 import { openskydiveZh, voiceCompanionZh, voiceLauncherZh } from './openskydive.ts';
 import { BRAND } from '../../../shared/brand.ts';
 export const zh = {
+  canvasGroup: {
+    selection: (count: number) => `已选 ${count} 个节点`, duplicate: '创建副本', runSelected: '批量运行',
+    search: '搜索分组、节点、提示词或模型…',
+    grid: '宫格排列', horizontal: '水平排列', vertical: '垂直排列',
+    preview: '切换宫格预览', actions: '分组操作',
+    create: '打组', title: '分组', remove: '解组', color: '颜色', rename: '重命名分组', run: '整组执行',
+    toggle: '分组展开与收起', expand: '展开全部分组', collapse: '收起全部分组', locate: '定位到分组',
+  },
   videoUpscale: {
     checkOutput: '高清放大后的视频已保存。尺寸或时长与预期不符，请检查成片。',
     url: '源视频 HTTPS 链接', source: '源视频 1 段（含原声）',

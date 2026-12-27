@@ -320,6 +320,32 @@ test('TurnGuard preserves dragged layout on same-node MCP updates, serializes co
   assert.equal(driftGuard.revisionConflict, false);
 });
 
+test('TurnGuard treats group padding as layout and locks when membership changes', async t => {
+  const { ids, store } = await setupTwoShotCanvas(t);
+  const group = { id: 'group-1', name: 'Shots', color: '#3b82f6', nodeIds: ['shot-1'] };
+  const initial = await store.updateCanvas(...ids, { groups: [group] });
+  const guard = new TurnGuard({
+    projectId: ids[0], canvasId: ids[1], revision: initial.revision!,
+    structuralRevision: computeStructuralCanvasRevision(initial),
+    nonTransientRevision: computeStructuralCanvasRevision(initial, { ignoreLayout: false }),
+    mode: 'auto', selectedNodeIds: [], initialNodeIds: ['shot-1', 'shot-2'], requiredProviderIds: {},
+  }, 'update shot');
+  const edit = (prompt: string) => guard.invoke(store, 'update_node', { nodeId: 'shot-1' }, async () => {
+    const { canvas } = await store.updateNode(...ids, 'shot-1', { data: { prompt } }, { expectedRevision: guard.binding.revision });
+    return { canvas, canvasRevision: canvas.revision };
+  });
+  const padding = { left: 80, top: 40, right: 40, bottom: 40 };
+  await store.updateCanvas(...ids, { groups: [{ ...group, padding }] });
+  await edit('after resize');
+  assert.deepEqual((await store.getCanvas(...ids)).groups?.[0].padding, padding);
+
+  await store.updateCanvas(...ids, { groups: [{ ...group, padding, nodeIds: ['shot-1', 'shot-2'] }] });
+  await assert.rejects(edit('after regroup'), CanvasRevisionConflictError);
+  const saved = await store.getCanvas(...ids);
+  assert.deepEqual(saved.groups?.[0].nodeIds, ['shot-1', 'shot-2']);
+  assert.equal(saved.nodes.find(n => n.id === 'shot-1')?.data.prompt, 'after resize');
+});
+
 test('extract_entities preserves result on mid-flight node drag and locks on structural conflict with exactly one provider call', async t => {
   const { ids, store } = await setupTwoShotCanvas(t);
   await store.updateNode(...ids, 'shot-1', { position: { x: 120, y: 80 }, data: { prompt: 'Detective Lin investigates the rainy alley.' } });

@@ -1,4 +1,5 @@
 import { NodeValidationError } from '../../shared/node-validation.ts';
+import { frameImageLimitError } from '../../shared/video-frames.ts';
 import type { ProviderService, ResolveModelContext, VideoGenerationRequest } from './store.ts';
 import { syncDestination } from '../../shared/sync-lipsync.ts';
 import { modelMatchesMediaMode } from '../../shared/model-capabilities.ts';
@@ -111,6 +112,12 @@ export function assertLipsyncAudioSupport(model: ModelDescriptor, provider: Prov
   if (!modelMatchesMediaMode(model, 'video', 'lipsync')) {
     throw new ModelUnavailableError(model.id, 'Choose a model that supports lip-sync.');
   }
+}
+
+export function assertFrameInputs(model: ModelDescriptor, provider: ProviderConfig, frames: ResolveModelContext['videoInputs']) {
+  if (provider.kind !== 'opendesign-account' || !frames?.image) return;
+  const message = frameImageLimitError(model, frames.image, frames.lastImage, frames.referenceImages);
+  if (message) throw new NodeValidationError(message, 'video_frame_reference_conflict');
 }
 
 // Count the payload before reading any files or marking a job as dispatched.

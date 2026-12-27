@@ -22,7 +22,7 @@ function canonicalizeValue(value: unknown): unknown {
 }
 
 export function computeCanvasRevision(
-  canvas: Pick<CanvasDocument, 'id' | 'projectId' | 'name' | 'nodes' | 'edges' | 'consistencyLock'>,
+  canvas: Pick<CanvasDocument, 'id' | 'projectId' | 'name' | 'nodes' | 'edges' | 'groups' | 'consistencyLock'>,
 ): string {
   const payload = canonicalizeValue({
     id: canvas.id,
@@ -30,13 +30,14 @@ export function computeCanvasRevision(
     name: canvas.name,
     nodes: canvas.nodes,
     edges: canvas.edges,
+    ...(canvas.groups?.length && { groups: canvas.groups }),
     consistencyLock: canvas.consistencyLock ?? null,
   });
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
 export function computeStructuralCanvasRevision(
-  canvas: Pick<CanvasDocument, 'id' | 'projectId' | 'name' | 'nodes' | 'edges' | 'consistencyLock'>,
+  canvas: Pick<CanvasDocument, 'id' | 'projectId' | 'name' | 'nodes' | 'edges' | 'groups' | 'consistencyLock'>,
   options?: { ignoreLayout?: boolean },
 ): string {
   const ignoreLayout = options?.ignoreLayout !== false;
@@ -46,6 +47,8 @@ export function computeStructuralCanvasRevision(
     name: canvas.name,
     consistencyLock: canvas.consistencyLock,
     edges: canvas.edges,
+    // Padding is layout. Canonicalization drops undefined values.
+    groups: ignoreLayout ? canvas.groups?.map(group => ({ ...group, padding: undefined })) : canvas.groups,
     nodes: canvas.nodes.map((node) => {
       const cleanedData: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(node.data ?? {})) {

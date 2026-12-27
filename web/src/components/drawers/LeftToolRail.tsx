@@ -26,6 +26,8 @@ export { NodeListDrawer, MaterialSquareDrawer, AssetLibraryDrawer, AddNodeDrawer
 
 export const LeftToolRail: React.FC = () => {
   const locale = useAppStore((s) => s.locale);
+  const [grids, setGrids] = React.useState<Set<string>>(() => new Set());
+  const [folded, setFolded] = React.useState<Set<string>>(() => new Set());
   const activeDrawer = useAppStore((s) => s.activeDrawer);
   const toggleDrawer = useAppStore((s) => s.toggleDrawer);
   const openModal = useAppStore((s) => s.openModal);
@@ -161,7 +163,7 @@ export const LeftToolRail: React.FC = () => {
         </div>
       </nav>
 
-      {activeDrawer === 'nodes' && <NodeListDrawer />}
+      {activeDrawer === 'nodes' && <NodeListDrawer folded={folded} setFolded={setFolded} grids={grids} setGrids={setGrids} />}
       {activeDrawer === 'materials' && <MaterialSquareDrawer />}
       {activeDrawer === 'assets' && <AssetLibraryDrawer />}
       {activeDrawer === 'add' && <AddNodeDrawer />}

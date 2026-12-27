@@ -1,3 +1,4 @@
+import type { TemplateInput } from '../../shared/canvas-groups.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { loadGraphModels, type BlockedNode } from './account-models.ts';
 import type { ProviderService } from '../providers/store.ts';
@@ -9,9 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { isWorkflowSource } from '../../shared/node-validation.ts';
 import { isInteractiveWorkflowTemplate } from '../../shared/interactive-cms.ts';
+import { cloneConnections } from './clone-connections.ts';
+import { normalizeGroups } from '../../shared/canvas-groups.ts';
 import { ensureNonOverlappingLayout } from '../../shared/canvas-graph.ts';
 import type {
-  AspectRatio,
   CanvasDocument,
   CanvasEdge,
   CanvasNode,
@@ -468,7 +470,7 @@ async function cloneAndRemapTemplateGraph(template: WorkflowTemplate, director: 
     const directorNode = buildRemixDirectorNode(template, director);
     const routing = providers ? await loadGraphModels(providers, [{ ...directorNode.data, type: directorNode.type }]) : undefined;
     routing?.bind(directorNode.type, directorNode.data, true, true);
-    return { nodes: [directorNode], edges: [] as CanvasEdge[], ...routing?.report([directorNode]) };
+    return { nodes: [directorNode], edges: [] as CanvasEdge[], groups: undefined, ...routing?.report([directorNode]) };
   }
   const routing = template.builtin && providers
     ? await loadGraphModels(
@@ -496,18 +498,9 @@ async function cloneAndRemapTemplateGraph(template: WorkflowTemplate, director: 
     };
   });
 
-  const edges: CanvasEdge[] = template.edges
-    .filter((e) => idMap.has(e.source) && idMap.has(e.target))
-    .map((edge) => ({
-      ...structuredClone(edge),
-      id: `edge-${randomUUID().slice(0, 8)}`,
-      source: idMap.get(edge.source)!,
-      target: idMap.get(edge.target)!,
-      animated: false,
-    }));
-
-  const { nodes: laidOutNodes } = ensureNonOverlappingLayout(nodes, edges);
-  return { nodes: laidOutNodes, edges, ...routing?.report(laidOutNodes, { nodes: laidOutNodes, edges }, { aspectRatio }) };
+  const { edges, groups } = cloneConnections(template, idMap);
+  const laidOutNodes = groups.length ? nodes : ensureNonOverlappingLayout(nodes, edges).nodes;
+  return { nodes: laidOutNodes, edges, groups, ...routing?.report(laidOutNodes, { nodes: laidOutNodes, edges }, { aspectRatio }) };
 }
 
 export interface ListTemplatesOptions {
@@ -649,16 +642,7 @@ export class TemplateStore {
     return this.prismCatalog.getStatus();
   }
 
-  async saveTemplate(input: {
-    id?: string;
-    name: string;
-    description?: string;
-    category?: WorkflowTemplate['category'];
-    aspectRatio?: AspectRatio;
-    tags?: string[];
-    nodes: CanvasNode[];
-    edges: CanvasEdge[];
-  }): Promise<WorkflowTemplate> {
+  async saveTemplate(input: TemplateInput): Promise<WorkflowTemplate> {
     if (!input.name?.trim()) {
       throw new Error('Template name is required');
     }
@@ -687,6 +671,7 @@ export class TemplateStore {
       builtin: false,
       nodes: sanitizedNodes,
       edges: structuredClone(input.edges ?? []),
+      ...(input.groups && { groups: normalizeGroups(input.groups, sanitizedNodes) }),
       createdAt: new Date().toISOString(),
     };
 
@@ -749,7 +734,7 @@ export class TemplateStore {
       return { project: await projectStore.updateProject(project.id, { sourceTemplateId: template.id }), canvas, template };
     }
 
-    const { nodes, edges, ...report } = await cloneAndRemapTemplateGraph(template, names.director, opts.providers);
+    const { nodes, edges, groups, ...report } = await cloneAndRemapTemplateGraph(template, names.director, opts.providers);
     opts.signal?.throwIfAborted();
     opts.onPersist?.();
     const kind: ProjectMetadata['kind'] =
@@ -769,6 +754,7 @@ export class TemplateStore {
       locale: names.locale,
       initialNodes: nodes,
       initialEdges: edges,
+      initialGroups: groups,
     });
     return {
       project: await projectStore.updateProject(project.id, { sourceTemplateId: template.id }),
@@ -804,13 +790,13 @@ export class TemplateStore {
       }
       return { canvas, template };
     }
-    const { nodes, edges, ...report } = await cloneAndRemapTemplateGraph(template, names.director, opts.providers, (await projectStore.getProject(projectId)).aspectRatio);
+    const { nodes, edges, groups, ...report } = await cloneAndRemapTemplateGraph(template, names.director, opts.providers, (await projectStore.getProject(projectId)).aspectRatio);
     opts.signal?.throwIfAborted();
     opts.onPersist?.();
     const canvas = await projectStore.createCanvas(projectId, {
       name: opts.name?.trim() || template.name,
       nodes,
-      edges,
+      edges, groups,
       agentSource: opts.agentSource,
     });
     return { canvas, template, ...report };

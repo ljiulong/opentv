@@ -1,13 +1,13 @@
 import { generationStep } from '../generation-tracking.ts';
-import { hasReferenceMedia, referenceProtocol } from '../../shared/video-references.ts';
+import { hasReferenceMedia, referenceImageIssue, referenceProtocol, singleReferenceProvider } from '../../shared/video-references.ts';
 import { NodeValidationError, validationMessage } from '../../shared/node-validation.ts';
 import { detectLocalVideoEngine } from '../../shared/local-video-engine.ts';
 import { localH3Model } from './local-video-models.ts';
-import type { ModelDescriptor, ProviderConfig } from '../../shared/types.ts';
+import type { CanvasNodeData, ModelDescriptor, ProviderConfig } from '../../shared/types.ts';
 import { validateProviderMediaInput } from '../media/validate-media.ts';
 import type { VideoEditInputs } from '../workflows/execution-provider.ts';
 import type { explicitFrameIssue } from '../../shared/video-frames.ts';
-import type { BeforeVideoDispatch, VideoQueueStateEvent } from './opendesign.ts';
+import { videoImageLimitError, type BeforeVideoDispatch, type VideoQueueStateEvent } from './opendesign.ts';
 import type { VideoReceipt } from './media-recovery.ts';
 
 export interface VideoGenerationRequest {
@@ -57,7 +57,7 @@ export interface VideoGenerationRequest {
 export function assertVideoReferenceCount(provider: ProviderConfig, mode: string | undefined, count: number) {
   if (mode !== 'reference-to-video' || count <= 1) return;
   const engine = provider.kind === 'local-video' ? detectLocalVideoEngine(provider) : undefined;
-  if (provider.kind === 'fal' || provider.kind === 'wavespeed' || engine === 'sglang') {
+  if (singleReferenceProvider(provider.kind) || engine === 'sglang') {
     throw new NodeValidationError(validationMessage('video_ref_single_image', 'en-US'), 'video_ref_single_image');
   }
 }
@@ -69,7 +69,14 @@ export function shouldCheckVideoReferences(providers: ProviderConfig[], model: s
     providers.some(provider => provider.id === providerId && provider.kind === 'local-video' && provider.enabled);
 }
 
-export async function preflightVideoReferenceCount(provider: ProviderConfig, count: number) {
+export async function preflightVideoReferenceCount(model: ModelDescriptor, provider: ProviderConfig, data: CanvasNodeData, count: number) {
+  if (provider.kind === 'opendesign-account') {
+    const issue = referenceImageIssue(data, model, count);
+    if (issue) {
+      const message = videoImageLimitError(model.id, count, model) ?? validationMessage(issue, 'en-US');
+      throw new NodeValidationError(message, issue);
+    }
+  }
   const engine = provider.kind === 'local-video' ? detectLocalVideoEngine(provider) : undefined;
   if (engine === 'comfyui' || engine === 'freevideo') {
     // Dispatch checks the graph it actually uses in case the file changes after preflight.

@@ -9,7 +9,7 @@ import type { ReferenceReview } from '../../shared/video-references.ts';
 import { workflowLevels, referencePlan, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
 import { usesRunway } from '../../shared/runway.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
-import { imageOrigin, resolveEditInputs, type ImageEditInputs } from './image-inputs.ts';
+import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs } from './image-inputs.ts';
 import { toAssetRef } from '../projects/asset-paths.ts';
 import { GenerationTrace, generationStep } from '../generation-tracking.ts';
 import { markAssetAccessFailure } from '../media/asset-access.ts';
@@ -1116,7 +1116,7 @@ export class WorkflowExecutor {
         if (entity.refNodeId) {
           const refNode = canvasNodesById.get(entity.refNodeId);
           if (refNode?.type === 'image' && plannedUpstreamNodeIds?.has(refNode.id)) {
-            refImagePaths.push(`__planned_image__:${refNode.id}`);
+            refImagePaths.push(...plannedInputPaths(canvas, node, refNode));
             continue;
           }
           for (const out of refNode?.data.outputAssets ?? []) {
@@ -1237,10 +1237,10 @@ export class WorkflowExecutor {
               !imageAssets.some(ref => ref.kind === 'image')) missingImageInput = true;
         }
         if (willRunUpstream) {
-          plannedImageEntries.push({
-            path: `__planned_image__:${up.id}`,
+          for (const path of plannedInputPaths(canvas, node, up)) plannedImageEntries.push({
+            path,
             ref: {
-              id: `__planned_image__:${up.id}`,
+              id: path,
               relativePath: '',
               kind: 'image',
               name: up.data.label || up.id,

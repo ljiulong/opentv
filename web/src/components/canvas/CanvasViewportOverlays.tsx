@@ -5,8 +5,10 @@ import type { CanvasNode } from '@shared/types';
 import type { CanvasScrollbarMode } from '@/utils/canvasInput';
 import { CanvasBottomBar } from './CanvasBottomBar';
 import { CanvasScrollbars } from './CanvasScrollbars';
+import { MultiSelectBar, type MultiSelectBarProps } from './MultiSelectBar';
 import { NodeParamDock } from './NodeParamDock';
 import { computeDockAnchor } from './dockAnchor';
+import { groupToolbarPosition } from './groupFocusViewport';
 
 // Isolates per-frame viewport subscriptions so panning and zooming never re-render CanvasInner.
 
@@ -14,6 +16,19 @@ interface StageSize {
   w: number;
   h: number;
   barTop: number;
+}
+
+export function CanvasSelectionBar({
+  stageWidth, stageHeight, ...props
+}: MultiSelectBarProps & { stageWidth: number; stageHeight: number }) {
+  const { grouping } = props;
+  const frame = grouping?.multiBounds ?? grouping?.frames.find(f => f.group === grouping.selected);
+  // The regular multi-select bar stays fixed while the canvas moves.
+  const transform = useStore(s => frame ? s.transform : null);
+  if (!transform) return <MultiSelectBar {...props} />;
+  const [x, y, zoom] = transform;
+  const style = groupToolbarPosition(frame, { x, y, zoom }, stageWidth, stageHeight, !!grouping?.multiBounds);
+  return style === null ? null : <MultiSelectBar {...props} style={style} />;
 }
 
 interface SelectedNodeDockOverlayProps {

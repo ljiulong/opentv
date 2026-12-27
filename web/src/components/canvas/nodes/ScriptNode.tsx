@@ -17,7 +17,6 @@ import { useI18n } from '@/store/useI18n';
 import { ScriptShotDialog } from './ScriptShotDialog';
 import { hasShotConflict, scriptShotPatch, shotDialogue, shotScene } from './scriptShotEdit';
 import { NodeFrame } from './NodeFrame';
-import './ScriptNode.css';
 
 const STARTER_SCRIPT_ZH =
   '雨夜霓虹街头，侦探林夜撑伞回头看向暗巷深处，女黑客苏晚手握全息终端低声警告：“只有三分钟，数据马上销毁。”';
