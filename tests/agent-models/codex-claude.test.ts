@@ -1,15 +1,35 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { ADAPTERS } from '../../server/agent-models/adapters/index.ts';
-import { codexAdapter as codex, missingCli } from '../../server/agent-models/adapters/codex.ts';
-import { claudeAdapter as claude } from '../../server/agent-models/adapters/claude.ts';
 import { enable, preview, restore } from '../../server/agent-models/engine/index.ts';
 import { lookup, parseConfig, patch } from '../../server/agent-models/engine/patch.ts';
 import type { AgentAdapter, AgentContext, SwitchTarget } from '../../server/agent-models/types.ts';
+
+// The real search also appends system directories to PATH. Keep version managers
+// in the fixture, but never run a developer's installed CLI in a missing-CLI test.
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier !== '../../toolchain.ts' || !context.parentURL?.endsWith('/adapters/codex.ts')) {
+      return next(specifier, context);
+    }
+    const source = `
+      import { searchDirs } from ${JSON.stringify(new URL(specifier, context.parentURL).href)};
+      import { sep } from 'node:path';
+      export function localDirs(env, platform, home) {
+        return searchDirs(env, platform, home).filter(dir => dir === home || dir.startsWith(home + sep));
+      }
+      export { localDirs as searchDirs };
+    `;
+    return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
+  },
+});
+const { ADAPTERS } = await import('../../server/agent-models/adapters/index.ts').finally(() => hook.deregister());
+const { codexAdapter: codex, missingCli } = await import('../../server/agent-models/adapters/codex.ts');
+const { claudeAdapter: claude } = await import('../../server/agent-models/adapters/claude.ts');
 
 const target: SwitchTarget = {
   model: 'test-model', models: ['test-model'], apiKey: randomUUID(), linkBaseUrl: 'https://link.invalid/',

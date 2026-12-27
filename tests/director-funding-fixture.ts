@@ -19,6 +19,7 @@ export async function fundingFixture(t: TestContext, webDistDir?: string) {
   const amr = path.join(home, '.amr');
   fixture.setEnvironment({
     HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home,
+    TEMP: home, TMP: home, TMPDIR: home,
     AMR_HOME: amr, OPENTV_HOME: path.join(home, '.opentv'), OPENTV_TELEMETRY: '0',
     OPENTV_VELA_BIN: path.join(home, 'no-vela'),
   });

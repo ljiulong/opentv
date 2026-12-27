@@ -9,6 +9,8 @@ import { type Page } from 'puppeteer-core';
 import { createServer } from '../server/index.ts';
 import { storagePrefix } from '../web/src/store/preferences.ts';
 import { AGENT_WIDTH_STORAGE_KEY } from '../web/src/utils/workspaceLayoutPrefs.ts';
+import { computeDockAnchor } from '../web/src/components/canvas/dockAnchor.ts';
+import { createWheelClassifier } from '../web/src/utils/canvasInput.ts';
 
 async function checkMinimapNavigation(page: Page, theme: string) {
   await page.click('[aria-label="收起对话面板"]');
@@ -81,6 +83,36 @@ async function checkMinimapNavigation(page: Page, theme: string) {
   assert.equal(await page.$(launcher), null);
 }
 
+// Counts function-component renders via React's DevTools hook (bailed-out fibers keep memoizedState).
+function installRenderProbe() {
+  type Fiber = { tag: number; return: Fiber | null; alternate: Fiber | null; memoizedState: object | null };
+  const seen = new WeakSet<object>();
+  const renders: Record<string, number> = {};
+  const track = (name: string, selector: string) => {
+    const element = document.querySelector(selector) as (Element & Record<string, Fiber>) | null;
+    const key = element && Object.keys(element).find(prop => prop.startsWith('__reactFiber$'));
+    let fiber = key ? element[key] : null;
+    while (fiber && fiber.tag !== 0) fiber = fiber.return;
+    for (const state of [fiber?.memoizedState, fiber?.alternate?.memoizedState]) {
+      if (state && !seen.has(state)) {
+        seen.add(state);
+        renders[name] = (renders[name] ?? 0) + 1;
+      }
+    }
+  };
+  Object.assign(window, {
+    __renderCounts: renders,
+    __REACT_DEVTOOLS_GLOBAL_HOOK__: {
+      supportsFiber: true, renderers: new Map(), inject: () => 1, checkDCE() {},
+      onScheduleFiberRoot() {}, onCommitFiberUnmount() {}, onPostCommitFiberRoot() {},
+      onCommitFiberRoot() {
+        track('canvas', '.otv-flow-wrap');
+        track('toolbar', '.otv-canvas-bottom-bar');
+      },
+    },
+  });
+}
+
 test('canvas errors, notifications and navigation leave adjacent controls clear', async (context) => {
   const executablePath = [
     process.env.CHROME_PATH, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -139,6 +171,7 @@ test('canvas errors, notifications and navigation leave adjacent controls clear'
       localStorage.setItem(prefix + 'canvasScrollbarMode', mode === 'dark' ? 'always' : 'auto');
       localStorage.setItem(widthKey, '720');
     }, theme, AGENT_WIDTH_STORAGE_KEY, storagePrefix);
+    if (theme === 'light') await page.evaluateOnNewDocument(installRenderProbe);
     await page.goto(`${url}/projects/${project.id}/canvas/${canvas.id}`, { waitUntil: 'networkidle2' });
     await page.waitForSelector('.otv-minimap', { visible: true });
     await page.waitForSelector('.otv-agent-sidebar', { visible: true });
@@ -152,9 +185,35 @@ test('canvas errors, notifications and navigation leave adjacent controls clear'
       });
     });
     if (theme === 'light') {
+      const renderCounts = () => page.evaluate(() => ({ ...(window as unknown as { __renderCounts: Record<string, number> }).__renderCounts }));
+      await page.waitForFunction(() => new Promise<boolean>(resolve => {
+        const counts = () => JSON.stringify((window as unknown as { __renderCounts: object }).__renderCounts);
+        const before = counts();
+        setTimeout(() => resolve(counts() === before), 500);
+      }), { timeout: 15_000 });
+      const readVp = () => page.$eval('.react-flow__viewport', el => {
+        const m = new DOMMatrix(getComputedStyle(el).transform);
+        return { x: m.e, y: m.f, zoom: m.a };
+      });
+      const beforeVp = await readVp();
+      const beforeRenders = await renderCounts();
       await page.mouse.move(100, 200);
       await page.mouse.wheel({ deltaX: 1 });
+      await page.waitForFunction(
+        prevX => {
+          const el = document.querySelector('.react-flow__viewport');
+          return Boolean(el && new DOMMatrix(getComputedStyle(el).transform).e !== prevX);
+        },
+        {},
+        beforeVp.x,
+      );
       await page.waitForSelector('[data-testid="canvas-scrollbar-y"].visible');
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      const afterVp = await readVp();
+      assert.notEqual(afterVp.x, beforeVp.x);
+      assert.equal(afterVp.zoom, beforeVp.zoom);
+      assert.ok(beforeRenders.canvas! > 1 && beforeRenders.toolbar! > 0, JSON.stringify(beforeRenders));
+      assert.deepEqual(await renderCounts(), beforeRenders);
     }
     const layout = await page.evaluate((rows, alwaysShow) => {
       const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
@@ -279,4 +338,45 @@ test('canvas errors, notifications and navigation leave adjacent controls clear'
     await session.close();
   }
   assert.deepEqual(failures, []);
+});
+
+test('dock anchor only refits when panning cannot make room', () => {
+  const base = {
+    type: 'image' as const, x: 140, y: 100, width: 1000, height: 180,
+    viewport: { x: 0, y: 0, zoom: 1 }, stageW: 1280, stageH: 800, barTop: 740,
+  };
+  const pick = ({ placement, panUp, fitBottom, style }: ReturnType<typeof computeDockAnchor>) =>
+    ({ placement, panUp, fitBottom, top: style?.top });
+  assert.deepEqual(computeDockAnchor({ ...base, stageW: 0 }), { style: undefined, placement: 'bottom', popoverDirection: 'up' });
+  assert.deepEqual(pick(computeDockAnchor(base)), { placement: 'bottom', panUp: 0, fitBottom: undefined, top: '294px' });
+  assert.deepEqual(pick(computeDockAnchor({ ...base, y: 200, height: 400 })),
+    { placement: 'bottom', panUp: 104, fitBottom: undefined, top: '608px' });
+  assert.deepEqual(pick(computeDockAnchor({ ...base, height: 560 })),
+    { placement: 'bottom', panUp: 56, fitBottom: 304, top: '668px' });
+  assert.deepEqual(pick(computeDockAnchor({ ...base, x: 480, width: 320, y: 500 })),
+    { placement: 'top', panUp: 0, fitBottom: undefined, top: '414px' });
+});
+
+test('wheel classifier transitions between mouse zoom and trackpad pan', () => {
+  const wheel = (over: Partial<WheelEvent>) => ({
+    deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, shiftKey: false, timeStamp: 1000, ...over,
+  });
+  for (const platform of ['darwin', 'win32'] as const) {
+    const classify = createWheelClassifier();
+    assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1000 }), 'auto', platform), 'zoom');
+    assert.deepEqual(
+      [2, 4, 6, 8].map((deltaY, i) => classify(wheel({ deltaY, timeStamp: 1316 + i * 16 }), 'auto', platform)),
+      ['pan', 'pan', 'pan', 'pan'],
+    );
+  }
+  const classify = createWheelClassifier();
+  assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1000 }), 'auto', 'darwin'), 'zoom');
+  assert.deepEqual(
+    [1050, 1100, 1150].map(timeStamp => classify(wheel({ deltaX: 1, deltaY: 0, timeStamp }), 'auto', 'darwin')),
+    ['pan', 'pan', 'pan'],
+  );
+  assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1300 }), 'auto', 'darwin'), 'zoom');
+  assert.equal(classify(wheel({ deltaY: 1.5, timeStamp: 1350 }), 'auto', 'darwin'), 'pan');
+  assert.equal(classify(wheel({ deltaY: 1.5, timeStamp: 1400 }), 'mouse', 'darwin'), 'zoom');
+  assert.equal(classify(wheel({ deltaY: 100, timeStamp: 1450 }), 'trackpad', 'darwin'), 'pan');
 });

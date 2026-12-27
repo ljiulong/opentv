@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { identifyLibrary, isLibraryPath, LibraryWriter } from '../server/projects/library-lock.ts';
+import { requireProjectsLocation } from '../server/projects/location.ts';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
@@ -10,8 +12,11 @@ import {
   getStringFlag,
   parseArgv,
   type CliExitCode,
+  type ParsedArgv,
 } from './args.ts';
+import { isStudioEndpoint } from '../server/mcp/session.ts';
 import { CliClient, formatExitError } from './client.ts';
+import { type BindingTarget, findProjectBindingFile, pinBinding, PROJECT_BINDING_FILENAME } from './context.ts';
 import { dispatchCommand, renderMainHelp } from './commands.ts';
 
 export interface RunCliOptions {
@@ -35,6 +40,7 @@ function formatHumanSummary(payload: Record<string, unknown>): string {
   const lines: string[] = [];
   if (typeof payload.studioUrl === 'string') lines.push(`Canvas: ${payload.studioUrl}`);
   if (typeof payload.projectId === 'string') lines.push(`Project: ${payload.projectId}`);
+  if (typeof payload.projectsDir === 'string') lines.push(`Library: ${payload.projectsDir}`);
   if (typeof payload.canvasId === 'string') lines.push(`Canvas ID: ${payload.canvasId}`);
   if (typeof payload.nodeId === 'string') lines.push(`Node: ${payload.nodeId}`);
   if (typeof payload.absolutePath === 'string') lines.push(`Output: ${payload.absolutePath}`);
@@ -45,6 +51,29 @@ function formatHumanSummary(payload: Record<string, unknown>): string {
     return JSON.stringify(payload, null, 2);
   }
   return lines.join('\n');
+}
+
+function offlineCommand(parsed: ParsedArgv) {
+  const [cmd, sub] = parsed.positionals;
+  return getBoolFlag(parsed, 'schema') ||
+    (['image', 'video', 'audio'].includes(cmd) && getBoolFlag(parsed, 'dry-run')) ||
+    (cmd === 'tool' && (sub === 'list' || sub === 'schema')) ||
+    (cmd === 'skills' && (!sub || sub === 'list'));
+}
+
+// Only register commands that write a local output after a tool call.
+function localWriteTarget(parsed: ParsedArgv, cwd: string) {
+  const [cmd, sub] = parsed.positionals;
+  if (['image', 'video', 'audio'].includes(cmd)) {
+    const output = getStringFlag(parsed, 'out', 'output');
+    return output ? { path: path.resolve(cwd, output) } : undefined;
+  }
+  const command = cmd + ' ' + sub;
+  const use = command === 'project use' || (getBoolFlag(parsed, 'use', false) &&
+    ['project create', 'project import', 'canvas create', 'template use'].includes(command));
+  const file = use ? path.resolve(cwd, PROJECT_BINDING_FILENAME)
+    : command === 'project unuse' ? findProjectBindingFile(cwd) : null;
+  if (file) return { path: file, binding: pinBinding(file) };
 }
 
 export async function runCli(
@@ -84,8 +113,12 @@ export async function runCli(
     const serverUrl = options.serverUrl || getStringFlag(parsed, 'server-url');
     const directory = getStringFlag(parsed, 'projects-dir');
     const projectsRoot = options.projectsRoot ?? (directory?.trim() ? path.resolve(cwd, directory) : undefined);
+    const offline = offlineCommand(parsed);
+    const output = offline ? undefined : localWriteTarget(parsed, cwd);
+    const target = output?.path;
     const client = await CliClient.connect({
-      forceLocal,
+      forceLocal: forceLocal || offline,
+      previewOnly: parsed.positionals[0] === 'open' && env.OPENTV_HOST === 'dsh',
       serverUrl,
       projectsRoot,
       configPath: options.configPath,
@@ -93,13 +126,33 @@ export async function runCli(
     });
 
     try {
-      const data = await dispatchCommand(parsed, {
-        cwd,
+      let binding: BindingTarget | undefined = output?.binding;
+      let writer: LibraryWriter | undefined;
+      if (target) {
+        const serverDir = client.mode === 'http' ? client.localProjectsDir : undefined;
+        const reported = serverDir && isLibraryPath(serverDir, target);
+        const location = requireProjectsLocation(env, { projectsRoot: reported ? serverDir : projectsRoot });
+        client.checkLocalLibrary(location.dir);
+        const localLibrary = reported || isLibraryPath(location.dir, target);
+        binding?.assertCurrent?.();
+        if (binding && !localLibrary && client.origin && !isStudioEndpoint(client.origin + '/mcp')) {
+          // A remote server cannot identify a local project library.
+          binding = { filePath: binding.filePath };
+        }
+        if (localLibrary) {
+          writer = new LibraryWriter(location, undefined, env);
+          // A listening server already opened this library. Never initialize it again.
+          if (reported) identifyLibrary(location.dir);
+        }
+      }
+      const dispatch = () => dispatchCommand(parsed, {
+        cwd, binding,
         env: projectsRoot ? { ...env, OPENTV_PROJECTS_DIR: projectsRoot, OPENTV_PROJECTS_DIR_SOURCE: 'explicit' } : env,
         client,
         stdinReader: options.stdinReader,
         writeStderr: chunk => writeAll(process.stderr, chunk),
       });
+      const data = writer ? await writer.run(dispatch) : await dispatch();
       const envelope = { ok: true, data };
       const out = quiet
         ? ''

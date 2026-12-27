@@ -131,12 +131,24 @@ export function r2TemplateBundleUrl(sha256: string, origin = OPENTV_R2_PUBLIC_OR
   return `${origin.replace(/\/+$/, '')}/${OPENTV_R2_BUNDLE_PREFIX}${sha256}.zip`;
 }
 
+export function isLoopbackHostname(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+}
+
+function isLoopbackHttpUrl(url: URL): boolean {
+  return url.protocol === 'http:' && !url.username && !url.password && isLoopbackHostname(url.hostname);
+}
+
+export function isAllowedTemplateOriginUrl(url: URL): boolean {
+  return (!url.username && !url.password && url.protocol === 'https:') || isLoopbackHttpUrl(url);
+}
+
 export function allowedTemplateMediaOrigins(extraOrigins: string[] = []): Set<string> {
   const origins = new Set([OPENTV_R2_PUBLIC_ORIGIN, OPENTV_PRISM_PUBLIC_ORIGIN]);
   for (const raw of extraOrigins) {
     try {
       const parsed = new URL(raw);
-      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'))) {
+      if (isAllowedTemplateOriginUrl(parsed)) {
         origins.add(parsed.origin);
       }
     } catch {

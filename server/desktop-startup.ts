@@ -1,3 +1,5 @@
+import { inLibrary } from './projects/library-scope.ts';
+import { LibraryError } from './projects/library-lock.ts';
 import type { AppEvent, WorkflowJob } from '../shared/types.ts';
 import { eventBus, type WorkflowOutcome } from './events.ts';
 import type { ProjectStore } from './projects/store.ts';
@@ -76,4 +78,51 @@ export function announceDesktopReady(url: string, shutdown: () => void, apiToken
 export function announceEmbeddedReady(env: NodeJS.ProcessEnv, origin: string) {
   env.OPENTV_SERVER_URL = origin;
   if (process.connected) process.send?.({ origin });
+}
+
+// The lifetime registration covers detached jobs, startup recovery and watcher
+// callbacks. Requests also check admission so maintenance can drain the server.
+export function serverLibrary(store: ProjectStore) {
+  const library = store.hosted ? undefined : store.library;
+  let registration: ReturnType<ProjectStore['library']['enter']> | undefined;
+  const guard: import('hono').MiddlewareHandler = async (c, next) => {
+    if (!/^\/(api|mcp)(\/|$)/.test(c.req.path)) return next();
+    try {
+      // Hosted stores have no desktop maintenance registration, but their
+      // nested writes must still retain the identity of the serving store.
+      if (library) await library.run(next);
+      else await inLibrary(store.library, next);
+      if (c.error instanceof LibraryError) throw c.error;
+    } catch (error) {
+      if (!(error instanceof LibraryError)) throw error;
+      c.res = c.json({ code: error.code, error: error.message }, 503, { 'Retry-After': '1' });
+    }
+  };
+  return {
+    guard,
+    open() {
+      if (!library?.location.pendingList) registration ??= library?.enter();
+    },
+    async confirm(url: string) {
+      if (!library?.location.pendingList || registration) return;
+      await confirmDesktopLibrary(url);
+      registration = library.enter();
+    },
+    close() { registration?.close(); registration = undefined; },
+  };
+}
+
+// Bind first, but start no project maintenance or writers until the parent
+// validates this listener and commits the exact pending revision.
+function confirmDesktopLibrary(url: string) {
+  return new Promise<void>((resolve, reject) => {
+    function finish(message: unknown) {
+      if (message !== 'opentv:library-confirmed') return;
+      process.off('message', finish);
+      resolve();
+    }
+    if (!process.connected || !process.send) return reject(new Error('Desktop parent unavailable'));
+    process.on('message', finish);
+    process.send({ type: 'opentv:library-ready', url }, error => { if (error) reject(error); });
+  });
 }

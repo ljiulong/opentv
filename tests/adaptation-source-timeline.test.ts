@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { resolveMediaBinaries } from '../server/media/ffmpeg.ts';
 import { extractActionEvidence } from '../server/remake/action-evidence.ts';
 import { analyzeTimeline, availableReader, chapterWindows } from '../server/remake/episode-agent.ts';
+import { referenceVideoArgs } from '../server/remake/episode-video.ts';
 import type { ProviderService } from '../server/providers/store.ts';
 
 const basic = {
@@ -87,4 +88,23 @@ test('one video director can revisit the ending, and media rejection falls back 
   }, ['visual'], true);
   assert.equal(timeout.audioFallback, 'timeout');
   assert.doesNotMatch(JSON.stringify(timeout), /private-url/);
+});
+
+test('referenceVideoArgs switches rate control flags cleanly between libx264 and libopenh264', () => {
+  const cases = [
+    { encoder: 'libx264', rate: 460, expected: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-maxrate', '460k', '-bufsize', '920k'] },
+    { encoder: 'libopenh264', rate: 40, expected: ['-c:v', 'libopenh264', '-b:v', '40k', '-maxrate', '40k', '-bufsize', '80k'] },
+    { encoder: 'libopenh264', rate: 850, expected: ['-c:v', 'libopenh264', '-b:v', '850k', '-maxrate', '850k', '-bufsize', '1700k'] },
+  ];
+  for (const c of cases) {
+    const args = referenceVideoArgs(c.encoder, c.rate);
+    assert.deepEqual(args, c.expected);
+    if (c.encoder !== 'libx264') {
+      assert.equal(args.includes('-crf'), false);
+      assert.equal(args.includes('-preset'), false);
+      const bv = Number.parseInt(args[args.indexOf('-b:v') + 1] ?? '', 10);
+      const maxrate = Number.parseInt(args[args.indexOf('-maxrate') + 1] ?? '', 10);
+      assert.ok(bv > 0 && bv <= maxrate);
+    }
+  }
 });

@@ -51,8 +51,9 @@ export async function runNode(
   const get = store.getState;
   const set = store.setState;
 
-  const { activeProjectId, activeCanvasId, canvases, locale, accountStatus, providers, models, bootstrapped } = get();
+  const { activeProjectId, activeCanvasId, canvases, locale, accountStatus, providers, models, modelsLoaded, modelsStatus, modelWarnings, bootstrapped } = get();
   if (!activeProjectId || !activeCanvasId) return;
+  const isCompleteCatalog = modelsStatus === 'ready' && modelsLoaded && !modelWarnings.some(w => !w.modality || w.modality === 'video');
   const currentCanvas = canvases[canvasKey(activeProjectId, activeCanvasId)];
   const {
     applyNodeOverrides, validateCanvasNodeInputs, needsProviderSetupForNode, setupProvider, reviewRow, reviewBeforeRun,
@@ -94,6 +95,7 @@ export async function runNode(
   // saving canvas, optimistic running state, or creating any job.
   const activeEntities = get().getActiveProject()?.entities;
   const mediaHealth = get().canvasMediaHealth[canvasKey(activeProjectId, activeCanvasId)];
+  const requestedNode = targetNode ? applyNodeOverrides(targetNode, overrides) : targetNode;
   const needsReview = Boolean(!recoveringMedia && currentCanvas && targetNode && !Object.keys(overrides ?? {}).length &&
     reviewRow(currentCanvas, targetNode, models, new Set([nodeId]), activeProject?.aspectRatio).state !== 'run');
   if (targetNode && !recoveringMedia) {
@@ -102,6 +104,7 @@ export async function runNode(
       locale,
       entities: activeEntities,
       models,
+      completeCatalog: isCompleteCatalog,
       mediaHealth,
     });
     if (validationIssue && !(needsReview && validationIssue.code === 'image_reference_model_conflict')) {
@@ -119,8 +122,6 @@ export async function runNode(
       return;
     }
   }
-
-  const requestedNode = targetNode ? applyNodeOverrides(targetNode, overrides) : targetNode;
   const promptForProvider = (revision?: string, forceSetup = false, providerId?: string) => {
     set({
       modal: {

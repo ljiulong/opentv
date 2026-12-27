@@ -78,6 +78,56 @@ function sniffEbmlVideoMimeType(bytes: Buffer): 'video/x-matroska' | 'video/webm
   return fallback.includes(Buffer.from('matroska')) ? 'video/x-matroska' : 'video/webm';
 }
 
+function parseId3v2TagEnd(bytes: Buffer, offset: number): number | undefined {
+  if (offset + 10 > bytes.byteLength) return undefined;
+  if (bytes[offset] !== 0x49 || bytes[offset + 1] !== 0x44 || bytes[offset + 2] !== 0x33) return undefined;
+  if (bytes[offset + 3] === 0xff || bytes[offset + 4] === 0xff) return undefined;
+  for (let i = 6; i < 10; i += 1) {
+    if ((bytes[offset + i] & 0x80) !== 0) return undefined;
+  }
+  const tagSize =
+    ((bytes[offset + 6] & 0x7f) << 21) |
+    ((bytes[offset + 7] & 0x7f) << 14) |
+    ((bytes[offset + 8] & 0x7f) << 7) |
+    (bytes[offset + 9] & 0x7f);
+  const footerSize = bytes[offset + 3] >= 4 && (bytes[offset + 5] & 0x10) !== 0 ? 10 : 0;
+  return offset + 10 + tagSize + footerSize;
+}
+
+function isMpegAudioFrameSync(b0: number, b1: number): boolean {
+  return b0 === 0xff && (b1 & 0xe0) === 0xe0 && (b1 & 0x06) !== 0x00 && ((b1 >> 3) & 0x03) !== 0x01;
+}
+
+function sniffId3AudioMimeType(bytes: Buffer, modality: 'image' | 'video' | 'audio'): string | undefined {
+  let offset = 0;
+  for (let tags = 0; tags < 4; tags += 1) {
+    const next = parseId3v2TagEnd(bytes, offset);
+    if (next === undefined) break;
+    offset = next;
+  }
+  if (offset === 0 || offset >= bytes.byteLength) return undefined;
+  if (offset + 12 <= bytes.byteLength && bytes.subarray(offset + 4, offset + 8).toString('ascii') === 'ftyp') {
+    return 'audio/mp4';
+  }
+  const padEnd = Math.min(bytes.byteLength, offset + 4096);
+  while (offset < padEnd && bytes[offset] === 0x00) offset += 1;
+  if (offset + 2 > bytes.byteLength) return undefined;
+  const slice = bytes.subarray(offset);
+  if (slice[0] === 0xff && (slice[1] & 0xf6) === 0xf0) return 'audio/aac';
+  if (isMpegAudioFrameSync(slice[0], slice[1])) return 'audio/mpeg';
+  if (slice.byteLength >= 4) {
+    const head4 = slice.subarray(0, 4).toString('ascii');
+    if (head4 === 'fLaC') return 'audio/flac';
+    if (head4 === 'OggS') return modality === 'video' ? 'video/ogg' : 'audio/ogg';
+    if (slice.byteLength >= 12) {
+      const riffType = slice.subarray(8, 12).toString('ascii');
+      if (head4 === 'RIFF' && riffType === 'WAVE') return 'audio/wav';
+      if (head4 === 'FORM' && (riffType === 'AIFF' || riffType === 'AIFC')) return 'audio/aiff';
+    }
+  }
+  return undefined;
+}
+
 export function sniffBufferMimeType(bytes: Buffer, modality: 'image' | 'video' | 'audio'): string | undefined {
   if (bytes.byteLength < 12) return undefined;
   const head4 = bytes.subarray(0, 4).toString('ascii');
@@ -89,9 +139,9 @@ export function sniffBufferMimeType(bytes: Buffer, modality: 'image' | 'video' |
   if (head4 === 'FORM' && (riffType === 'AIFF' || riffType === 'AIFC')) return 'audio/aiff';
   if (head4 === 'OggS') return modality === 'video' ? 'video/ogg' : 'audio/ogg';
   if (head4 === 'fLaC') return 'audio/flac';
-  if (bytes.subarray(0, 3).toString('ascii') === 'ID3') return 'audio/mpeg';
+  if (bytes.subarray(0, 3).toString('ascii') === 'ID3') return sniffId3AudioMimeType(bytes, modality);
   if (bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) return 'audio/aac';
-  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return 'audio/mpeg';
+  if (isMpegAudioFrameSync(bytes[0], bytes[1])) return 'audio/mpeg';
   if (bytes[0] === 0x46 && bytes[1] === 0x4c && bytes[2] === 0x56 && bytes[3] === 0x01) return 'video/x-flv';
   if (mid4 === 'ftyp') {
     const brand = bytes.subarray(8, 12).toString('ascii').trim();

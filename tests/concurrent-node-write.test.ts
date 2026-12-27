@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createOpenTvAgentTools, createPiExtraTools } from '../server/agents/pi-tools.ts';
 import { computeStructuralCanvasRevision, TurnGuard } from '../server/agents/turn-guard.ts';
+import { handleMcpHttp } from '../server/mcp/http.ts';
 import { callOpenTvMcpTool } from '../server/mcp/tools.ts';
 import { extractProjectEntities } from '../server/projects/entities.ts';
 import { CanvasRevisionConflictError, ProjectStore } from '../server/projects/store.ts';
@@ -403,4 +404,107 @@ test('extract_entities preserves result on mid-flight node drag and locks on str
   assert.equal(structCalls, 1);
   assert.equal(structGuard.revisionConflict, true);
   assert.equal(structGuard.writesClosed, true);
+});
+
+test('HTTP MCP locked turn stops without refresh/retry instructions while recoverable conflicts keep refresh guidance', async t => {
+  const { ids, store } = await setupTwoShotCanvas(t);
+  const initial = await store.getCanvas(...ids);
+  const guard = new TurnGuard(
+    {
+      projectId: ids[0], canvasId: ids[1], revision: initial.revision!,
+      structuralRevision: computeStructuralCanvasRevision(initial),
+      nonTransientRevision: computeStructuralCanvasRevision(initial, { ignoreLayout: false }),
+      mode: 'auto', selectedNodeIds: [], initialNodeIds: ['shot-1', 'shot-2'], requiredProviderIds: {},
+    },
+    'edit shot 1',
+  );
+  const fakeProviders = {
+    getAccountStatus: async () => ({ signedIn: false }),
+    listModels: async () => [],
+  } as unknown as Parameters<typeof handleMcpHttp>[1]['providers'];
+  const peer = { remoteAddress: '127.0.0.1', localPort: 9876 };
+  const turnKey = 'locked-http-turn';
+  const sendRpc = async (url: string, body: object, sessionId?: string) => {
+    const res = await handleMcpHttp(
+      new Request(url, {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:9876',
+          'content-type': 'application/json',
+          ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+        },
+        body: JSON.stringify(body),
+      }),
+      {
+        store,
+        providers: fakeProviders,
+        executor: {} as never,
+        peer,
+        agentRuntime: { getMcpTurn: (key) => (key === turnKey ? guard : undefined) },
+      },
+    );
+    return {
+      status: res.status,
+      sessionId: res.headers.get('mcp-session-id') ?? sessionId,
+      json: (await res.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }>; structuredContent?: Record<string, unknown> } },
+    };
+  };
+
+  const turnUrl = `http://127.0.0.1:9876/mcp?turn=${turnKey}`;
+  const initTurn = await sendRpc(turnUrl, {
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'ext-agent', version: '1' } },
+  });
+  t.after(async () => {
+    if (initTurn.sessionId) {
+      await handleMcpHttp(new Request(turnUrl, {
+        method: 'DELETE',
+        headers: { host: '127.0.0.1:9876', 'mcp-session-id': initTurn.sessionId },
+      }), { store, providers: fakeProviders, executor: {} as never, peer, agentRuntime: { getMcpTurn: () => guard } });
+    }
+  });
+
+  // User edits a prompt outside this turn, locking the turn for writes.
+  await store.updateNode(...ids, 'shot-2', { data: { prompt: 'edited outside turn' } });
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const readRes = await sendRpc(turnUrl, {
+      jsonrpc: '2.0', id: 10 + attempt * 2, method: 'tools/call',
+      params: { name: 'opentv_get_canvas', arguments: { projectId: ids[0], canvasId: ids[1] } },
+    }, initTurn.sessionId);
+    const latestRev = String(readRes.json.result?.structuredContent?.canvasRevision ?? '');
+    assert.ok(latestRev);
+
+    const writeRes = await sendRpc(turnUrl, {
+      jsonrpc: '2.0', id: 11 + attempt * 2, method: 'tools/call',
+      params: {
+        name: 'opentv_update_node',
+        arguments: { projectId: ids[0], canvasId: ids[1], nodeId: 'shot-1', expectedRevision: latestRev, prompt: `attempt ${attempt}` },
+      },
+    }, initTurn.sessionId);
+    const result = writeRes.json.result!;
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent?.code, 'CANVAS_REVISION_CONFLICT');
+    assert.equal(result.structuredContent?.retryable, false);
+    assert.equal('retryAction' in (result.structuredContent ?? {}), false);
+    const text = (result.content ?? []).map((p) => p.text ?? '').join('\n');
+    assert.match(text, /stop/i);
+    assert.match(text, /new message/i);
+    assert.doesNotMatch(text, /opentv_get_canvas|refresh_canvas|Refresh the canvas|before retrying/i);
+  }
+  assert.equal((await store.getCanvas(...ids)).nodes.find((n) => n.id === 'shot-1')?.data.prompt, 'shot 1');
+
+  // Outside a locked turn, a stale expectedRevision over HTTP MCP keeps refresh guidance.
+  const plainUrl = 'http://127.0.0.1:9876/mcp';
+  const recoverableRes = await sendRpc(plainUrl, {
+    jsonrpc: '2.0', id: 30, method: 'tools/call',
+    params: {
+      name: 'opentv_update_node',
+      arguments: { projectId: ids[0], canvasId: ids[1], nodeId: 'shot-1', expectedRevision: '0'.repeat(64), prompt: 'stale write' },
+    },
+  });
+  const recoverable = recoverableRes.json.result!;
+  assert.equal(recoverable.isError, true);
+  assert.equal(recoverable.structuredContent?.code, 'CANVAS_REVISION_CONFLICT');
+  assert.match(String(recoverable.structuredContent?.hint ?? ''), /opentv_get_canvas/);
 });

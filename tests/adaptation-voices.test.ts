@@ -154,6 +154,7 @@ test('native audio mode embeds Chinese lip-sync dialogue in video prompts and en
   const vid2 = nativeCanvas.nodes.find(n => n.id === 'adapt-shot-2-vid')!;
   const editor = nativeCanvas.nodes.find(n => n.id === 'adapt-editor')!;
   assert.equal(vid1.data.generateAudio, true);
+  assert.equal(vid1.data.mode, 'image-to-video');
   assert.match(vid1.data.prompt!, /口型与语音同步/);
   assert.match(vid1.data.prompt!, /这份合同，你签还是不签？/);
   assert.equal(vid2.data.generateAudio, true);

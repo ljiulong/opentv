@@ -1,6 +1,6 @@
 import type { ModelPricing } from './model-pricing.ts';
 import type { AssetRef } from './asset-types.ts';
-import type { EditorSubtitleItem, SubtitleStyleKind } from './editor-subtitle.ts';
+import type { EditorSubtitleItem, ShotCaption, SubtitleStyleKind } from './editor-subtitle.ts';
 export type { EditorSubtitleItem, SubtitleStyleKind } from './editor-subtitle.ts';
 import type { TelemetryPreferences } from './telemetry-consent.ts';
 import type {
@@ -157,7 +157,7 @@ export interface NodeTake {
   outputAssets?: AssetRef[];
 }
 
-export interface ScriptShot {
+export interface ScriptShot extends ShotCaption {
   handoff?: 'continue' | 'reverse' | 'reset';
   sceneId?: string;
   lines?: import('./scene-dialogue.ts').SceneLine[];
@@ -170,7 +170,6 @@ export interface ScriptShot {
   characters?: string[];
   visualPrompt: string;
   motionPrompt?: string;
-  dialogue?: string;
   sfxPrompt?: string;
   durationSec: number;
   imageNodeId?: string;
@@ -627,8 +626,8 @@ export type ProviderConnectionErrorCode =
   | 'tls_error'
   | 'invalid_url'
   | 'network_unreachable';
-
 export interface ProviderTestResult {
+  missingVideoNodes?: string[];
   ok: boolean;
   message: string;
   errorCode?: ProviderConnectionErrorCode;

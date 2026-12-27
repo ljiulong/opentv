@@ -38,19 +38,39 @@ export function authorization(endpoint: string, session?: McpSession): Record<st
 
 // runtime.json may survive a crash. Probe without credentials and confirm that
 // the same desktop process still owns the published address, even after discovery.
-export async function liveRuntimeSession(runtime: OpenTvRuntimeState | null) {
+export async function liveRuntimeSession(
+  runtime: OpenTvRuntimeState | null,
+  onUnhealthy?: (response: Response) => Promise<void>,
+) {
   const session = runtimeSession(runtime);
   const instance = runtime?.desktop?.instance ?? runtime?.instance;
   if (!runtime || !session || !instance || runtime.managedBy !== 'desktop-sidecar' ||
       runtime.host !== '127.0.0.1' || !Number.isSafeInteger(runtime.pid) || runtime.pid <= 0) return;
+  let response: Response;
   try {
     process.kill(runtime.pid, 0);
-    const response = await loopbackFetch(runtime.origin + standaloneApiPrefix + '/health', {
-      method: 'HEAD', signal: AbortSignal.timeout(1500),
+    response = await loopbackFetch(runtime.origin + standaloneApiPrefix + '/health', {
+      method: onUnhealthy ? 'GET' : 'HEAD', redirect: onUnhealthy ? 'manual' : 'error',
+      signal: AbortSignal.timeout(1500),
     });
-    if (response.status === 200 && response.headers.get('X-OpenTV-Instance') === instance) return session;
   } catch {
     // fail-open: Offline CLI mode remains available without authorizing this connection.
     return undefined;
   }
+  // HEAD has no error body. CLI callers need the reason before deciding
+  // whether local execution is safe. Never send credentials on this probe.
+  if (!response.ok) await onUnhealthy?.(response);
+  if (response.status !== 200 || response.headers.get('X-OpenTV-Instance') !== instance) return;
+  if (onUnhealthy) {
+    let health;
+    try {
+      health = await response.json();
+    } catch (error) {
+      if (error instanceof SyntaxError) return;
+      throw error;
+    }
+    if (health?.ok !== true || health.pid !== runtime.pid || typeof health.version !== 'string' ||
+        !health.version.trim() || health.service !== undefined) return;
+  }
+  return session;
 }

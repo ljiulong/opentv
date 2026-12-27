@@ -23,7 +23,7 @@ async function fixture(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = path.join(root, '.opentv');
   const env = { HERMES_HOME: path.join(root, '.hermes'), HOME: root, USERPROFILE: root, PATH: '', OPENTV_HOME: home };
-  return { root, home, env, platform: process.platform };
+  return { root, home, env, platform: process.platform, applicationsDirs: [path.join(root, 'Applications')] };
 }
 
 test('stale configuration directories alone do not opt hosts into startup writes', async t => {

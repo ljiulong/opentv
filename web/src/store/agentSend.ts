@@ -5,6 +5,7 @@ import { isModelAvailable } from '@shared/model-capabilities';
 import type { AgentSession } from '@shared/types';
 import type { ProviderSetupPendingAction } from '../components/modals/ProviderSetupModal';
 import { api, ApiError } from '../api/client';
+import { stopAgentTurnByRequest } from '../api/agent-stop';
 import { selectTextModels } from '../platform/models';
 import { needsProviderSetupForAgent } from '../utils/providerReadiness';
 import { formatUserError } from '../utils/errorDisplay';
@@ -150,18 +151,24 @@ export function resolveAgentSend(
     context.prepareCanvas(projectId, canvasId));
 }
 
-class FundingCancelled extends Error {}
+class FundingCancelled extends Error {
+  readonly duplicate: boolean;
+  constructor(duplicate = false) {
+    super();
+    this.duplicate = duplicate;
+  }
+}
 
 async function withFundingWait<T>(store: StoreApi<AppState>, key: string | undefined, request: (signal?: AbortSignal) => Promise<T>) {
   if (!key) return request();
   const controller = new AbortController();
   const current = store.getState().fundingWaits;
-  if (current?.[key]) throw new FundingCancelled();
+  if (current?.[key]) throw new FundingCancelled(true);
   store.setState({ fundingWaits: { ...current, [key]: controller } });
   try {
     return await request(controller.signal);
   } catch (error) {
-    if (controller.signal.aborted) throw new FundingCancelled();
+    if (controller.signal.aborted) throw new FundingCancelled(false);
     throw error;
   } finally {
     const waits = { ...store.getState().fundingWaits };
@@ -257,6 +264,46 @@ async function prepareAgentSend(
 }
 
 class FundingDenied extends Error {}
+
+function matchesSessionSnapshot(current: AgentSession | undefined, incoming: AgentSession, ignoreUpdatedAt = false): boolean {
+  if (!current || current.id !== incoming.id) return false;
+  if ((current.state ?? 'idle') !== (incoming.state ?? 'idle')
+    || (!ignoreUpdatedAt && current.updatedAt !== incoming.updatedAt)
+    || (current.lastTurnId ?? '') !== (incoming.lastTurnId ?? '')
+    || (current.title ?? '') !== (incoming.title ?? '')
+    || (current.errorCode ?? '') !== (incoming.errorCode ?? '')
+    || (current.error ?? '') !== (incoming.error ?? '')
+    || current.agentId !== incoming.agentId
+    || current.modelId !== incoming.modelId
+    || current.canvasId !== incoming.canvasId
+    || current.mode !== incoming.mode
+    || current.permissionMode !== incoming.permissionMode
+    || current.reasoning !== incoming.reasoning
+    || current.accountOwner !== incoming.accountOwner
+    || Boolean(current.turnActivity) !== Boolean(incoming.turnActivity)
+    || current.messages.length !== incoming.messages.length) {
+    return false;
+  }
+  for (let i = 0; i < current.messages.length; i++) {
+    const a = current.messages[i];
+    const b = incoming.messages[i];
+    if (a.id !== b.id || a.role !== b.role || a.status !== b.status
+      || Boolean(a.streaming) !== Boolean(b.streaming)) {
+      return false;
+    }
+  }
+  const curQueue = current.queuedMessages ?? [];
+  const incQueue = incoming.queuedMessages ?? [];
+  if (curQueue.length !== incQueue.length) return false;
+  for (let i = 0; i < curQueue.length; i++) {
+    if (curQueue[i].id !== incQueue[i].id
+      || curQueue[i].requestId !== incQueue[i].requestId
+      || curQueue[i].updatedAt !== incQueue[i].updatedAt) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export async function sendMessage(
   context: AgentContext, projectId: string, targetCanvasId: string,
@@ -354,34 +401,56 @@ export async function sendMessage(
   if (delivery === 'message') {
     blockingAgentSessions.set(sessionId, (blockingAgentSessions.get(sessionId) ?? 0) + 1);
   }
+  let turnRequestId: string | undefined;
+  let turnWaitKey: string | undefined;
+  const before = get().sessions[projectId]?.find(item => item.id === sessionId);
+  const rejectedKey = agentDraftKey(projectId, targetCanvasId, sessionId);
+  const rejectedBefore = get().rejectedTurns[rejectedKey];
+  const applySessionUpdate = (nextSession: AgentSession, requireExisting = false) => {
+    const isStale = (current: AgentSession | undefined) =>
+      (requireExisting && !current)
+      || Boolean(staleSessionResponse(current, nextSession, before))
+      || (requireExisting
+        && current?.state === 'running'
+        && current.updatedAt === nextSession.updatedAt
+        && current.messages.length === nextSession.messages.length
+        && (nextSession.state !== 'cancelled'
+          || !nextSession.messages.length
+          || current.messages.at(-1)?.id !== nextSession.messages.at(-1)?.id));
+    if (isStale(get().sessions[projectId]?.find((s) => s.id === nextSession.id))) return false;
+    invalidateLoads(nextSession.canvasId?.trim() || targetCanvasId);
+    const projectName = get().projects.find((p) => p.id === projectId)?.name;
+    let applied = false;
+    set((state) => {
+      const list = state.sessions[projectId] ?? [];
+      if (isStale(list.find((s) => s.id === nextSession.id))) return {};
+      applied = true;
+      return {
+        sessions: { ...state.sessions, [projectId]: upsertSessionInList(list, nextSession) },
+        agentTasks: sortTasksDesc([
+          summarizeAgentSession(nextSession, projectName),
+          ...state.agentTasks.filter((t) => t.id !== nextSession.id),
+        ]),
+      };
+    });
+    return applied;
+  };
   try {
-    const before = get().sessions[projectId]?.find(item => item.id === sessionId);
+    turnWaitKey = expected && !session.messages.length && session.agentId === 'opentv-native' && modelId.startsWith('opendesign:')
+      ? agentDraftKey(projectId, targetCanvasId, session.id) : undefined;
+    turnRequestId = delivery === 'turn' && turnWaitKey
+      ? (globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+      : undefined;
     const body = {
       ...payload, expectedRevision: target.revision, locale: get().locale,
+      ...(turnRequestId ? { requestId: turnRequestId } : {}),
       ...(get().standalone && get().accountStatus?.accountScope ? { expectedAccountScope: get().accountStatus?.accountScope } : {}),
     };
-    const waitKey = expected && !session.messages.length && session.agentId === 'opentv-native' && modelId.startsWith('opendesign:')
-      ? agentDraftKey(projectId, targetCanvasId, session.id) : undefined;
     const res = delivery === 'turn'
-      ? await withFundingWait(store, waitKey, signal => api.startAgentTurn(projectId, session.id, body, signal))
+      ? await withFundingWait(store, turnWaitKey, signal => api.startAgentTurn(projectId, session.id, body, signal))
       : await api.sendAgentMessage(projectId, sessionId, body, body.stagePrompt ? options.onSetupAccepted : undefined);
     if (context.signal.aborted) return false;
-    if (res.session) {
-      const session = res.session;
-      invalidateLoads(session.canvasId?.trim() || targetCanvasId);
-      const projectName = get().projects.find((p) => p.id === projectId)?.name;
-      set((state) => {
-        const list = state.sessions[projectId] ?? [];
-        if (staleSessionResponse(list.find((s) => s.id === session.id), session, before)) return {};
-        return {
-          sessions: { ...state.sessions, [projectId]: upsertSessionInList(list, session) },
-          agentTasks: sortTasksDesc([
-            summarizeAgentSession(session, projectName),
-            ...state.agentTasks.filter((t) => t.id !== session.id),
-          ]),
-        };
-      });
-    }
+    if (res.session) applySessionUpdate(res.session);
     if (delivery === 'turn') {
       // A home retry rebuilds the payload. Only retire the exact rejected
       // submission, never a later draft with identical content.
@@ -399,7 +468,46 @@ export async function sendMessage(
     void get().refreshProjectAssets(projectId);
   } catch (err) {
     if (context.signal.aborted) return false;
-    if (err instanceof FundingCancelled) return reject();
+    if (err instanceof FundingCancelled) {
+      if (!err.duplicate && expected && turnRequestId) {
+        let appliedStopSession = false;
+        try {
+          const stopped = await stopAgentTurnByRequest(projectId, sessionId, turnRequestId);
+          if (context.signal.aborted) return false;
+          if (stopped.stopped && stopped.session) {
+            if (!applySessionUpdate(stopped.session, true)) {
+              const live = get().sessions[projectId]?.find((s) => s.id === sessionId);
+              if (!matchesSessionSnapshot(live, stopped.session)) return false;
+            }
+            appliedStopSession = true;
+          }
+        } catch (checkErr) {
+          if (context.signal.aborted) return false;
+          console.warn('[agent-send] Failed to confirm cancelled turn state:', checkErr);
+        }
+        const liveState = get();
+        const current = liveState.sessions[projectId]?.find((s) => s.id === sessionId);
+        const sessionTargetChanged = Boolean(before
+          && current
+          && (current.agentId !== before.agentId
+            || current.modelId !== before.modelId
+            || current.canvasId !== before.canvasId));
+        const isRollbackOfBefore = Boolean(before
+          && current
+          && current.state !== 'running'
+          && current.state !== 'waiting'
+          && (!before.updatedAt || current.updatedAt >= before.updatedAt)
+          && matchesSessionSnapshot(current, before, true));
+        if (!current
+          || sessionTargetChanged
+          || liveState.rejectedTurns[rejectedKey] !== rejectedBefore
+          || (turnWaitKey && liveState.fundingWaits?.[turnWaitKey])
+          || (!appliedStopSession && current !== before && !isRollbackOfBefore)) {
+          return false;
+        }
+      }
+      return reject();
+    }
     // Discovery may have replaced the startup catalog while the picker was open.
     // Read its cached result without re-running probes or replaying the user's turn.
     const code = err instanceof ApiError && (err.status === 400 || err.status === 409)

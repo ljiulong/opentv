@@ -409,7 +409,7 @@ describe('server store & workflow executor integration for dropped assets', () =
     };
 
     const executor = new WorkflowExecutor(store, mockProviders);
-    const res = await executor.runNode(project.id, canvas.id, dirNode.id);
+    const res = await executor.runNode(project.id, canvas.id, dirNode.id, { locale: 'en-US' });
 
     assert.equal(textPrompts.length, 1);
     assert.ok(textPrompts[0].includes('主角参考图'));

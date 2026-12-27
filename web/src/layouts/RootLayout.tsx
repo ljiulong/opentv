@@ -24,6 +24,8 @@ import { CanvasDraftRecovery } from '../components/chrome/CanvasDraftRecovery';
 import { LazyStyle } from '../components/common/LazyStyle';
 import focusStyles from '../components/modals/modal-dialog.css?inline';
 import { LazyModalHost } from '../components/modals/LazyModalHost';
+import { refreshMigration, useMigration } from '../components/settings/libraryMigration';
+const LibraryMigrationDialog = lazy(() => import('../components/settings/LibraryMigrationDialog'));
 import { useUpdateReady } from '../components/updates/updateReady';
 const LazyUpdateReadyNotice = lazy(() => import('../components/updates/UpdateReadyNotice'));
 import { registerAppNavigate } from '../router/navigation';
@@ -37,6 +39,7 @@ import { useRuntimeConfig } from '../store/useRuntimeConfig';
 import { useI18n } from '../store/useI18n';
 import { templateMediaMessage } from '../i18n/template-media';
 import { registerTemplateMediaMessage } from '../utils/errorDisplay';
+import { isPageVisible, subscribePageVisibility } from '../utils/pageVisibility';
 import { isHostChromeMode } from '../utils/hostChrome';
 
 registerTemplateMediaMessage(templateMediaMessage);
@@ -109,11 +112,15 @@ export function RootLayout() {
   const importProjectZip = useAppStore((s) => s.importProjectZip);
   const pushToast = useAppStore((s) => s.pushToast);
   const updateReady = useUpdateReady();
+  const hosted = Boolean(use(PortalContainer));
+  const migration = useMigration(s => s.open);
+  useEffect(() => {
+    if (!mountedBuild && !hosted) void refreshMigration(true);
+  }, [hosted]);
 
   const [isBundleDragOver, setIsBundleDragOver] = useState(false);
   const bundleDragDepthRef = useRef(0);
 
-  const hosted = Boolean(use(PortalContainer));
   const voiceEnabled = useAppStore(s => s.runtimeConfig.killSwitches?.openSkydive !== false);
   useRuntimeConfig(hosted);
   const hostChrome = !hosted && isHostChromeMode();
@@ -152,8 +159,8 @@ export function RootLayout() {
     }
   }, [openProject, navigate, createProject]);
 
-  // The remake studio polls its own workflow, including on background tabs.
-  const pauseWhenHidden = !hosted && !hostChrome && pathToHomeTab(location.pathname) === 'remake';
+  // Standalone home and editor tabs must receive non-replayable agent and studio commands.
+  const pauseWhenHidden = hosted || hostChrome || pathToHomeTab(location.pathname) === 'remake';
   useEffect(() => subscribeEvents((evt) => {
       handleAppEvent(evt);
       if (evt.type === 'studio:open') {
@@ -345,7 +352,7 @@ export function RootLayout() {
     let scheduled: number | undefined;
     const onFocusOrVisible = () => {
       window.clearTimeout(scheduled);
-      if (document.visibilityState === 'hidden') return;
+      if (!isPageVisible()) return;
       scheduled = window.setTimeout(() => void syncAccountOnReturn(), 30);
     };
     let remoteStart: number | undefined;
@@ -370,14 +377,14 @@ export function RootLayout() {
     };
     window.addEventListener('focus', onFocusOrVisible);
     if (!hosted) window.addEventListener('storage', onStorage);
-    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const stopVisibility = subscribePageVisibility(onFocusOrVisible);
     return () => {
       window.clearTimeout(scheduled);
       window.clearTimeout(remoteStart);
       remoteStart = undefined;
       window.removeEventListener('focus', onFocusOrVisible);
       window.removeEventListener('storage', onStorage);
-      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      stopVisibility();
     };
   }, [hosted, syncAccountOnReturn]);
 
@@ -538,6 +545,9 @@ export function RootLayout() {
 
       <LazyStyle id="desktop-focus" css={focusStyles} />
       <LazyModalHost />
+      {!mountedBuild && !hosted && migration && (
+        <Suspense fallback={null}><LibraryMigrationDialog initial={migration} /></Suspense>
+      )}
       {confirmation && (
         <ConfirmDialog
           open disablePointerDismissal title={confirmation.labels?.title ?? t.app.confirm} description={<span className="otv-confirm-message">{confirmation.message}</span>}

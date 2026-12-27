@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { it, beforeEach, type TestContext } from 'node:test';
 import { isolateLocalWorkflows } from './helpers/local-workflows.ts';
+import { makeValidPng } from './fixtures/media.ts';
 import { generateLocalImage, generateLocalVideo } from '../server/providers/local-video.ts';
 import { localDiagnostics } from '../server/providers/local-diagnostics.ts';
 import { formatUserError } from '../web/src/utils/errorDisplay.ts';
@@ -18,14 +19,18 @@ beforeEach(t => { if ('mock' in t) isolateLocalWorkflows(t); });
 
 const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d6d703431', 'hex');
-type Candidate = [filename: string, body: Buffer, mime?: string, status?: number | 'disconnect' | 'truncated', type?: string | null];
+type Candidate = [
+  filename: string, body: Buffer, mime?: string, status?: number | 'disconnect' | 'truncated',
+  type?: string | null, format?: string,
+];
 
 async function workflow(t: TestContext, files: Candidate[], onView?: () => void, duplicate = false) {
-  const outputs = Object.fromEntries(files.map(([filename], index) => [
-    index, { [filename.endsWith('.png') ? 'images' : 'videos']: [{ filename, ...(files[index][4] !== undefined ? { type: files[index][4] } : {}) }] },
+  const outputs = Object.fromEntries(files.map(([filename, , , , type, format], index) => [
+    index, { [filename.endsWith('.png') ? 'images' : 'videos']: [{ filename, type, format }] },
   ]));
   if (duplicate && files[0]) {
-    outputs.duplicate = { videos: [{ filename: files[0][0] }], gifs: [{ filename: files[0][0] }] };
+    const first = Object.values(outputs[0])[0];
+    outputs.duplicate = { videos: first, gifs: first };
   }
   const server = createServer((req, res) => {
     req.resume();
@@ -182,6 +187,117 @@ it('retains valid media before and after an expired preview but reports download
     assert.deepEqual(video.outputs.map(o => o.buffer), [mp4]);
   }
   await assert.rejects(generateLocalVideo(await workflow(t, [expired])), /HTTP 404/);
+});
+
+it('keeps a saved frame when ComfyUI returns documents and still accepts a valid preview', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'comfy-still-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const saveToPath = join(dir, 'frame.png');
+  await writeFile(saveToPath, png);
+  const files: Candidate[] = [
+    ['frame.png', Buffer.from('<html>private-detail</html>'), 'image/png'],
+    ['preview.png', Buffer.from('{"error":"private-detail"}'), 'application/octet-stream', 200, 'temp'],
+  ];
+  const { baseUrl, notes } = await workflow(t, files);
+  const service = new ProviderService(join(dir, 'config.json'));
+  const providerId = 'local-minimax-h3';
+  await service.upsertProvider({ id: providerId, kind: 'local-video', name: 'Test', enabled: true, baseUrl, notes });
+  await assert.rejects(service.generateImage({
+    providerId, model: 'local/minimax-h3-image', prompt: 'blue', saveToPath,
+  }), { code: 'LOCAL_OUTPUT_INVALID' });
+  assert.deepEqual(await readFile(saveToPath), png);
+  files[1][1] = png;
+  const result = await generateLocalImage({ baseUrl, notes: 'engine=freevideo', model: 'local/minimax-h3-image', prompt: 'blue' });
+  assert.deepEqual(result.outputs.map(o => o.buffer), [png]);
+});
+
+for (const [engine, type, slot] of [
+  ['comfyui', 'output', 1], ['freevideo', 'output', 0],
+  ['comfyui', 'temp', 1], ['freevideo', 'temp', 1],
+] as const) {
+  it(engine + ' leaves all saved frames intact when a failed image would shift the ' + type + ' batch', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'comfy-batch-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const paths = ['frame.png', 'frame-2.png', 'frame-3.png'].map(name => join(dir, name));
+    const previous = paths.map((_, i) => makeValidPng(0, 0, i + 1));
+    await Promise.all(paths.map((path, i) => writeFile(path, previous[i])));
+    const frames = paths.map((_, i) => makeValidPng(i + 1, 0, 0));
+    const files: Candidate[] = frames.map((frame, i) => [i + '.png', frame, 'image/png', 200, type]);
+    if (engine === 'freevideo') files[slot] = ['unlabelled', frames[slot], 'application/octet-stream', 200, type, 'application/octet-stream'];
+    if (type === 'output') files.push(['preview.png', png, 'image/png', 200, 'temp']);
+    const { baseUrl } = await workflow(t, files);
+    const service = new ProviderService(join(dir, 'config.json'));
+    const providerId = 'local-minimax-h3';
+    await service.upsertProvider({ id: providerId, kind: 'local-video', name: 'Test', enabled: true,
+      baseUrl, notes: 'engine=' + engine });
+    const run = () => service.generateImage({
+      providerId, model: 'local/minimax-h3-image', prompt: 'blue', saveToPath: paths[0],
+    });
+    const saved = () => Promise.all(paths.map(path => readFile(path)));
+    for (const body of ['<html>private-detail</html>', '{"error":"private-detail"}']) {
+      files[slot][1] = Buffer.from(body);
+      await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+      assert.deepEqual(await saved(), previous);
+    }
+    files[slot][1] = frames[slot];
+    files[slot][3] = 502;
+    await assert.rejects(run(), /HTTP 502/);
+    assert.deepEqual(await saved(), previous);
+    files[slot][3] = 200;
+    await run();
+    assert.deepEqual(await saved(), frames);
+  });
+}
+
+for (const engine of ['comfyui', 'freevideo']) {
+  for (const extra of [
+    ['metadata.json', Buffer.from('{"seed":42}'), 'application/json'],
+    ['caption.TXT', Buffer.alloc(0), 'text/plain', 404],
+    ['clip.mkv', Buffer.alloc(0), undefined, 404, 'output', 'video/h264-mkv'],
+    ['extra.MKV', Buffer.alloc(0), undefined, 404],
+    ['clip.AVI', Buffer.alloc(0), undefined, 502],
+    ['sound.wav', Buffer.alloc(0), undefined, 404],
+    ['movie', Buffer.alloc(0), undefined, 404, 'output', 'video/h264-mkv'],
+    ['sound', Buffer.alloc(0), undefined, 502, 'output', 'audio/flac'],
+    ['track', Buffer.from('{"error":true}'), 'audio/wav'],
+  ] satisfies Candidate[]) {
+    it(engine + ' saves the PNG alongside ' + extra[0], async t => {
+      const dir = await mkdtemp(join(tmpdir(), 'comfy-sidecar-'));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const saveToPath = join(dir, 'frame.png');
+      const frame = makeValidPng(0, 255, 0);
+      const { baseUrl } = await workflow(t, [extra, ['frame.png', frame, 'image/png']]);
+      const service = new ProviderService(join(dir, 'config.json'));
+      const providerId = 'local-minimax-h3';
+      await service.upsertProvider({ id: providerId, kind: 'local-video', name: 'Test', enabled: true,
+        baseUrl, notes: 'engine=' + engine });
+      const result = await service.generateImage({
+        providerId, model: 'local/minimax-h3-image', prompt: 'blue', saveToPath,
+      });
+      assert.deepEqual(result.outputs.map(output => output.savedPath), [saveToPath]);
+      assert.deepEqual(await readFile(saveToPath), frame);
+    });
+  }
+}
+
+it('uses a complete preview batch when all saved images fail and previews include sidecars', async t => {
+  const frames = [makeValidPng(1), makeValidPng(2)];
+  const result = await generateLocalImage(await workflow(t, [
+    ['failed.png', Buffer.from('{"error":true}'), 'image/png', 200, 'output'],
+    ['first.png', frames[0], 'image/png', 200, 'temp'],
+    ['metadata.json', Buffer.from('{"seed":42}'), 'application/json', 200, 'temp'],
+    ['caption.txt', Buffer.alloc(0), 'text/plain', 404, 'temp'],
+    ['mix.opus', Buffer.alloc(0), undefined, 404, 'temp'],
+    ['render', Buffer.alloc(0), undefined, 502, 'temp', 'video/h264-mkv'],
+    ['second.png', frames[1], 'image/png', 200, 'temp'],
+  ]));
+  assert.deepEqual(result.outputs.map(output => output.buffer), frames);
+});
+
+it('retains SVG image outputs with an XML declaration', async t => {
+  const svg = Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>');
+  const result = await generateLocalImage(await workflow(t, [['art.svg', svg, 'image/svg+xml']]));
+  assert.deepEqual(result.outputs.map(o => o.buffer), [svg]);
 });
 
 it('keeps the previous clip when a ComfyUI video download returns an error document', async t => {
@@ -360,6 +476,73 @@ for (const [engine, generate, status] of [
     assert.equal(polls, 1);
   });
 }
+
+for (const [engine, generate, code] of [
+  ['comfyui', generateLocalVideo, 'local_video_backend_response'],
+  ['freevideo', generateLocalImage, 'local_image_backend_response'],
+] as const) {
+  it(engine + ' rejects unusable prompt replies before announcing or polling a job', async t => {
+    const calls: string[] = [], progress: string[] = [];
+    let reply = '';
+    const server = createServer((req, res) => {
+      req.resume();
+      if (req.url === '/object_info') return res.end(JSON.stringify({ FreeVideoGenerate: {}, SaveVideo: {} }));
+      calls.push(req.url!);
+      if (req.url === '/prompt') return res.end(reply);
+      res.writeHead(403).end();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = 'http://127.0.0.1:' + address.port;
+    const invalidIds = [{}, ['private-input'], true, 0, -1, 1.5, '', '  ', '.', '..', '\ud800'];
+    for (reply of [...invalidIds.map(prompt_id => JSON.stringify({ prompt_id })),
+      '<html>private-input</html>', 'null', '{}', '']) {
+      calls.length = progress.length = 0;
+      await assert.rejects(generate({
+        baseUrl, notes: 'engine=' + engine, model: 'local-h3', prompt: 'blue',
+        onProgress: message => { progress.push(message); },
+      }), error => {
+        assert.deepEqual(calls, ['/prompt']);
+        assert.ok(error instanceof Error);
+        assert.doesNotMatch(error.message, /private-input/);
+        assert.equal(localDiagnostics(engine, error, true).local_failure_source, 'backend_response');
+        return 'code' in error && error.code === code;
+      });
+      assert.ok(!progress.some(message => message.includes('Queued') || message.includes('private-input')));
+    }
+  });
+}
+
+it('retains numeric job IDs and accepts node warnings alongside a usable prompt ID', async t => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const path = new URL(url).pathname;
+    calls.push(path);
+    if (path === '/prompt') return Response.json({ prompt_id: 42, node_errors: { 9: {} } });
+    if (path === '/history/42') return Response.json({ 42: { outputs: { 1: { images: [{ filename: 'out.png' }] } } } });
+    assert.equal(path, '/view');
+    return new Response(png);
+  });
+  const result = await generateLocalImage({ notes: 'engine=comfyui', model: 'local-h3', prompt: 'blue' });
+  assert.equal(result.predictionId, '42');
+  assert.deepEqual(calls, ['/prompt', '/history/42', '/view']);
+});
+
+it('preserves cancellation while reading a successful prompt response', async t => {
+  const controller = new AbortController();
+  const response = new Response();
+  t.mock.method(response, 'json', async () => {
+    controller.abort();
+    controller.signal.throwIfAborted();
+  });
+  t.mock.method(globalThis, 'fetch', async () => response);
+  await assert.rejects(generateLocalImage({
+    notes: 'engine=freevideo', model: 'local-h3', prompt: 'blue', signal: controller.signal,
+  }), error => error === controller.signal.reason);
+});
 
 it('keeps polling after a transient history failure without resubmitting the prompt', async t => {
   let submissions = 0;

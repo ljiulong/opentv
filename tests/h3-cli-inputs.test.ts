@@ -23,10 +23,13 @@ async function fixture(t: TestContext, engine: 'h3c' | 'h3-ncnn', refs: boolean)
   }
 
   const inputs: Array<{ flag: string; file: string; bytes: Buffer }> = [];
+  const sizes: string[] = [];
   const spawn = childProcess.spawn;
   const mock = t.mock.method(childProcess, 'spawn', (file: string, args: string[], opts: childProcess.SpawnOptions) => {
     if (file !== bin) return spawn(file, args, opts);
     if (args.includes('--info')) return spawn(process.execPath, ['-e', 'process.exit(0)'], opts);
+    const value = (flag: string) => args[args.indexOf(flag) + 1];
+    sizes.push(engine === 'h3c' ? value('--width') + ',' + value('--height') : value('-s'));
     // Read the arguments only after the adapter has finished writing every input.
     for (const [i, flag] of args.entries()) {
       if (['--first-frame', '--last-frame', '--ref-image', '-i', '--last-image'].includes(flag)) {
@@ -47,10 +50,21 @@ async function fixture(t: TestContext, engine: 'h3c' | 'h3-ncnn', refs: boolean)
   }
   const key = engine === 'h3c' ? 'h3c' : 'h3ncnn';
   const notes = 'engine=' + engine + ';' + key + 'Bin=' + bin + ';' + key + 'ModelDir=' + weights;
-  return { paths, inputs, images, notes };
+  return { paths, inputs, images, notes, sizes };
 }
 
 for (const engine of ['h3c', 'h3-ncnn'] as const) {
+  test(engine + ' passes fixed canvas ratios to the CLI within its size limits', async t => {
+    const { notes, sizes } = await fixture(t, engine, false);
+    for (const aspectRatio of ['2:3', '21:9', '2.39:1', '1:1', 'auto']) {
+      await generateLocalVideo({ notes, model: 'local/minimax-h3-fl2va', prompt: 'shot', aspectRatio, resolution: '720p' });
+    }
+    // h3.c caps the pixel count. Recompute the long edge when the short edge must shrink.
+    assert.deepEqual(sizes, engine === 'h3c'
+      ? ['704,1056', '1504,640', '1536,640', '768,768', '1248,704']
+      : ['736,1120', '1728,736', '1760,736', '768,768', '1312,736']);
+  });
+
   for (const refs of [false, true]) {
     test(engine + ' keeps same-named ' + (refs ? 'references' : 'first and last frames') + ' distinct', async t => {
       const { paths, inputs, images, notes } = await fixture(t, engine, refs);

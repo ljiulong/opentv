@@ -18,7 +18,7 @@ import { GenerationTrace } from '../server/generation-tracking.ts';
 import { OpenTvTracker } from '../server/tracking.ts';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { makeValidPng } from './fixtures/media.ts';
+import { makeValidJpeg, makeValidPng } from './fixtures/media.ts';
 
 beforeEach(t => { if ('mock' in t) isolateLocalWorkflows(t); });
 
@@ -154,6 +154,26 @@ test('non-media local models cannot be dispatched to a configured media provider
   }
   assert.deepEqual(requests, []);
 });
+
+for (const engine of ['sglang', 'tela']) {
+  test(engine + ' uses the encoded frame format for remote and inline image data URLs', async t => {
+    const { service, provider } = await fixture(t, engine);
+    const first = makeValidJpeg(), last = makeValidPng();
+    let payload: Record<string, unknown> = {};
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const route = new URL(url).pathname;
+      if (route === '/v1/models') return Response.json({ data: [] });
+      if (route === '/frame') return new Response(new Uint8Array(first), { headers: { 'Content-Type': 'application/octet-stream' } });
+      assert.equal(route, '/v1/videos');
+      payload = JSON.parse(String(init.body));
+      return Response.json({ data: [{ b64_json: VALID_MP4_BUFFER.toString('base64') }] });
+    });
+    await service.generateVideo({ providerId: provider.id, model: 'local-h3', prompt: 'shot', mode: 'first-last-frame',
+      image: provider.baseUrl + '/frame', lastImage: 'data:image/jpeg;base64,' + last.toString('base64') });
+    assert.equal(payload[engine === 'tela' ? 'first_frame' : 'input_reference'], 'data:image/jpeg;base64,' + first.toString('base64'));
+    assert.equal(payload.last_frame, 'data:image/png;base64,' + last.toString('base64'));
+  });
+}
 
 test('Tela preserves the canvas reference order when only Ref2VA is available', async t => {
   const { service, provider } = await fixture(t, 'tela');

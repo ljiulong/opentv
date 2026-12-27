@@ -38,6 +38,8 @@ Both settings apply to ComfyUI and FreeVideo image jobs in that server process. 
 
 Set `OPENTV_LOCAL_H3_WORKFLOW` to the path of a ComfyUI API graph or inline JSON and restart OpenTV. Put `"{{PROMPT}}"` and `"{{MODEL}}"` in text fields. For image inputs, use `"{{FIRST_FRAME}}"`, `"{{LAST_FRAME}}"` or `"{{REF_IMAGE_1}}"` in the corresponding loaders. Numeric inputs accept bare tokens such as `"fps": {{FPS}}`. The other numeric tokens are `{{FRAMES}}`, `{{SEED}}`, `{{WIDTH}}` and `{{HEIGHT}}`. Quoted video tokens stay strings.
 
+For **reference-to-video**, a custom ComfyUI or FreeVideo graph needs `"{{REF_IMAGE_1}}"` in a loader's `image` input even for a single reference. For more images, add `"{{REF_IMAGE_2}}"` and so on in canvas reference order. Use one numbered slot per image without gaps. Reusing a slot reads the same upload. The built-in ComfyUI and FreeVideo graphs still accept one reference image.
+
 To use the video node’s negative prompt in ComfyUI or FreeVideo, set the negative text encoder’s text input to `"{{NEGATIVE_PROMPT}}"`. An unset negative prompt becomes an empty string. Keep a fixed text value in the graph if you want the same exclusions for every shot.
 
 OpenTV checks the graph structure before uploading frames. If the file cannot be read or parsed, repair it and retry with the same MCP execution key. ComfyUI still validates the installed nodes and their inputs when the job is submitted.

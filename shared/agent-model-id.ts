@@ -7,5 +7,9 @@ export function agentProviderModelId(providerId: string, model: string): string 
 export function agentModelRequest(id: string): { providerId?: string; model: string } {
   const match = /^byok:([^:]+):(.+)$/.exec(id);
   if (!match) return { model: id };
-  return { providerId: decodeURIComponent(match[1]), model: match[2] };
+  try {
+    return { providerId: decodeURIComponent(match[1]), model: match[2] };
+  } catch {
+    return { model: id };
+  }
 }

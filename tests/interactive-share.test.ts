@@ -12,7 +12,7 @@ import { sanitizeSvgBytes } from '../server/interactive/exporter-assets.ts';
 import { registerInteractiveRoutes } from '../server/interactive/routes.ts';
 import { InteractiveStoryService } from '../server/interactive/service.ts';
 import { parseShareWorkspacesPayload, parseVelaStructuredError, type InteractiveShareAccountClient, type InteractiveShareWorkspace } from '../server/interactive/share-account.ts';
-import { buildInteractiveShareBundle } from '../server/interactive/share-bundle.ts';
+import { buildInteractiveShareBundle, shareVideoCodecArgs } from '../server/interactive/share-bundle.ts';
 import {
   cloudProjectIdForInteractive,
   formatInteractiveViewerUrl,
@@ -792,4 +792,15 @@ test('share bundle plays cleanly in Chrome under AMR sandbox CSP with octet-stre
     if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('shareVideoCodecArgs switches rate control flags cleanly between libx264 and libopenh264', () => {
+  assert.deepEqual(shareVideoCodecArgs('libx264'), ['-c:v', 'libx264', '-preset', 'medium', '-crf', '25']);
+  const openh264 = shareVideoCodecArgs('libopenh264');
+  assert.deepEqual(openh264, ['-c:v', 'libopenh264', '-b:v', '2500k', '-maxrate', '3000k', '-bufsize', '6000k']);
+  assert.equal(openh264.includes('-crf'), false);
+  assert.equal(openh264.includes('-preset'), false);
+  const bv = Number.parseInt(openh264[openh264.indexOf('-b:v') + 1] ?? '', 10);
+  const maxrate = Number.parseInt(openh264[openh264.indexOf('-maxrate') + 1] ?? '', 10);
+  assert.ok(bv > 0 && bv <= maxrate);
 });

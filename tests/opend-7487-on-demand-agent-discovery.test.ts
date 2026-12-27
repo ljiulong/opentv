@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -59,6 +59,21 @@ ${bodyJs}
   await writeFile(binPath, script, 'utf8');
   await chmod(binPath, 0o755);
   return binPath;
+}
+
+function readParentDefaultKeychain(): string | null {
+  const result = spawnSync('/usr/bin/security', ['default-keychain', '-d', 'user'], {
+    env: { HOME: os.homedir(), PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+    encoding: 'utf8',
+  });
+  if (result.error) throw result.error;
+  // An offline run may itself use a clean HOME without a login keychain.
+  const missing = 'security: SecKeychainCopyDomainDefault user: A default keychain could not be found.';
+  if (result.status === 1 && result.stderr.trim() === missing) {
+    return null;
+  }
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
 }
 
 describe('OPEND-7487: On-demand local Agent inspection (zero unsolicited CLI spawns)', () => {
@@ -554,9 +569,7 @@ process.exit(1);
     if (process.platform === 'darwin') {
       const darwinHome = path.join(isolatedHome, 'real-darwin');
       await mkdir(darwinHome, { recursive: true });
-      const hostDefaultBefore = execFileSync('/usr/bin/security', ['default-keychain', '-d', 'user'], {
-        encoding: 'utf8',
-      }).trim();
+      const hostDefaultBefore = readParentDefaultKeychain();
       assert.equal(ensureMacOsIsolatedKeychain(darwinHome), true);
       assert.ok(existsSync(path.join(darwinHome, MACOS_KEYCHAIN_DB_REL)));
       assert.ok(existsSync(path.join(darwinHome, MACOS_KEYCHAIN_PREFERENCES_REL)));
@@ -574,9 +587,7 @@ process.exit(1);
           stdio: ['ignore', 'pipe', 'pipe'],
         },
       );
-      const hostDefaultAfter = execFileSync('/usr/bin/security', ['default-keychain', '-d', 'user'], {
-        encoding: 'utf8',
-      }).trim();
+      const hostDefaultAfter = readParentDefaultKeychain();
       assert.equal(hostDefaultAfter, hostDefaultBefore, 'Host login keychain must remain completely untouched');
     }
   });

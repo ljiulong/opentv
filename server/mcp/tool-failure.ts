@@ -33,6 +33,9 @@ export function rejectedInputImage(error: unknown) {
 
 export function mutationMessage(error: unknown, action: McpRetryAction, importing: boolean): string {
   if (error instanceof MediaNodeBusyError && error.needsChoice) return error.message;
+  if (error instanceof CanvasRevisionConflictError && error.turnLocked) {
+    return 'Canvas revision conflict: the canvas changed outside this turn, so writes are closed for this turn. Stop and wait for a new message from the user.';
+  }
   if (action === 'cancelled') return importing ? 'Import stopped. Check project assets before importing again.' : cancelled;
   if (rejectedInputImage(error)) return inputImageMessage;
   if (action === 'fix_input') return 'Invalid arguments. Check the tool input schema.';
@@ -92,6 +95,24 @@ export function toolFailure(error: unknown, message: string, retry: Record<strin
     };
   }
   if (error instanceof CanvasRevisionConflictError) {
+    if (error.turnLocked) {
+      const restRetry = { ...retry };
+      delete restRetry.retryAction;
+      const payload = {
+        ...restRetry,
+        retryable: false,
+        error: message,
+        code: error.code,
+        ...(CANVAS_REVISION_PATTERN.test(error.expectedRevision) ? { expectedRevision: error.expectedRevision } : {}),
+        ...(CANVAS_REVISION_PATTERN.test(error.currentRevision) ? { currentRevision: error.currentRevision } : {}),
+        hint: 'The canvas changed outside this turn, so writes are closed for this turn. Do not refresh or retry writes; stop and wait for a new message from the user.',
+      };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        structuredContent: payload,
+      };
+    }
     const payload = {
       ...retry,
       error: message,

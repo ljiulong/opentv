@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { VALID_MP3_BUFFER } from './fixtures/media.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { openDesignModelSupportsRequest } from '../shared/model-capabilities.ts';
 import {
@@ -19,6 +21,7 @@ import {
   deriveOpenDesignUploadKeys,
   normalizeOpenDesignRow,
   OpenDesignMediaError,
+  uploadOpenDesignReference,
 } from '../server/providers/opendesign.ts';
 import { detectBufferMimeType, knownMimeTypeFromPath, sniffBufferMimeType } from '../server/providers/media-mime.ts';
 import { isTechnicalTransportDetail } from '../shared/media-limit.ts';
@@ -792,6 +795,25 @@ describe('OpenDesign AMR media model contracts & wire parameter mapping', () => 
     assert.equal(detectBufferMimeType(Buffer.from('\x00\x00\x00\x18ftypisom\x00\x00\x00\x00', 'latin1'), 'video'), 'video/mp4');
     assert.equal(sniffBufferMimeType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]), 'image'), 'image/png');
     assert.equal(sniffBufferMimeType(Buffer.from([0xff, 0xf1, 0x50, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]), 'audio'), 'audio/aac');
+    // FFmpeg-generated ID3v2.4-tagged ADTS AAC (0.05s mono silence)
+    const id3TaggedAac = Buffer.from(
+      'SUQzBAAAAAAAMFRJVDIAAAADAAADdABUU1NFAAAADwAAA0xhdmY2My4xNi4xMDAAAAAAAAAAAAAAAP/xbEADn/zeAgBMYXZjNjMuMjQuMTAwAAAAQA7/8WxAAX/8AAAgBw==',
+      'base64',
+    );
+    assert.equal(sniffBufferMimeType(id3TaggedAac, 'audio'), 'audio/aac');
+    assert.equal(detectBufferMimeType(id3TaggedAac, 'audio'), 'audio/aac');
+    assert.equal(sniffBufferMimeType(VALID_MP3_BUFFER, 'audio'), 'audio/mpeg');
+    // ID3v2.4 with footer flag (0x10) and zero padding before ADTS frame
+    const id3FooterAac = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x10, 0x00, 0x00, 0x00, 0x04]),
+      Buffer.alloc(14),
+      Buffer.from([0x00, 0x00, 0xff, 0xf9, 0x50, 0x80]),
+    ]);
+    assert.equal(sniffBufferMimeType(id3FooterAac, 'audio'), 'audio/aac');
+    // Truncated ID3v2 header returns undefined so callers fall back to file extension instead of forcing audio/mpeg
+    const truncatedId3 = Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    assert.equal(sniffBufferMimeType(truncatedId3, 'audio'), undefined);
+    assert.equal(detectBufferMimeType(truncatedId3, 'audio'), 'audio/mpeg');
     assert.equal(sniffBufferMimeType(Buffer.from('plain text payload'), 'image'), undefined);
     assert.equal(isTechnicalTransportDetail('\n'.repeat(20_000)), false);
     assert.equal(isTechnicalTransportDetail('Model temporarily unavailable; see https://status.example.com'), false);
@@ -805,5 +827,70 @@ describe('OpenDesign AMR media model contracts & wire parameter mapping', () => 
       new OpenDesignMediaError('video', 503, 'Model temporarily unavailable; see https://status.example.com').message,
       'OpenDesign video submit HTTP 503: Model temporarily unavailable; see https://status.example.com',
     );
+  });
+
+  it('preserves audio/aac at both upload init and storage PUT for ID3-tagged AAC files', async () => {
+    const id3TaggedAac = Buffer.from(
+      'SUQzBAAAAAAAMFRJVDIAAAADAAADdABUU1NFAAAADwAAA0xhdmY2My4xNi4xMDAAAAAAAAAAAAAAAP/xbEADn/zeAgBMYXZjNjMuMjQuMTAwAAAAQA7/8WxAAX/8AAAgBw==',
+      'base64',
+    );
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'opentv-id3-aac-upload-'));
+    const aacPath = path.join(tmp, 'tagged.aac');
+    const mp3Path = path.join(tmp, 'tagged.mp3');
+    await writeFile(aacPath, id3TaggedAac);
+    await writeFile(mp3Path, VALID_MP3_BUFFER);
+
+    const seen: Array<{ stage: 'init' | 'put'; mimeType?: string }> = [];
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = Buffer.concat(chunks);
+      if (req.method === 'POST' && req.url === '/api/v1/media/uploads') {
+        const parsed = JSON.parse(body.toString('utf8')) as { mime_type?: string };
+        seen.push({ stage: 'init', mimeType: parsed.mime_type });
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ asset_id: 'asset-audio-1', upload_url: `http://127.0.0.1:${port}/storage/put` }));
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/storage/put') {
+        seen.push({ stage: 'put', mimeType: req.headers['content-type'] });
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/v1/media/uploads/asset-audio-1/commit') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const apiBase = `http://127.0.0.1:${port}`;
+
+      const aacAssetId = await uploadOpenDesignReference(apiBase, 'test-token', aacPath, undefined, 'task-aac', 'audio-0', undefined, 'audio');
+      assert.equal(aacAssetId, 'asset-audio-1');
+      assert.deepEqual(seen, [
+        { stage: 'init', mimeType: 'audio/aac' },
+        { stage: 'put', mimeType: 'audio/aac' },
+      ]);
+
+      seen.length = 0;
+      const mp3AssetId = await uploadOpenDesignReference(apiBase, 'test-token', mp3Path, undefined, 'task-mp3', 'audio-0', undefined, 'audio');
+      assert.equal(mp3AssetId, 'asset-audio-1');
+      assert.deepEqual(seen, [
+        { stage: 'init', mimeType: 'audio/mpeg' },
+        { stage: 'put', mimeType: 'audio/mpeg' },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 });

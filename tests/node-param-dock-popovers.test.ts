@@ -10,6 +10,9 @@ import { CURATED_MODELS } from '../shared/model-presets.ts';
 import { OFFICIAL_MATERIAL_PRESETS } from '../shared/material-presets.ts';
 import { createServer } from '../server/index.ts';
 import { VALID_PNG_BUFFER } from './fixtures/media.ts';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { loadCanvasStore } from './helpers/canvas-store.ts';
 import { computeDockPopoverLayout } from '../web/src/components/canvas/dockPopoverPosition.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -58,6 +61,13 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     tempDirs.push(dir);
     return dir;
   }
+
+  const createDockServer = (root: string, extra: Partial<Parameters<typeof createServer>[0]> = {}) =>
+    createServer({
+      port: 0, host: '127.0.0.1', webDistDir: WEB_DIST_DIR, enableWatcher: false,
+      projectsDir: path.join(root, 'projects'), configPath: path.join(root, 'config.json'),
+      templatesPath: path.join(root, 'templates.json'), ...extra,
+    });
 
   after(async () => {
     for (const dir of tempDirs) {
@@ -186,12 +196,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     }
 
     const root = await makeTempDir('opentv-style-history-');
-    const handle = await createServer({
-      port: 0, host: '127.0.0.1', webDistDir: WEB_DIST_DIR, enableWatcher: false,
-      projectsDir: path.join(root, 'projects'),
-      configPath: path.join(root, 'config.json'),
-      templatesPath: path.join(root, 'templates.json'),
-    });
+    const handle = await createDockServer(root);
     const { url } = await handle.listen(0, '127.0.0.1');
     const registerBrowser = dockCleanup(t, handle);
     const browser = await launchDockBrowser(t, chromePath);
@@ -272,12 +277,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     }
 
     const root = await makeTempDir('opentv-dock-frame-');
-    const handle = await createServer({
-      port: 0, host: '127.0.0.1', webDistDir: WEB_DIST_DIR, enableWatcher: false,
-      projectsDir: path.join(root, 'projects'),
-      configPath: path.join(root, 'config.json'),
-      templatesPath: path.join(root, 'templates.json'),
-    });
+    const handle = await createDockServer(root);
     const { url } = await handle.listen(0, '127.0.0.1');
     const registerBrowser = dockCleanup(t, handle);
     const browser = await launchDockBrowser(t, chromePath);
@@ -286,13 +286,15 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     await page.setViewport({ width: 1440, height: 900 });
     const types = ['text', 'script', 'director', 'image', 'video', 'audio', 'stage3d', 'editor'] as const;
     const { project, canvas } = await handle.store.createProject({ name: 'Dock frames' });
-    await handle.store.updateCanvas(project.id, canvas.id, {
+    const seeded = await handle.store.updateCanvas(project.id, canvas.id, {
       nodes: types.map((type, i) => ({
         id: type, type, position: { x: (i % 4) * 640, y: Math.floor(i / 4) * 760 },
-        data: { label: type, nodeType: type, status: 'idle', prompt: 'A rainy street' },
+        data: { label: type, nodeType: type, status: 'idle', prompt: 'A rainy street', ...(type === 'video' ? { model: 'bytedance/seedance-2.5/image-to-video' } : {}) },
       })),
       edges: [],
     });
+    const canvasPuts: string[] = [];
+    page.on('request', req => { if (req.method() === 'PUT' && req.url().includes('/canvases/')) canvasPuts.push(req.url()); });
     await page.goto(`${url}/projects/${project.id}/canvas/${canvas.id}`);
     for (const type of types) {
       const selector = `.react-flow__node[data-id="${type}"]`;
@@ -315,6 +317,9 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
         assert.equal(frame.innerBackground, 'rgba(0, 0, 0, 0)', type);
       }
     }
+    await new Promise(r => setTimeout(r, 900));
+    const afterSelect = await handle.store.getCanvas(project.id, canvas.id);
+    assert.deepEqual([canvasPuts, afterSelect.revision, await page.$eval('[data-testid="undo-btn"]', el => (el as HTMLButtonElement).disabled)], [[], seeded.revision, true]);
   });
 
   function useLocalTestAccount(t: TestContext, home: string) {
@@ -334,11 +339,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     }
     const root = await makeTempDir('opentv-regenerate-');
     useLocalTestAccount(t, root);
-    const handle = await createServer({
-      port: 0, host: '127.0.0.1', webDistDir: WEB_DIST_DIR, enableWatcher: false, writeRuntimeState: false,
-      projectsDir: path.join(root, 'projects'), configPath: path.join(root, 'config.json'),
-      templatesPath: path.join(root, 'templates.json'), prismCatalog: { env: 'off' }, tracking: { spmA: null },
-    });
+    const handle = await createDockServer(root, { writeRuntimeState: false, prismCatalog: { env: 'off' }, tracking: { spmA: null } });
     const { url } = await handle.listen(0, '127.0.0.1');
     const { project, canvas } = await handle.store.createProject({ name: 'Regenerate' });
     await handle.store.updateCanvas(project.id, canvas.id, {
@@ -372,11 +373,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     }
     const root = await makeTempDir('opentv-workflow-errors-');
     useLocalTestAccount(t, root);
-    const handle = await createServer({
-      port: 0, host: '127.0.0.1', webDistDir: WEB_DIST_DIR, enableWatcher: false, writeRuntimeState: false,
-      projectsDir: path.join(root, 'projects'), configPath: path.join(root, 'config.json'),
-      templatesPath: path.join(root, 'templates.json'), prismCatalog: { env: 'off' }, tracking: { spmA: null },
-    });
+    const handle = await createDockServer(root, { writeRuntimeState: false, prismCatalog: { env: 'off' }, tracking: { spmA: null } });
     const { url } = await handle.listen(0, '127.0.0.1');
     const { project, canvas } = await handle.store.createProject({ name: 'Workflow errors' });
     await handle.store.updateCanvas(project.id, canvas.id, {
@@ -460,12 +457,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     }
 
     const root = await makeTempDir('opentv-dock-placement-');
-    const handle = await createServer({
-      port: 0, host: '127.0.0.1', webDistDir: WEB_DIST_DIR, enableWatcher: false,
-      projectsDir: path.join(root, 'projects'),
-      configPath: path.join(root, 'config.json'),
-      templatesPath: path.join(root, 'templates.json'),
-    });
+    const handle = await createDockServer(root);
     const { url } = await handle.listen(0, '127.0.0.1');
     const registerBrowser = dockCleanup(t, handle);
     const browser = await launchDockBrowser(t, chromePath);
@@ -639,12 +631,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
       return;
     }
     const root = await makeTempDir('opentv-dock-clearance-');
-    const handle = await createServer({
-      port: 0, host: '127.0.0.1', webDistDir: WEB_DIST_DIR, enableWatcher: false,
-      projectsDir: path.join(root, 'projects'),
-      configPath: path.join(root, 'config.json'),
-      templatesPath: path.join(root, 'templates.json'),
-    });
+    const handle = await createDockServer(root);
     const { url } = await handle.listen(0, '127.0.0.1');
     const browser = await launchDockBrowser(t, chromePath);
     t.after(() => handle.close());
@@ -763,15 +750,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     }
 
     const tmpRoot = await makeTempDir('opentv-dock-popovers-');
-    const handle = await createServer({
-      port: 0,
-      host: '127.0.0.1',
-      projectsDir: path.join(tmpRoot, 'projects'),
-      configPath: path.join(tmpRoot, 'config.json'),
-      templatesPath: path.join(tmpRoot, 'templates.json'),
-      webDistDir: WEB_DIST_DIR,
-      enableWatcher: false,
-    });
+    const handle = await createDockServer(tmpRoot);
 
     // Exercise the configured Generate path. The run request is intercepted below.
     t.mock.method(handle.providers, 'listProviders', async () => [
@@ -1370,16 +1349,7 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
 
     const root = await makeTempDir('opentv-style-preset-sync-');
     useLocalTestAccount(t, root);
-    const handle = await createServer({
-      writeRuntimeState: false,
-      port: 0,
-      host: '127.0.0.1',
-      webDistDir: WEB_DIST_DIR,
-      enableWatcher: false,
-      projectsDir: path.join(root, 'projects'),
-      configPath: path.join(root, 'config.json'),
-      templatesPath: path.join(root, 'templates.json'),
-    });
+    const handle = await createDockServer(root, { writeRuntimeState: false });
     const { url } = await handle.listen(0, '127.0.0.1');
     const registerBrowser = dockCleanup(t, handle);
 
@@ -1630,5 +1600,35 @@ describe('NodeParamDock popover positioning & dismissal regressions (OPEND-7065,
     );
 
     assert.deepEqual(pageErrors, [], `Expected zero page errors, got: ${pageErrors.join('; ')}`);
+  });
+
+  it('guards unhydrated agent sessions and infers video/audio dock modes and presets', async (t) => {
+    const { useAppStore, server } = await loadCanvasStore(t);
+    t.mock.method(React, 'useSyncExternalStore', (_sub: unknown, read: () => unknown) => read());
+    const { NodeParamDock } = await server.ssrLoadModule('/src/components/canvas/NodeParamDock.tsx');
+    const { DockAudioSpecSection, hasActiveCanvasAgentTurn } = await server.ssrLoadModule('/src/components/canvas/DockAudioSpecSection.tsx');
+    const klingModel = { id: 'opendesign:kling-video-v4', name: 'kling-video-v4', displayName: 'Kling V4', providerId: 'opendesign-account', providerKind: 'opendesign-account', modality: 'video', available: true, categories: ['TEXT-TO-VIDEO', 'IMAGE-TO-VIDEO'], costTier: 'standard', supportedModes: ['text-to-video', 'image-to-video'], capabilities: { durations: [8, 10], defaultDuration: 10, resolutions: ['1080p'], defaultResolution: '1080p', defaultAspectRatio: '16:9', aspectRatios: ['16:9'] } };
+    const musicModel = { id: 'opendesign:music-studio', name: 'music-studio', displayName: 'Music Studio', providerId: 'opendesign-account', providerKind: 'opendesign-account', modality: 'audio', available: true, categories: ['TEXT-TO-MUSIC'], costTier: 'standard', supportedModes: ['text-to-music'] };
+    const imgNode = { id: 'img1', type: 'image' as const, position: { x: 0, y: 0 }, data: { label: 'Frame', nodeType: 'image' as const, status: 'completed' as const, outputAssets: [{ id: 'a1', kind: 'image' as const, name: 'f.png', relativePath: 'assets/f.png', createdAt: '' }] } };
+    const videoNode = { id: 'v1', type: 'video' as const, position: { x: 200, y: 0 }, data: { label: 'Shot', nodeType: 'video' as const, status: 'idle' as const, model: klingModel.id, providerId: 'opendesign-account', prompt: 'Dawn' } };
+    const i2vNode = { id: 'v2', type: 'video' as const, position: { x: 200, y: 80 }, data: { label: 'Shot2', nodeType: 'video' as const, status: 'idle' as const, model: klingModel.id, providerId: 'opendesign-account', prompt: 'Dusk' } };
+    const bgmNode = { id: 'm1', type: 'audio' as const, position: { x: 0, y: 120 }, data: { label: 'Score', nodeType: 'audio' as const, status: 'idle' as const, model: musicModel.id, providerId: 'opendesign-account', audioTrackKind: 'bgm' as const, prompt: 'Strings' } };
+    const doc = { id: 'c1', projectId: 'p1', name: 'Main', revision: 'rev-1', nodes: [imgNode, videoNode, i2vNode, bgmNode], edges: [{ id: 'e1', source: 'img1', target: 'v2' }] };
+    useAppStore.setState({
+      locale: 'zh-CN', bootstrapped: true, modelsLoaded: true, modelsStatus: 'ready', modelWarnings: [],
+      accountStatus: { mode: 'opendesign', signedIn: true, accountScope: 'ws-1', connectorInstalled: false, checkedAt: '' },
+      providers: [{ id: 'opendesign-account', kind: 'opendesign-account', name: 'OpenDesign', enabled: true, hasApiKey: true }], models: [klingModel, musicModel],
+      projects: [{ id: 'p1', name: 'P1', rootDir: '/tmp/p1', aspectRatio: '9:16', createdAt: '', updatedAt: '', canvases: [{ id: 'c1', name: 'Main' }] }],
+      activeProjectId: 'p1', activeCanvasId: 'c1', canvases: { 'p1:c1': doc }, refreshProjectAssets: async () => {}, refreshProjects: async () => {},
+    });
+    assert.deepEqual([hasActiveCanvasAgentTurn({ sessions: {}, agentTasks: [], jobs: [] }, 'p1', 'c1'), hasActiveCanvasAgentTurn({ sessions: { p1: [{ id: 's1', state: 'running', canvasId: 'c1', messages: [] }] }, agentTasks: [], jobs: [] }, 'p1', 'c1'), hasActiveCanvasAgentTurn({ sessions: { p1: [{ id: 's1', state: 'idle', textOnly: true, messages: [] }] }, agentTasks: [], jobs: [] }, 'p1', 'c1')], [true, true, false]);
+    assert.match(renderToStaticMarkup(React.createElement(NodeParamDock, { node: videoNode, embedded: true })), /16:9 · 1080P · 10s/);
+    const i2vHtml = renderToStaticMarkup(React.createElement(NodeParamDock, { node: i2vNode, embedded: true }));
+    assert.ok(/(?:首帧生视频|图生视频)/.test(i2vHtml) && !/>文生视频</.test(i2vHtml));
+    const bgmDockHtml = renderToStaticMarkup(React.createElement(NodeParamDock, { node: bgmNode, embedded: true }));
+    assert.ok(/背景音乐/.test(bgmDockHtml) && !/>语音配音</.test(bgmDockHtml));
+    const renderAudioSpec = (audioMode: 'text-to-music' | 'text-to-sfx') => renderToStaticMarkup(React.createElement(DockAudioSpecSection, { node: bgmNode, audioMode, supportsTtsVoice: false, effectiveModel: musicModel, onUpdateNode() {} }));
+    for (const sec of [15, 30, 60, 90, 120]) assert.match(renderAudioSpec('text-to-music'), new RegExp(`data-testid="dock-music-duration-${sec}"`));
+    for (const sec of [3, 5, 10, 15]) assert.match(renderAudioSpec('text-to-sfx'), new RegExp(`>${sec}s<`));
   });
 });

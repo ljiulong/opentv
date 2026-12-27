@@ -263,3 +263,107 @@ for (const both of [true, false]) {
     assert.ok(!calls.some(c => c.startsWith('order-')));
   });
 }
+
+test('runNode keeps video settings downgrade confirmation for stale pending receipts and blocks submission when declined', async t => {
+  const { store, api } = await loadUi(t);
+  const calls: string[] = [];
+  const happywanLite = {
+    id: 'opendesign:happywan-lite', name: 'happywan-lite', displayName: 'HappyWan Lite',
+    providerId: 'opendesign-account', providerKind: 'opendesign-account', modality: 'video',
+    available: true, categories: ['TEXT-TO-VIDEO'], costTier: 'standard', supportedModes: ['text-to-video'],
+    capabilities: { durations: [4], defaultDuration: 4, resolutions: ['480p'], defaultResolution: '480p', aspectRatios: ['9:16'], defaultAspectRatio: '9:16' },
+  };
+  const downgradeNode = film(happywanLite.id, { mode: 'text-to-video', durationSec: 8, resolution: '1080p', aspectRatio: '9:16' });
+  seed(store, downgradeNode, calls);
+  let dispatchedArgs: unknown[] | undefined;
+  let runCalls = 0;
+  api.runNode = async (...args: unknown[]) => {
+    runCalls += 1;
+    dispatchedArgs = args;
+    return { canvas: canvasOf(downgradeNode) };
+  };
+  const [current] = store.getState().projects as ProjectMetadata[];
+  // Studio still holds a pending receipt (serialized without take specs) that the server may have already marked failed.
+  const staleReceipt = order({
+    id: 'ord-stale-hw',
+    waitTimedOut: undefined,
+    inputKey: videoOrderInputKey(project, canvasOf(downgradeNode), downgradeNode),
+    take: { id: 't0', createdAt: '', prompt: 'neon rain', modelId: happywanLite.id },
+  });
+  store.setState({
+    locale: 'en-US',
+    models: [happywanLite],
+    providers: [{ id: 'opendesign-account', kind: 'opendesign-account', name: 'OpenDesign', enabled: true, hasApiKey: true }],
+    projects: [{ ...current, videoOrders: [staleReceipt] }],
+    requestConfirmation: async (message: string) => {
+      calls.push('confirm:' + message);
+      return false;
+    },
+  });
+
+  // Declining the downgrade confirmation prevents submission even with the stale pending receipt.
+  await store.getState().runNode('film');
+  assert.equal(runCalls, 0);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /video settings/i);
+  assert.match(calls[0], /8s 1080p → 4s 480p/);
+
+  // Accepting the downgrade confirmation followed by the generic charge warning submits with resolved specs.
+  calls.length = 0;
+  store.setState({
+    requestConfirmation: async (message: string) => {
+      calls.push('confirm:' + message);
+      return true;
+    },
+  });
+  await store.getState().runNode('film');
+  assert.equal(runCalls, 1);
+  assert.equal(calls.length, 2, calls.join('\n'));
+  assert.match(calls[0], /8s 1080p → 4s 480p/);
+  assert.deepEqual({ ...(dispatchedArgs?.[6] as Record<string, unknown>) }, { film: { durationSec: 4, resolution: '480p' } });
+
+  // Guaranteed recovery-only orders (e.g. waitTimedOut unchanged receipt) still recover directly without prompting.
+  calls.length = 0;
+  const recovered: string[] = [];
+  store.setState({
+    projects: [{ ...current, videoOrders: [{ ...staleReceipt, id: 'ord-recover-only', waitTimedOut: 'needs_reconciliation' }] }],
+    recoverVideoOrder: async (id: string) => { recovered.push(id); },
+  });
+  await store.getState().runNode('film');
+  assert.deepEqual(recovered, ['ord-recover-only']);
+  assert.equal(runCalls, 1);
+  assert.deepEqual(calls, []);
+});
+
+test('transient loadSessions failures release unhydrated auto-rebind guard without clearing hydrated sessions or dropping concurrent SSE loads', async t => {
+  const { store, api, vite } = await loadUi(t);
+  const { hasActiveCanvasAgentTurn } = await vite.ssrLoadModule('/src/components/canvas/DockAudioSpecSection.tsx');
+  assert.equal(hasActiveCanvasAgentTurn(store.getState(), 'p-fail', 'c1'), true);
+  t.mock.method(api, 'listAgentSessions', async () => { throw new Error('transient offline'); });
+  await store.getState().loadSessions('p-fail', 'c1');
+  assert.deepEqual(store.getState().sessions['p-fail'], []);
+  assert.equal(hasActiveCanvasAgentTurn(store.getState(), 'p-fail', 'c1'), false);
+
+  await store.getState().loadSessions('p-fail-proj');
+  assert.deepEqual(store.getState().sessions['p-fail-proj'], []);
+  assert.equal(hasActiveCanvasAgentTurn(store.getState(), 'p-fail-proj', 'c1'), false);
+
+  const existing = [{ id: 's1', projectId: 'p-fail', canvasId: 'c1', state: 'idle', messages: [], createdAt: '', updatedAt: '' }];
+  store.setState({ sessions: { ...store.getState().sessions, 'p-fail': existing } });
+  await store.getState().loadSessions('p-fail', 'c1');
+  assert.deepEqual(store.getState().sessions['p-fail'], existing);
+
+  // Project-level loadSessions must merge (not drop) the full list when a single-session SSE event arrives mid-flight.
+  let resolveLoad!: (list: unknown[]) => void;
+  api.listAgentSessions = () => new Promise(resolve => { resolveLoad = resolve; });
+  const inFlight = store.getState().loadSessions('p-concurrent');
+  const sseSession = { id: 's-sse', projectId: 'p-concurrent', canvasId: 'c1', agentId: 'custom', state: 'running', messages: [], createdAt: '2026-01-01T00:00:02Z', updatedAt: '2026-01-01T00:00:02Z' };
+  store.getState().handleAppEvent({ type: 'agent:session', projectId: 'p-concurrent', canvasId: 'c1', payload: { session: sseSession } });
+  resolveLoad([
+    { id: 's-old-1', projectId: 'p-concurrent', canvasId: 'c1', agentId: 'custom', state: 'idle', messages: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
+    { id: 's-old-2', projectId: 'p-concurrent', canvasId: 'c2', agentId: 'custom', state: 'idle', messages: [], createdAt: '2026-01-01T00:00:01Z', updatedAt: '2026-01-01T00:00:01Z' },
+  ]);
+  await inFlight;
+  const mergedIds = (store.getState().sessions['p-concurrent'] as Array<{ id: string }>).map(s => s.id).sort();
+  assert.deepEqual(mergedIds, ['s-old-1', 's-old-2', 's-sse']);
+});

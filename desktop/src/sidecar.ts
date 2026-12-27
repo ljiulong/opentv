@@ -129,6 +129,8 @@ function resolveDesktopAppBundlePath(
 }
 
 export class DesktopSidecarManager {
+  confirmLibrary?: () => Promise<void>;
+  private readonly projectsRevision?: number;
   private readonly projectsSource: ProjectsLocation['source'];
   private readonly diagnostics?: SidecarDiagnostics;
   private readonly storage?: DesktopStorage;
@@ -173,6 +175,7 @@ export class DesktopSidecarManager {
     appRoot: string;
     packaged?: boolean;
     projectsDir: string;
+    projectsRevision?: number;
     projectsSource?: ProjectsLocation['source'];
     preferredPort?: number;
     appVersion?: string;
@@ -190,6 +193,7 @@ export class DesktopSidecarManager {
     this.appRoot = options.appRoot;
     this.packaged = Boolean(options.packaged);
     this.projectsDir = options.projectsDir;
+    this.projectsRevision = options.projectsRevision;
     this.projectsSource = options.projectsSource ?? 'explicit';
     this.appVersion = options.appVersion?.trim() || undefined;
     this.isPackaged = options.isPackaged ?? true;
@@ -224,6 +228,8 @@ export class DesktopSidecarManager {
     return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null && !this.stopping);
   }
 
+  get intentionalStop() { return this.stopping; }
+
   async healthy() {
     if (!this.isRunning()) return false;
     const { origin, child } = this;
@@ -248,7 +254,7 @@ export class DesktopSidecarManager {
     this.stopping = false;
     const devUrl = process.env.OPENTV_DESKTOP_DEV_URL?.trim();
     const devApi = process.env.OPENTV_DESKTOP_API_URL?.trim();
-    if (!this.packaged && !desktopEnvironment?.candidate && devUrl && devApi) {
+    if (!this.confirmLibrary && !this.packaged && !desktopEnvironment?.candidate && devUrl && devApi) {
       this._appUrl = devUrl;
       this._origin = devApi;
       const { waitForDevServer } = await import('./sidecar-network.ts');
@@ -300,6 +306,7 @@ export class DesktopSidecarManager {
       HOST: '127.0.0.1',
       OPENTV_PROJECTS_DIR: this.projectsDir,
       OPENTV_PROJECTS_DIR_SOURCE: this.projectsSource,
+      OPENTV_PROJECTS_REVISION: this.projectsRevision?.toString(),
       OPENTV_API_ENV: API_ENV,
       ...(API_ENV === 'test' && process.env.OPENTV_PRISM_ENV !== 'off' ? { OPENTV_PRISM_ENV: 'dev' } : {}),
       ...(networkEnv.OPENTV_PRISM_PRICING_RESOURCE_ID?.trim()
@@ -407,7 +414,16 @@ export class DesktopSidecarManager {
     });
 
     try {
-      const result = await waitForSidecar(child, port ? 'http://127.0.0.1:' + port : '', this.packaged ? 90_000 : 45_000, signal);
+      let origin = port ? 'http://127.0.0.1:' + port : '';
+      const timeout = this.packaged ? 90_000 : 45_000;
+      if (this.confirmLibrary) {
+        origin = (await waitForSidecar(child, origin, timeout, signal, 'opentv:library-ready')).url;
+        if (this.child !== child || !this.isRunning()) throw new Error('Library service exited');
+        await this.confirmLibrary();
+        this.confirmLibrary = undefined;
+        child.send('opentv:library-confirmed');
+      }
+      const result = await waitForSidecar(child, origin, timeout, signal);
       if (this.child !== child || !this.isRunning()) throw sidecarFailure('cancelled', new Error('Sidecar startup cancelled'));
       this._origin = this._appUrl = result.url;
       this.sessionToken = result.apiToken;
@@ -441,7 +457,21 @@ export class DesktopSidecarManager {
 
   async quiesce(interrupt: boolean) {
     // The pause handler is installed just before the child announces its URL.
-    return (await import('./sidecarQuiesce.ts')).quiesce(this._origin ? this.child : null, interrupt);
+    const child = this._origin ? this.child : null;
+    const { quiesce, stopPaused } = await import('./sidecarQuiesce.ts');
+    const pause = await quiesce(child, interrupt);
+    return { ...pause, stopForSwitch: async () => {
+      if (interrupt || pause.state !== 'idle' || !child?.connected || child !== this.child || this.stopping) {
+        throw new Error('Sidecar changed');
+      }
+      this.stopping = true;
+      try {
+        return await stopPaused(child);
+      } catch (error) {
+        this.stopping = false;
+        throw error;
+      }
+    } };
   }
 
   async stop(timeoutMs = 3_500) {

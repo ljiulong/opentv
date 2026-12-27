@@ -1,13 +1,14 @@
+import { mkdir, writeFile } from '../projects/project-files.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { projectArchiveExtension } from '../../shared/asset-drop.ts';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentFileOperation, AgentPlanEntry, AspectRatio, CanvasNode } from '../../shared/types.ts';
 import { previewToolResult } from './turn-progress.ts';
 import { storedAsset } from '../projects/asset-paths.ts';
 import { createLocalPathRedactor } from '../projects/archive.ts';
-import { CANVAS_REVISION_PATTERN, CanvasRevisionConflictError } from '../projects/store.ts';
+import { CanvasRevisionConflictError } from '../projects/store.ts';
 import { diagnosticMessage, toolFailure } from '../mcp/tool-failure.ts';
 import type { TurnGuard } from './turn-guard.ts';
 import {
@@ -53,25 +54,6 @@ export function serializeWrite(projectId: string, run: () => Promise<OpenTvToolR
 
 function failure(text: string): OpenTvToolResult {
   return { isError: true, content: [{ type: 'text', text }] };
-}
-
-const LOCKED_CONFLICT_MESSAGE =
-  'Canvas revision conflict: the canvas changed outside this turn, so writes are closed for this turn. Stop and ask the user to send a new message.';
-const LOCKED_CONFLICT_HINT =
-  'The canvas changed outside this turn, so writes are closed for this turn. Do not re-read the canvas or retry writes; stop immediately and ask the user to send a new message.';
-
-function formatTurnLockedConflict(
-  base: { code?: unknown; expectedRevision?: unknown; currentRevision?: unknown },
-): Record<string, unknown> {
-  return {
-    error: LOCKED_CONFLICT_MESSAGE,
-    code: typeof base.code === 'string' ? base.code : 'CANVAS_REVISION_CONFLICT',
-    ...(typeof base.expectedRevision === 'string' && CANVAS_REVISION_PATTERN.test(base.expectedRevision)
-      ? { expectedRevision: base.expectedRevision } : {}),
-    ...(typeof base.currentRevision === 'string' && CANVAS_REVISION_PATTERN.test(base.currentRevision)
-      ? { currentRevision: base.currentRevision } : {}),
-    hint: LOCKED_CONFLICT_HINT,
-  };
 }
 
 // Stop waiting immediately, but keep the actual write in the queue until it settles.
@@ -395,9 +377,6 @@ export function createOpenTvAgentTools(deps: McpDeps): OpenTvAgentTool[] {
             signal?.throwIfAborted();
             const payload = await callOpenTvMcpTool(name, args, local);
             signal?.throwIfAborted();
-            if (payload.isError && deps.turn?.revisionConflict && payload.structuredContent?.code === 'CANVAS_REVISION_CONFLICT') {
-              return failure(sanitize(JSON.stringify(formatTurnLockedConflict(payload.structuredContent), null, 2)));
-            }
             if (before && !payload.isError) ctx.rememberDeletion?.(before, String(args.nodeId));
             if (!payload.isError) ctx.recordResult?.(name, payload.structuredContent);
             return await toResult(name, payload, local, projectId, sanitize);
@@ -483,9 +462,7 @@ export async function createPiExtraTools(opts: PiExtraToolsOptions): Promise<Ope
             return { content: [{ type: 'text' as const, text }] };
           } catch (error) {
             if (error instanceof CanvasRevisionConflictError) {
-              const text = error.turnLocked
-                ? sanitize(JSON.stringify(formatTurnLockedConflict(error), null, 2))
-                : sanitize(toolFailure(error, diagnosticMessage(error, true), {}).content.map(part => part.text).join('\n'));
+              const text = sanitize(toolFailure(error, diagnosticMessage(error, true), {}).content.map(part => part.text).join('\n'));
               return failure(text);
             }
             throw error;

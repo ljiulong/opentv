@@ -79,10 +79,10 @@ test('adaptation handles rejected connected first frames', async t => {
           shots: [{ title: 'Test shot', dialogue: '', durationSec: 5, characterIds: [] }] },
       }) });
     });
-    async function open() {
+    async function open(ready = '.adp-prod-shot-err') {
       await studio.store.updateCanvas(project.id, canvas.id, graph);
       await page.goto(url + '/remake?session=review&run=run');
-      await page.waitForSelector('.adp-prod-shot-err');
+      await page.waitForSelector(ready);
     }
     const inspect = '.adp-prod-error-bar button';
     const notice = inputImageNotice['zh-CN'];
@@ -106,8 +106,11 @@ test('adaptation handles rejected connected first frames', async t => {
     await t.test('a recovered image rejection asks for a replacement instead of a reshoot', async () => {
       node.data.lastJobId = 'order';
       node.data.errorMessage = 'Video order still pending confirmation';
-      await open();
-      await page.locator('[data-testid="adapt-recover-video"]').click();
+      // The pending order replaces the transient shot error as soon as the project loads.
+      const recover = '[data-testid="adapt-recover-video"]';
+      await open(recover);
+      assert.equal(await page.$('.adp-prod-shot-err'), null);
+      await page.locator(recover).click();
       await page.waitForFunction(text => document.body.innerText.includes(text) || document.body.innerText.includes('可重新拍摄'), {}, notice);
       const body = await page.evaluate(() => document.body.innerText);
       assert.deepEqual({ replace: body.includes(notice), reshoot: body.includes('可重新拍摄') }, { replace: true, reshoot: false });

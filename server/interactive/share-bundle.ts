@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { InteractiveStoryDocument, ValidationReport } from '../../shared/interactive-types.ts';
 import { runCommand } from '../child-processes.ts';
-import { resolveMediaBinaries } from '../media/ffmpeg.ts';
+import { probeEncoder, resolveMediaBinaries } from '../media/ffmpeg.ts';
 import type { ProjectStore } from '../projects/store.ts';
 import { portableJson } from './exporter-assets.ts';
 import copy from './exporter-copy.json' with { type: 'json' };
@@ -271,6 +271,12 @@ const SHARE_MEDIA_RUNTIME_SCRIPT = `
   });
 `;
 
+export function shareVideoCodecArgs(encoder: string): string[] {
+  return encoder === 'libx264'
+    ? ['-c:v', 'libx264', '-preset', 'medium', '-crf', '25']
+    : ['-c:v', encoder, '-b:v', '2500k', '-maxrate', '3000k', '-bufsize', '6000k'];
+}
+
 async function optimizeShareMediaBytes(
   ffmpeg: string | null,
   input: { mime: string; bytes: Buffer },
@@ -286,11 +292,12 @@ async function optimizeShareMediaBytes(
     const inFile = path.join(tempDir, `in.${ext}`);
     const outFile = path.join(tempDir, isVideo ? 'out.mp4' : 'out.webp');
     await writeFile(inFile, input.bytes);
+    const videoCodecArgs = isVideo ? shareVideoCodecArgs(await probeEncoder(ffmpeg)) : [];
     const args = isVideo
       ? [
           '-nostats', '-loglevel', 'error', '-y', '-i', inFile,
           '-vf', "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-          '-c:v', 'libx264', '-preset', 'medium', '-crf', '25', '-pix_fmt', 'yuv420p',
+          ...videoCodecArgs, '-pix_fmt', 'yuv420p',
           '-movflags', '+faststart', '-c:a', 'aac', '-b:a', '96k', outFile,
         ]
       : ['-nostats', '-loglevel', 'error', '-y', '-i', inFile, '-c:v', 'libwebp', '-quality', '82', outFile];

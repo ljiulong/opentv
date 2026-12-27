@@ -123,7 +123,13 @@ export function resolveChromeBinary(configuredPath = baseEnv.CHROME_PATH): strin
     try {
       if (!existsSync(candidate)) continue;
       const stats = statSync(candidate);
-      if (stats.isFile() && executableNames.includes(candidate.split(/[\\/]/).pop() ?? '')) return candidate;
+      if (stats.isFile()) {
+        // Only an explicit file may be a custom launcher. Directory discovery
+        // still requires a recognized browser name.
+        const launcher = platform === 'win32' ? /\.exe$/i.test(candidate) : (stats.mode & 0o111) !== 0;
+        if (candidate === configuredPath && launcher) return candidate;
+        if (executableNames.includes(candidate.split(/[\\/]/).pop() ?? '')) return candidate;
+      }
       if (!stats.isDirectory()) continue;
       const binary = findInDirectory(candidate);
       if (binary) return binary;

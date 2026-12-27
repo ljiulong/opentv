@@ -11,6 +11,14 @@ after(() => {
   for (const profile of profiles) assert.equal(existsSync(profile), false);
 });
 
+test('an explicit executable Chrome launcher may have a custom filename', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chrome launcher-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const launcher = join(dir, process.platform === 'win32' ? 'custom-browser.exe' : 'custom-browser');
+  writeFileSync(launcher, '', { mode: 0o755 });
+  assert.equal(resolveChromeBinary(launcher), launcher);
+});
+
 test('Linux browser discovery accepts Chrome for Testing and system launcher names', {
   skip: process.platform !== 'linux',
 }, t => {

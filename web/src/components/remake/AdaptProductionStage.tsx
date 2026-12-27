@@ -20,9 +20,9 @@ import Volume2 from 'open-design-ui/icons/volume-up-line';
 import Wand2 from 'open-design-ui/icons/magic-line';
 import { Alert } from 'open-design-ui/alert';
 import { Button } from 'open-design-ui/button';
-import type { AdaptWorkflowResult } from '@shared/remake-types';
-import type { AdaptProductionSettings, CanvasDocument, CanvasNode, StoryEntity } from '@shared/types';
-import { audioModeLocked, configureProduction, editedPortraitRisk, readProduction, directVideoLocked, supportsDirectVideo } from '@shared/adapt-production';
+import type { AdaptProductionConfig, AdaptWorkflowResult } from '@shared/remake-types';
+import type { CanvasDocument, CanvasNode, StoryEntity } from '@shared/types';
+import { audioModeLocked, editedPortraitRisk, readProduction, directVideoLocked, supportsDirectVideo } from '@shared/adapt-production';
 import { episodeLimitWarning, planShotTiming } from '@shared/adapt-timing';
 import { sanitizeUserErrorMessage } from '@shared/media-limit';
 import { api, ApiError } from '../../api/client';
@@ -38,13 +38,19 @@ import { inputImageNotice } from '../../i18n/content-policy';
 import { imagineArtFailure, formatUserError, adaptationMediaError, isContentSafetyError } from '../../utils/errorDisplay';
 import { videoOrders } from '../../i18n/video-orders';
 import { ProductionSettings, useProductionModels } from './ProductionSettings';
+import { isActiveCanvasJob, saveStageProductionSettings, type ImageModelChoice, type StageFieldVersions, type StageSettingsUpdateMeta } from './stage-settings-sync';
+import { usePendingStageImageSync } from './usePendingStageImageSync';
 import { isNodeDone, nodePrimaryAssetUrl, ShotOrderChoice, shotRecoveries, switchedOrderError, switchedShotOrder, type ShotRecovery } from './ShotOrderChoice';
 
 interface AdaptProductionStageProps {
   analysisId?: string;
   workflow: AdaptWorkflowResult;
   liveCast?: boolean;
-  onSettings: (next: AdaptProductionSettings) => void;
+  pendingImageChoice?: ImageModelChoice | null;
+  getImageVersion?: () => number;
+  getSettingsVersions?: () => StageFieldVersions;
+  draftSyncError?: string | null; retryingDraftSync?: boolean; onRetryDraftSync?: () => void;
+  onSettings: (next: AdaptProductionConfig, source?: 'init' | 'user' | 'sync', meta?: StageSettingsUpdateMeta) => void;
   copiedBrief: boolean;
   onOpenCanvas: () => void;
   onOpenStoryboard: () => void;
@@ -109,12 +115,9 @@ function submissionError(err: unknown) {
 }
 
 export function AdaptProductionStage({
-  analysisId, workflow, liveCast = false,
-  onSettings,
-  copiedBrief,
-  onOpenCanvas, onOpenStoryboard, onOpenDraft,
-  onCopyBrief,
-  onAdaptAgain,
+  analysisId, workflow, liveCast = false, pendingImageChoice, getImageVersion, getSettingsVersions,
+  draftSyncError, retryingDraftSync, onRetryDraftSync, onSettings, copiedBrief,
+  onOpenCanvas, onOpenStoryboard, onOpenDraft, onCopyBrief, onAdaptAgain,
 }: AdaptProductionStageProps) {
   const locale = useAppStore(s => s.locale);
   const catalog = useProductionModels();
@@ -156,15 +159,9 @@ export function AdaptProductionStage({
     proposal?: { summary: string; action: string; prompt: string }; error?: string;
   }>();
   const mountedRef = useRef(true);
-  const onSettingsRef = useRef(onSettings);
-  onSettingsRef.current = onSettings;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const callbacksRef = useRef({ onSettings, getImageVersion, getSettingsVersions });
+  callbacksRef.current = { onSettings, getImageVersion, getSettingsVersions };
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const refreshCanvas = useCallback(async () => {
     try {
@@ -173,12 +170,7 @@ export function AdaptProductionStage({
         api.listJobs(workflow.projectId).catch(() => []),
       ]);
       const project = next.consistencyLock?.locked ? (await api.getProject(workflow.projectId)).project : undefined;
-      const activeJobs = jobs.filter(
-        (j) =>
-          j.projectId === workflow.projectId &&
-          (!j.canvasId || j.canvasId === workflow.canvasId) &&
-          (j.status === 'running' || j.status === 'queued'),
-      );
+      const activeJobs = jobs.filter((j) => isActiveCanvasJob(j, workflow.projectId, workflow.canvasId));
       const hasActiveJob = activeJobs.length > 0;
       if (mountedRef.current) {
         const starts = activeJobs.map(job => Date.parse(job.startedAt)).filter(Number.isFinite);
@@ -215,12 +207,12 @@ export function AdaptProductionStage({
     setReviewing(undefined);
     setBusyNodeId(null);
     void refreshCanvas().then((res) => {
-      if (mountedRef.current && res?.canvas) onSettingsRef.current(readProduction(res.canvas.nodes));
+      if (mountedRef.current && res?.canvas) callbacksRef.current.onSettings(readProduction(res.canvas.nodes), 'init');
     });
   }, [workflow.projectId, workflow.canvasId, refreshCanvas]);
 
   const hasRunningNode = useMemo(
-    () => (canvas?.nodes ?? []).some((n) => n.data.status === 'running'),
+    () => (canvas?.nodes ?? []).some((n) => n.data.status === 'running' || n.data.status === 'queued'),
     [canvas],
   );
   const isGenerating = runningMode !== 'idle' || busyNodeId !== null || serverRunning || hasRunningNode;
@@ -285,6 +277,14 @@ export function AdaptProductionStage({
   }, [canvas]);
 
   const settings = readProduction(canvas?.nodes ?? []);
+  const displaySettings = usePendingStageImageSync({
+    canvas, settings, busy, cancelling, workflow, pendingImageChoice,
+    videoModels: catalog.videoModel, voiceoverLabel: shotNames[locale].voiceover, mountedRef,
+    onSyncStart: () => setSavingSettings(true), onSyncEnd: () => { if (mountedRef.current) setSavingSettings(false); },
+    onCanvasUpdated: (doc) => setCanvas(doc), onSynced: (prod) => callbacksRef.current.onSettings(prod, 'sync'),
+    onBusyDetected: () => { void refreshCanvas(); },
+    onError: (err) => pushToast(remakeErrorMessage(err, t.openFailed), 'error'),
+  });
   const direct = Boolean(settings.directVideo);
   const portraitRisk = editedPortraitRisk(settings.videoModel, liveCast, direct);
   const autoRisk = portraitRisk && settings.videoModelMode === 'auto';
@@ -327,18 +327,20 @@ export function AdaptProductionStage({
   const blockedShot = shotCards.find(c => needsRevision(c.vidNode) || needsRevision(c.imgNode) || needsRevision(c.ttsNode));
   const editorNode = nodeMap.get('adapt-editor');
   const { videoModel: activeVideoModel, imageModel: activeImageModel, burnSubtitles: activeBurnSubtitles } = settings;
-  const changeSettings = async (next: AdaptProductionSettings) => {
+  const changeSettings = async (next: AdaptProductionConfig) => {
     if (busy || !canvas) return;
     setSavingSettings(true);
     try {
-      const latest = await api.getCanvas(workflow.projectId, workflow.canvasId);
-      configureProduction(latest, workflow, next, catalog.videoModel.find(m => m.id === next.videoModel), shotNames[locale].voiceover);
-      const saved = await api.saveCanvas(workflow.projectId, latest);
-      if (mountedRef.current) {
-        setStageError(null);
-        setCanvas(saved);
-        onSettings(next);
-      }
+      const res = await saveStageProductionSettings({
+        next, displayed: displaySettings, workflow, videoModels: catalog.videoModel, voiceoverLabel: shotNames[locale].voiceover,
+        getImageVersion: () => callbacksRef.current.getImageVersion?.(),
+        getSettingsVersions: () => callbacksRef.current.getSettingsVersions?.(),
+        getCanvas: () => api.getCanvas(workflow.projectId, workflow.canvasId),
+        saveCanvas: (doc) => api.saveCanvas(workflow.projectId, doc),
+      });
+      if (!res) return;
+      callbacksRef.current.onSettings(res.applied, 'user', { ...res.meta, mounted: mountedRef.current });
+      if (mountedRef.current) { setStageError(null); setCanvas(res.saved); }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '保存设置失败，请重试。', 'error');
       await refreshCanvas();
@@ -624,9 +626,9 @@ export function AdaptProductionStage({
     const image = source.nodes.find(n => n.id === 'adapt-shot-' + number + '-img');
     const video = source.nodes.find(n => n.id === 'adapt-shot-' + number + '-vid');
     if (!image || !video || !source.revision) return;
-    const model = readProduction(source.nodes).imageModel;
+    const prod = readProduction(source.nodes);
     void handleRunSingleNode(choice === 'redraw' ? image.id : video.id, choice === 'redraw' ? {
-      ...(model ? { model } : {}),
+      ...(prod.imageModel ? { model: prod.imageModel } : {}), ...(prod.imageProviderId ? { providerId: prod.imageProviderId } : {}),
       prompt: [image.data.prompt, correction && '本次首帧调整（以此为准）：' + correction].filter(Boolean).join('\n'),
     } : undefined, scope ? { scope, revision: source.revision } : undefined);
   };
@@ -679,12 +681,7 @@ export function AdaptProductionStage({
     setCancelling(true);
     try {
       const jobs = await api.listJobs(workflow.projectId);
-      const activeJobs = jobs.filter(
-        (j) =>
-          j.projectId === workflow.projectId &&
-          (!j.canvasId || j.canvasId === workflow.canvasId) &&
-          (j.status === 'running' || j.status === 'queued'),
-      );
+      const activeJobs = jobs.filter((j) => isActiveCanvasJob(j, workflow.projectId, workflow.canvasId));
       await Promise.all(activeJobs.map((j) => api.cancelJob(j.id, workflow.projectId).catch(() => undefined)));
     } finally {
       await refreshCanvas();
@@ -889,7 +886,7 @@ export function AdaptProductionStage({
           <div className="adp-row">
             {canvas && <ProductionSettings stage="prod" liveCast={liveCast}
               sceneDurations={workflow.shots.some(s => s.lines) ? workflow.shots.map(s => s.requestedDurationSec ?? s.durationSec) : undefined}
-              onOpenDraft={onOpenDraft} sourceLocked={!canSwitchSource} list={catalog} value={settings} busy={busy} excluded={denied}
+              onOpenDraft={onOpenDraft} sourceLocked={!canSwitchSource} list={catalog} value={displaySettings} busy={busy} excluded={denied}
               locked={audioModeLocked(canvas.nodes)} onChange={next => void changeSettings(next)} />}
             <Button type="button" variant="ghost" size="md" onClick={onOpenStoryboard}>
               分镜表
@@ -971,6 +968,10 @@ export function AdaptProductionStage({
         {stageError && !(pendingCheck && stageError.includes('首帧待确认')) && (
           <Alert variant="error" description={stageError} />
         )}
+        {draftSyncError && (
+          <Alert variant="error" data-testid="adapt-draft-sync-error" description={draftSyncError}
+            action={onRetryDraftSync && <Button type="button" variant="secondary" size="sm" loading={retryingDraftSync} data-testid="adapt-retry-draft-sync" onClick={onRetryDraftSync}>{t.retryDraftSync}</Button>} />
+        )}
 
         {stats.failedNodes.length > 0 && !pendingCheck && !busy && !recovery && (
           <div className="adp-prod-error-bar">
@@ -986,7 +987,7 @@ export function AdaptProductionStage({
             </div>
             {failedPrep && canSwitchSource && directAvailable && (
               <Button type="button" variant="secondary" size="sm" data-testid="adapt-switch-direct"
-                onClick={() => void changeSettings({ ...settings, directVideo: true })}>
+                onClick={() => void changeSettings({ ...displaySettings, directVideo: true })}>
                 切换为文生视频
               </Button>
             )}
@@ -1374,14 +1375,12 @@ export function AdaptProductionStage({
                         size="sm"
                         icon={<ImageGenerate size={13} aria-hidden="true" />}
                         disabled={busy}
-                        onClick={() =>
-                          void handleRunSingleNode(
-                            imgNode.id,
-                            activeImageModel && activeImageModel !== imgNode.data.model
-                              ? { model: activeImageModel }
-                              : undefined,
-                          )
-                        }
+                        onClick={() => void handleRunSingleNode(
+                          imgNode.id,
+                          (activeImageModel && activeImageModel !== imgNode.data.model) || (settings.imageProviderId && settings.imageProviderId !== imgNode.data.providerId)
+                            ? { ...(activeImageModel ? { model: activeImageModel } : {}), ...(settings.imageProviderId ? { providerId: settings.imageProviderId } : {}) }
+                            : undefined,
+                        )}
                       >
                         先画这一镜首帧
                       </Button>

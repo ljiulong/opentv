@@ -1,0 +1,387 @@
+{
+  "id": "tpl-leave-a-light-on",
+  "name": "为我留盏灯 · 四语配音",
+  "description": "夜航的船长给家人留下一句语音。在主分镜里替换方括号内的角色和场景，四个版本共用一条五秒底片。改词时同时编辑该语言的配音和字幕分镜，分别导出英、日、韩、西语口型同步的竖屏短片。字幕直接烧录在画面中。",
+  "category": "lipsync",
+  "kind": "video",
+  "aspectRatio": "9:16",
+  "author": "nateEc",
+  "badge": "四语配音",
+  "estCost": "~$0.16",
+  "durationLabel": "4 × 5s",
+  "posterGradient": "linear-gradient(138deg, #061727 0%, #11424a 49%, #986132 100%)",
+  "posterAccent": "#ffcf87",
+  "posterTag": "夜航归家",
+  "tags": [
+    "多语言",
+    "口型同步",
+    "配音",
+    "烧录字幕"
+  ],
+  "i18n": {
+    "en-US": {
+      "name": "Leave a Light On · Four Dubs",
+      "description": "A ferry captain sends one message home. Replace the bracketed lead and setting in the master shot. Four cuts share one five-second take. Edit each voice line and its matching caption together. Export separate English, Japanese, Korean and Spanish lip-sync videos with burned-in subtitles.",
+      "badge": "Four dubs",
+      "posterTag": "NIGHT CROSSING",
+      "tags": [
+        "localization",
+        "lip-sync",
+        "dubbing",
+        "burned-in captions"
+      ]
+    }
+  },
+  "createdAt": "2026-12-27T00:00:00.000+08:00",
+  "nodes": [
+    {
+      "id": "board",
+      "type": "text",
+      "position": { "x": 80, "y": 1730 },
+      "data": {
+        "label": "主分镜 · Master shot",
+        "nodeType": "text",
+        "status": "idle",
+        "prompt": "A [ferry captain in a navy raincoat] leaving a message for family from [the wheelhouse at night]. Eye-level chest-up close-up facing us. A warm reading light on one cheek, cool harbor lights out of focus through rain on the window. Quiet relief. One adult only."
+      }
+    },
+    {
+      "id": "still",
+      "type": "image",
+      "position": { "x": 640, "y": 1590 },
+      "data": {
+        "label": "首帧 · Portrait",
+        "nodeType": "image",
+        "status": "idle",
+        "model": "google/nano-banana-3/text-to-image",
+        "mode": "text-to-image",
+        "aspectRatio": "9:16",
+        "prompt": "Vertical cinematic portrait. Center the face in the upper half, eyes on camera, mouth unobstructed and at rest. Leave the lower quarter dark and clear for captions. No lettering, logos or subtitles."
+      }
+    },
+    {
+      "id": "take",
+      "type": "video",
+      "position": { "x": 1220, "y": 1590 },
+      "data": {
+        "label": "共用底片 · Shared take",
+        "nodeType": "video",
+        "status": "idle",
+        "model": "minimax/h3-developer/image-to-video",
+        "mode": "image-to-video",
+        "aspectRatio": "9:16",
+        "resolution": "720p",
+        "durationSec": 5,
+        "prompt": "One locked close-up. The subject holds eye contact, blinks once, then gives a tiny nod as a light passes across the glass. Keep the mouth visible and at rest for dubbing. No dialogue, music, camera moves, cuts or text."
+      }
+    },
+    {
+      "id": "en-captions",
+      "type": "script",
+      "position": { "x": 1150, "y": 60 },
+      "data": {
+        "label": "EN · 字幕",
+        "nodeType": "script",
+        "status": "idle",
+        "mode": "manual",
+        "autoCreateWorkflow": false,
+        "aspectRatio": "9:16",
+        "prompt": "Leave the light on. I’m almost home.",
+        "scriptShots": [
+          {
+            "id": "en-line",
+            "subtitleSource": "dialogue",
+            "index": 1,
+            "title": "EN · Homeward",
+            "scene": "A single message home.",
+            "visualPrompt": "Keep the master take and framing.",
+            "dialogue": "Leave the light on. I’m almost home.",
+            "durationSec": 5
+          }
+        ]
+      }
+    },
+    {
+      "id": "en-voice",
+      "type": "audio",
+      "position": { "x": 1170, "y": 412 },
+      "data": {
+        "label": "EN · 配音",
+        "nodeType": "audio",
+        "status": "idle",
+        "model": "google/gemini-2.5-flash-tts",
+        "mode": "text-to-speech",
+        "voiceId": "Kore",
+        "speakerVoice": "Kore",
+        "audioTrackKind": "voiceover",
+        "dialogueText": "Leave the light on. I’m almost home.",
+        "prompt": "Leave the light on. I’m almost home."
+      }
+    },
+    {
+      "id": "en-sync",
+      "type": "video",
+      "position": { "x": 2070, "y": 98 },
+      "data": {
+        "label": "EN · 口型同步",
+        "nodeType": "video",
+        "status": "idle",
+        "model": "veed/lipsync",
+        "mode": "lipsync",
+        "aspectRatio": "9:16",
+        "prompt": "Match the visible speaker to the supplied recording. Preserve framing and background. No on-screen text."
+      }
+    },
+    {
+      "id": "en-cut",
+      "type": "editor",
+      "position": { "x": 2660, "y": 98 },
+      "data": {
+        "label": "EN · 成片",
+        "nodeType": "editor",
+        "status": "idle",
+        "aspectRatio": "9:16",
+        "resolution": "720p",
+        "fps": 24,
+        "keepClipAudio": true,
+        "burnSubtitles": true
+      }
+    },
+    {
+      "id": "ja-captions",
+      "type": "script",
+      "position": { "x": 1150, "y": 820 },
+      "data": {
+        "label": "JA · 字幕",
+        "nodeType": "script",
+        "status": "idle",
+        "mode": "manual",
+        "autoCreateWorkflow": false,
+        "aspectRatio": "9:16",
+        "prompt": "明かりを消さないで。もうすぐ着くよ。",
+        "scriptShots": [
+          {
+            "id": "ja-line",
+            "subtitleSource": "dialogue",
+            "index": 1,
+            "title": "JA · Homeward",
+            "scene": "A single message home.",
+            "visualPrompt": "Keep the master take and framing.",
+            "dialogue": "明かりを消さないで。もうすぐ着くよ。",
+            "durationSec": 5
+          }
+        ]
+      }
+    },
+    {
+      "id": "ja-voice",
+      "type": "audio",
+      "position": { "x": 1170, "y": 1172 },
+      "data": {
+        "label": "JA · 配音",
+        "nodeType": "audio",
+        "status": "idle",
+        "model": "google/gemini-2.5-flash-tts",
+        "mode": "text-to-speech",
+        "voiceId": "Kore",
+        "speakerVoice": "Kore",
+        "audioTrackKind": "voiceover",
+        "dialogueText": "明かりを消さないで。もうすぐ着くよ。",
+        "prompt": "明かりを消さないで。もうすぐ着くよ。"
+      }
+    },
+    {
+      "id": "ja-sync",
+      "type": "video",
+      "position": { "x": 2070, "y": 858 },
+      "data": {
+        "label": "JA · 口型同步",
+        "nodeType": "video",
+        "status": "idle",
+        "model": "veed/lipsync",
+        "mode": "lipsync",
+        "aspectRatio": "9:16",
+        "prompt": "Match the visible speaker to the supplied recording. Preserve framing and background. No on-screen text."
+      }
+    },
+    {
+      "id": "ja-cut",
+      "type": "editor",
+      "position": { "x": 2660, "y": 858 },
+      "data": {
+        "label": "JA · 成片",
+        "nodeType": "editor",
+        "status": "idle",
+        "aspectRatio": "9:16",
+        "resolution": "720p",
+        "fps": 24,
+        "keepClipAudio": true,
+        "burnSubtitles": true
+      }
+    },
+    {
+      "id": "ko-captions",
+      "type": "script",
+      "position": { "x": 1150, "y": 2370 },
+      "data": {
+        "label": "KO · 字幕",
+        "nodeType": "script",
+        "status": "idle",
+        "mode": "manual",
+        "autoCreateWorkflow": false,
+        "aspectRatio": "9:16",
+        "prompt": "불을 켜 둬. 곧 도착해.",
+        "scriptShots": [
+          {
+            "id": "ko-line",
+            "subtitleSource": "dialogue",
+            "index": 1,
+            "title": "KO · Homeward",
+            "scene": "A single message home.",
+            "visualPrompt": "Keep the master take and framing.",
+            "dialogue": "불을 켜 둬. 곧 도착해.",
+            "durationSec": 5
+          }
+        ]
+      }
+    },
+    {
+      "id": "ko-voice",
+      "type": "audio",
+      "position": { "x": 1170, "y": 2722 },
+      "data": {
+        "label": "KO · 配音",
+        "nodeType": "audio",
+        "status": "idle",
+        "model": "google/gemini-2.5-flash-tts",
+        "mode": "text-to-speech",
+        "voiceId": "Kore",
+        "speakerVoice": "Kore",
+        "audioTrackKind": "voiceover",
+        "dialogueText": "불을 켜 둬. 곧 도착해.",
+        "prompt": "불을 켜 둬. 곧 도착해."
+      }
+    },
+    {
+      "id": "ko-sync",
+      "type": "video",
+      "position": { "x": 2070, "y": 2408 },
+      "data": {
+        "label": "KO · 口型同步",
+        "nodeType": "video",
+        "status": "idle",
+        "model": "veed/lipsync",
+        "mode": "lipsync",
+        "aspectRatio": "9:16",
+        "prompt": "Match the visible speaker to the supplied recording. Preserve framing and background. No on-screen text."
+      }
+    },
+    {
+      "id": "ko-cut",
+      "type": "editor",
+      "position": { "x": 2660, "y": 2408 },
+      "data": {
+        "label": "KO · 成片",
+        "nodeType": "editor",
+        "status": "idle",
+        "aspectRatio": "9:16",
+        "resolution": "720p",
+        "fps": 24,
+        "keepClipAudio": true,
+        "burnSubtitles": true
+      }
+    },
+    {
+      "id": "es-captions",
+      "type": "script",
+      "position": { "x": 1150, "y": 3130 },
+      "data": {
+        "label": "ES · 字幕",
+        "nodeType": "script",
+        "status": "idle",
+        "mode": "manual",
+        "autoCreateWorkflow": false,
+        "aspectRatio": "9:16",
+        "prompt": "Deja la luz encendida. Ya casi llego.",
+        "scriptShots": [
+          {
+            "id": "es-line",
+            "subtitleSource": "dialogue",
+            "index": 1,
+            "title": "ES · Homeward",
+            "scene": "A single message home.",
+            "visualPrompt": "Keep the master take and framing.",
+            "dialogue": "Deja la luz encendida. Ya casi llego.",
+            "durationSec": 5
+          }
+        ]
+      }
+    },
+    {
+      "id": "es-voice",
+      "type": "audio",
+      "position": { "x": 1170, "y": 3482 },
+      "data": {
+        "label": "ES · 配音",
+        "nodeType": "audio",
+        "status": "idle",
+        "model": "google/gemini-2.5-flash-tts",
+        "mode": "text-to-speech",
+        "voiceId": "Kore",
+        "speakerVoice": "Kore",
+        "audioTrackKind": "voiceover",
+        "dialogueText": "Deja la luz encendida. Ya casi llego.",
+        "prompt": "Deja la luz encendida. Ya casi llego."
+      }
+    },
+    {
+      "id": "es-sync",
+      "type": "video",
+      "position": { "x": 2070, "y": 3168 },
+      "data": {
+        "label": "ES · 口型同步",
+        "nodeType": "video",
+        "status": "idle",
+        "model": "veed/lipsync",
+        "mode": "lipsync",
+        "aspectRatio": "9:16",
+        "prompt": "Match the visible speaker to the supplied recording. Preserve framing and background. No on-screen text."
+      }
+    },
+    {
+      "id": "es-cut",
+      "type": "editor",
+      "position": { "x": 2660, "y": 3168 },
+      "data": {
+        "label": "ES · 成片",
+        "nodeType": "editor",
+        "status": "idle",
+        "aspectRatio": "9:16",
+        "resolution": "720p",
+        "fps": 24,
+        "keepClipAudio": true,
+        "burnSubtitles": true
+      }
+    }
+  ],
+  "edges": [
+    { "id": "board-to-still", "source": "board", "sourceHandle": "out_text", "target": "still", "targetHandle": "prompt" },
+    { "id": "still-to-take", "source": "still", "sourceHandle": "out_image", "target": "take", "targetHandle": "first_frame" },
+    { "id": "take-to-en-sync", "source": "take", "sourceHandle": "out_video", "target": "en-sync", "targetHandle": "video" },
+    { "id": "en-voice-to-en-sync", "source": "en-voice", "sourceHandle": "out_audio", "target": "en-sync", "targetHandle": "audio" },
+    { "id": "en-captions-to-en-sync", "source": "en-captions", "sourceHandle": "out_text", "target": "en-sync", "targetHandle": "prompt" },
+    { "id": "en-sync-to-en-cut", "source": "en-sync", "sourceHandle": "out_video", "target": "en-cut", "targetHandle": "video" },
+    { "id": "take-to-ja-sync", "source": "take", "sourceHandle": "out_video", "target": "ja-sync", "targetHandle": "video" },
+    { "id": "ja-voice-to-ja-sync", "source": "ja-voice", "sourceHandle": "out_audio", "target": "ja-sync", "targetHandle": "audio" },
+    { "id": "ja-captions-to-ja-sync", "source": "ja-captions", "sourceHandle": "out_text", "target": "ja-sync", "targetHandle": "prompt" },
+    { "id": "ja-sync-to-ja-cut", "source": "ja-sync", "sourceHandle": "out_video", "target": "ja-cut", "targetHandle": "video" },
+    { "id": "take-to-ko-sync", "source": "take", "sourceHandle": "out_video", "target": "ko-sync", "targetHandle": "video" },
+    { "id": "ko-voice-to-ko-sync", "source": "ko-voice", "sourceHandle": "out_audio", "target": "ko-sync", "targetHandle": "audio" },
+    { "id": "ko-captions-to-ko-sync", "source": "ko-captions", "sourceHandle": "out_text", "target": "ko-sync", "targetHandle": "prompt" },
+    { "id": "ko-sync-to-ko-cut", "source": "ko-sync", "sourceHandle": "out_video", "target": "ko-cut", "targetHandle": "video" },
+    { "id": "take-to-es-sync", "source": "take", "sourceHandle": "out_video", "target": "es-sync", "targetHandle": "video" },
+    { "id": "es-voice-to-es-sync", "source": "es-voice", "sourceHandle": "out_audio", "target": "es-sync", "targetHandle": "audio" },
+    { "id": "es-captions-to-es-sync", "source": "es-captions", "sourceHandle": "out_text", "target": "es-sync", "targetHandle": "prompt" },
+    { "id": "es-sync-to-es-cut", "source": "es-sync", "sourceHandle": "out_video", "target": "es-cut", "targetHandle": "video" }
+  ]
+}

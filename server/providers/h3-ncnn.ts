@@ -10,7 +10,7 @@ import type {
   ProviderConfig,
   ProviderTestResult,
 } from '../../shared/types.ts';
-import { bundledMediaEnv } from './h3-runtime.ts';
+import { bundledMediaEnv, scaleLocalDimensions } from './h3-runtime.ts';
 
 export interface H3NcnnConfig {
   bin: string;
@@ -123,24 +123,12 @@ export function computeH3NcnnDimensions(
   aspectRatio?: string,
   resolution?: string,
 ): { width: number; height: number } {
-  const round32 = (n: number) => Math.max(256, Math.round(n / 32) * 32);
-  const tier = resolution === '1080p' ? 1088 : resolution === '720p' ? 736 : resolution === '360p' ? 352 : 480;
-
-  switch (aspectRatio) {
-    case '9:16':
-      return { width: round32(tier), height: round32((tier * 16) / 9) };
-    case '1:1': {
-      const side = round32(resolution === '1080p' ? 1024 : resolution === '720p' ? 768 : resolution === '360p' ? 384 : 512);
-      return { width: side, height: side };
-    }
-    case '4:3':
-      return { width: round32((tier * 4) / 3), height: round32(tier) };
-    case '3:4':
-      return { width: round32(tier), height: round32((tier * 4) / 3) };
-    case '16:9':
-    default:
-      return { width: round32((tier * 16) / 9), height: round32(tier) };
+  if (aspectRatio === '1:1') {
+    const side = resolution === '1080p' ? 1024 : resolution === '720p' ? 768 : resolution === '360p' ? 384 : 512;
+    return { width: side, height: side };
   }
+  const tier = resolution === '1080p' ? 1088 : resolution === '720p' ? 736 : resolution === '360p' ? 352 : 480;
+  return scaleLocalDimensions(aspectRatio, tier, 32);
 }
 
 export function buildH3NcnnArgs(params: {

@@ -1,3 +1,5 @@
+import { visitCanvasMedia } from './canvas-assets.ts';
+import { copyFile, link, mkdir, rm, readdir, readFile, realpath, stat, inLibrary } from './project-files.ts';
 import { compression, compressedStream } from './archive-output.ts';
 import { isWorkflowSource } from '../../shared/media-refs.ts';
 import { BRAND } from '../../shared/brand.ts';
@@ -8,7 +10,6 @@ export { MAX_ARCHIVE_BYTES } from './archive-reader.ts';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { constants, createReadStream, existsSync } from 'node:fs';
-import { copyFile, link, mkdir, readdir, readFile, realpath, stat, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type JSZip from 'jszip';
@@ -136,20 +137,9 @@ function checkCanvasAssets(
     const checkRef = (ref: AssetRef) => {
       if (!ref.sourceProjectId && !isExternalAssetUrl(ref.url)) check(ref.relativePath);
     };
-    check(data.imageMask?.relativePath);
-    data.inputAssets?.forEach(checkRef);
-    data.outputAssets?.forEach(checkRef);
-    const stage = data.stage3d;
-    check(stage?.glbRelativePath);
-    check(stage?.backdropImagePath);
-    stage?.props?.forEach(prop => check(prop.glbRelativePath));
-    stage?.cameras?.forEach(cam => {
-      if (!isExternalAssetUrl(cam.lastCaptureUrl)) check(cam.lastCapturePath);
-    });
-    stage?.snapshots?.forEach(snap => check(snap.assetPath));
-    check(data.editorTimeline?.lastRenderedAssetPath);
-    data.editorTimeline?.clips?.forEach(clip => {
-      if (!clip.sourceProjectId) check(clip.assetPath);
+    visitCanvasMedia(data, {
+      path: check, render: check, ref: checkRef,
+      clip(clip) { if (!clip.sourceProjectId) check(clip.assetPath); },
     });
 
     // Keep the reference and index so Locate original can restore the file.
@@ -668,7 +658,7 @@ type ProjectImportOptions = { locale?: string; name?: string; fromTemplate?: boo
 export async function importProjectZip(
   store: ProjectStore, zipBuffer: Buffer | string, opts: ProjectImportOptions = {},
 ): Promise<{ project: ProjectMetadata; canvas: CanvasDocument; missingAssets?: MissingArchiveAsset[] }> {
-  return withArchive(zipBuffer, zip => importProject(store, zip, opts));
+  return inLibrary(store.library, () => withArchive(zipBuffer, zip => importProject(store, zip, opts)));
 }
 
 async function importProject(store: ProjectStore, zip: ZipFile, opts: ProjectImportOptions) {
@@ -783,7 +773,7 @@ export async function importCanvasFromZip(
   zipBuffer: Buffer,
   opts: { locale?: string; name?: string; agentSource?: { canvasId: string; revision: string } } = {},
 ): Promise<CanvasDocument> {
-  return withArchive(zipBuffer, zip => importCanvas(store, projectId, zip, opts));
+  return inLibrary(store.library, () => withArchive(zipBuffer, zip => importCanvas(store, projectId, zip, opts)));
 }
 
 async function publishCanvasAsset(temporary: string, target: string) {

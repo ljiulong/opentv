@@ -1,6 +1,6 @@
+import { copyFile, mkdir, mkdtemp, rename, rm, writeFile, lstat, readdir, readFile, stat } from '../projects/project-files.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { extractActionEvidence } from './action-evidence.ts';
@@ -11,7 +11,7 @@ import { replanDraft } from './replan.ts';
 import { editedLines, lineProblem } from '../../shared/scene-dialogue.ts';
 import { parseScenes, scenePrompt } from './scene-plan.ts';
 import { reviewScript } from './script-review.ts';
-import { configureProduction, editedPortraitRisk, hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, recommendScriptVideo } from '../../shared/adapt-production.ts';
+import { configureProduction, editedPortraitRisk, hasLiveCast, LIVE_ACTION_STYLE, liveGenre, preferDirectScene, readProduction, recommendScriptVideo } from '../../shared/adapt-production.ts';
 import { supportsTimedTakes, draftTimingDirection, MAX_EPISODE_SEC, MAX_SHOT_SEC, planShotTiming, runtimeSec, episodeLimitWarning, shootingDurations } from '../../shared/adapt-timing.ts';
 import { ADAPT_BEAT_STAGES } from '../../shared/remake-types.ts';
 import { castVoices } from '../../shared/speech-voices.ts';
@@ -321,6 +321,7 @@ export interface BuildAdaptWorkflowInput {
   targetStyle?: string;
   shotCount?: number;
   aspectRatio?: '9:16' | '16:9' | '1:1';
+  imageProviderId?: string;
   imageModel?: string;
   videoModel?: string;
   audioModel?: string;
@@ -661,9 +662,24 @@ export class AdaptService {
     }
     if (runId !== undefined && !active) throw new RemakeError(404, 'NOT_FOUND', 'Adaptation run not found.');
     runs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    let activeWorkflow = active?.workflow ?? null;
+    if (activeWorkflow?.projectId && activeWorkflow.canvasId) {
+      // fail-open: return stored workflow metadata if the canvas file is unavailable.
+      const canvas = await this.store.getCanvas(activeWorkflow.projectId, activeWorkflow.canvasId).catch(() => null);
+      const savedProd = canvas && readProduction(canvas.nodes);
+      if (savedProd?.imageModel) {
+        activeWorkflow = {
+          ...activeWorkflow, ...savedProd,
+          videoModel: savedProd.videoModel || activeWorkflow.videoModel,
+          audioModel: savedProd.audioModel || activeWorkflow.audioModel,
+          audioSyncMode: savedProd.audioSyncMode ?? activeWorkflow.audioSyncMode,
+          burnSubtitles: savedProd.burnSubtitles ?? activeWorkflow.burnSubtitles,
+        };
+      }
+    }
     return {
       analysis, runs, activeRunId: active?.summary.runId ?? null,
-      draft: active?.draft ?? null, workflow: active?.workflow ?? null,
+      draft: active?.draft ?? null, workflow: activeWorkflow,
     };
   }
 
@@ -691,7 +707,8 @@ export class AdaptService {
     const analysis = await this.getAnalysis(analysisId);
     const draft = await optionalJson<AdaptDraft>(path.join(this.runDir(analysis.id, runId), 'draft.json'));
     if (!draft) throw new RemakeError(404, 'NOT_FOUND', 'Adaptation run not found.');
-    return this.persistDraft(analysis, newRunId(), draft);
+    const { imageChoicePendingSync: _pending, ...copy } = draft;
+    return this.persistDraft(analysis, newRunId(), copy);
   }
 
   private async summary(id: string): Promise<AdaptSessionSummary> {
@@ -1022,7 +1039,8 @@ export class AdaptService {
     });
     if (reviewed) next.initialReview = reviewed.status;
     if (reviewed?.status === 'unavailable') next.initialReviewReason = reviewed.reason;
-    return this.persistDraft(analysis, newRunId(), next);
+    const { imageChoicePendingSync: _pending, ...replanned } = next;
+    return this.persistDraft(analysis, newRunId(), replanned);
   }
 
   async draftScript(input: DraftAdaptScriptInput): Promise<AdaptDraft> {
@@ -1337,7 +1355,8 @@ export class AdaptService {
       await this.suggestion(analysis, draft.suggestionId ?? input.suggestionId);
     const aspectRatio: AspectRatio = input.aspectRatio ?? draft.aspectRatio ?? analysis.aspectRatio ?? '9:16';
     const caps = await this.remake.capabilities();
-    const imageModel = input.imageModel || caps.imageModel || 'opendesign:nano-banana-3';
+    const imageModel = input.imageModel || draft.imageModel || caps.imageModel || 'opendesign:nano-banana-3';
+    const imageProviderId = input.imageProviderId ?? (input.imageModel ? undefined : draft.imageModel ? draft.imageProviderId : caps.imageProviderId);
     if ((input.videoModelMode ?? draft.videoModelMode) === 'fixed' &&
         !input.videoModel?.trim() && !draft.recommendedVideoModel?.trim()) {
       throw new RemakeError(422, 'VIDEO_UNAVAILABLE', '请先指定视频模型。');
@@ -1400,8 +1419,13 @@ export class AdaptService {
     ]);
 
     const projectKind = draft.recommendedKind === 'comic-drama' ? 'comic-drama' : 'short-drama';
+    const imageChoiceUpdatedAt = Math.max(Date.now(), (draft.imageChoiceUpdatedAt ?? 0) + 1);
+    const { imageProviderId: _prevImageProviderId, imageChoicePendingSync: _prevPendingSync, ...draftBase } = draft;
     const saved = await this.persistDraft(analysis, runId, {
-      ...draft, adaptedTitle, aspectRatio,
+      ...draftBase, adaptedTitle, aspectRatio,
+      ...(imageModel ? { imageModel } : {}),
+      ...(imageProviderId ? { imageProviderId } : {}),
+      imageChoiceUpdatedAt,
       ...(videoModelMode && { videoModelMode, recommendedVideoModel: videoModel }),
       suggestionId: draft.suggestionId ?? chosenSuggestion?.id,
     });
@@ -1494,43 +1518,28 @@ export class AdaptService {
       const resolvedPortrait = await this.resolveCharacterPortraitBuffer(analysis.id, c);
       if (resolvedPortrait) {
         const imported = await this.store.saveAssetBuffer(project.id, {
-          filename: resolvedPortrait.filename,
-          buffer: resolvedPortrait.buffer,
-          kind: 'image',
-          category: 'character',
-          role: 'character',
-          canvasId: canvas.id,
-          prompt: c.visualPrompt,
-          source: resolvedPortrait.source,
+          filename: resolvedPortrait.filename, buffer: resolvedPortrait.buffer, kind: 'image',
+          category: 'character', role: 'character', canvasId: canvas.id, prompt: c.visualPrompt, source: resolvedPortrait.source,
         });
         lockedRef = toAssetRef(imported);
         charAssetRefMap.set(c.id, lockedRef);
         lockedCastCount++;
       }
 
+      const charModel = lockedRef ? (c.portraitModel || imageModel) : imageModel;
+      const charProvider = lockedRef ? (c.portraitProviderId ?? (c.portraitModel ? undefined : imageProviderId)) : imageProviderId;
       nodes.push({
-        id: nodeId,
-        type: 'image',
-        position: { x: 460, y: 60 + idx * 310 },
+        id: nodeId, type: 'image', position: { x: 460, y: 60 + idx * 310 },
         data: {
-          label: `${names.adapt.character} · ${c.name}`,
-          nodeType: 'image',
-          status: lockedRef ? 'completed' : 'idle',
-          model: imageModel,
-          aspectRatio: '3:4',
-          prompt: c.visualPrompt,
+          label: `${names.adapt.character} · ${c.name}`, nodeType: 'image', status: lockedRef ? 'completed' : 'idle',
+          model: charModel, ...(charProvider ? { providerId: charProvider } : {}), aspectRatio: '3:4', prompt: c.visualPrompt,
           ...(lockedRef ? { outputAssets: [lockedRef] } : {}),
         },
       });
       link(scriptNodeId, nodeId, names.adapt.cast);
       entities.push({
-        id: c.id,
-        name: c.name,
-        kind: 'character',
-        voiceId: voices.get(c.name.trim()),
-        description: `${c.role} · ${c.description}`,
-        visualPrompt: c.visualPrompt,
-        refNodeId: nodeId,
+        id: c.id, name: c.name, kind: 'character', voiceId: voices.get(c.name.trim()),
+        description: `${c.role} · ${c.description}`, visualPrompt: c.visualPrompt, refNodeId: nodeId,
         ...(lockedRef ? { refAssetPath: lockedRef.relativePath } : {}),
       });
     }
@@ -1540,16 +1549,10 @@ export class AdaptService {
       const nodeId = `adapt-scene-${idx + 1}`;
       sceneNodeMap.set(s.id, nodeId);
       nodes.push({
-        id: nodeId,
-        type: 'image',
-        position: { x: 460, y: sceneStartY + idx * 290 },
+        id: nodeId, type: 'image', position: { x: 460, y: sceneStartY + idx * 290 },
         data: {
-          label: `${names.adapt.scene} · ${s.name}`,
-          nodeType: 'image',
-          status: 'idle',
-          model: imageModel,
-          aspectRatio,
-          prompt: s.visualPrompt,
+          label: `${names.adapt.scene} · ${s.name}`, nodeType: 'image', status: 'idle',
+          model: imageModel, ...(imageProviderId ? { providerId: imageProviderId } : {}), aspectRatio, prompt: s.visualPrompt,
         },
       });
       link(scriptNodeId, nodeId, names.adapt.scene);
@@ -1608,16 +1611,10 @@ export class AdaptService {
       });
 
       nodes.push({
-        id: imgId,
-        type: 'image',
-        position: { x: 880, y },
+        id: imgId, type: 'image', position: { x: 880, y },
         data: {
-          label: `${sTag} ${names.adapt.frame} · ${shot.title}`,
-          nodeType: 'image',
-          status: 'idle',
-          model: imageModel,
-          aspectRatio,
-          prompt: opening,
+          label: `${sTag} ${names.adapt.frame} · ${shot.title}`, nodeType: 'image', status: 'idle',
+          model: imageModel, ...(imageProviderId ? { providerId: imageProviderId } : {}), aspectRatio, prompt: opening,
           ...(shotInputAssets.length ? { inputAssets: shotInputAssets } : {}),
         },
       });
@@ -1630,17 +1627,10 @@ export class AdaptService {
       }
 
       nodes.push({
-        id: vidId,
-        type: 'video',
-        position: { x: 1290, y },
+        id: vidId, type: 'video', position: { x: 1290, y },
         data: {
-          label: `${sTag} ${names.video} · ${shot.title}`,
-          nodeType: 'video',
-          status: 'idle',
-          model: videoModel,
-          aspectRatio,
-          durationSec: shot.durationSec,
-          prompt: shot.motionPrompt,
+          label: `${sTag} ${names.video} · ${shot.title}`, nodeType: 'video', status: 'idle',
+          model: videoModel, mode: 'image-to-video', aspectRatio, durationSec: shot.durationSec, prompt: shot.motionPrompt,
         },
       });
       link(imgId, vidId);
@@ -1679,7 +1669,8 @@ export class AdaptService {
     });
 
     configureProduction({ nodes, edges }, { characters, shots, scenes }, {
-      imageModel, videoModel, ...(videoModelMode && { videoModelMode }), audioModel, audioSyncMode, burnSubtitles: input.burnSubtitles ?? true,
+      ...(imageProviderId ? { imageProviderId } : {}), imageModel, imageChoiceUpdatedAt, videoModel, ...(videoModelMode && { videoModelMode }),
+      audioModel, audioSyncMode, burnSubtitles: input.burnSubtitles ?? true,
       autoFilmReview: input.autoFilmReview ?? true,
       autoRetake: input.autoFilmReview !== false && input.autoRetake === true,
       ...(directVideo && { directVideo }),
@@ -1702,7 +1693,8 @@ export class AdaptService {
       autoRetake: input.autoFilmReview !== false && input.autoRetake === true,
       ...(directVideo && { directVideo }),
       runId,
-      imageModel, videoModel, ...(videoModelMode && { videoModelMode }), audioModel, audioSyncMode, burnSubtitles: input.burnSubtitles ?? true,
+      ...(imageProviderId ? { imageProviderId } : {}),
+      imageModel, imageChoiceUpdatedAt, videoModel, ...(videoModelMode && { videoModelMode }), audioModel, audioSyncMode, burnSubtitles: input.burnSubtitles ?? true,
       projectId: project.id,
       canvasId: canvas.id,
       workspacePath: `/projects/${encodeURIComponent(project.id)}/canvas/${encodeURIComponent(canvas.id)}`,
@@ -1732,7 +1724,7 @@ export class AdaptService {
         beats: analysis.beats?.map(({ frameUrl, ...beat }) => beat),
       },
       draft: { ...saved, characters: cast },
-      production: { imageModel, videoModel, audioModel, audioSyncMode, burnSubtitles: workflowResult.burnSubtitles, shots },
+      production: { ...(imageProviderId ? { imageProviderId } : {}), imageModel, videoModel, audioModel, audioSyncMode, burnSubtitles: workflowResult.burnSubtitles, shots },
     };
     try {
       await writeJsonAtomic(path.join(project.rootDir, 'sessions', 'adapt', 'snapshot.json'), snapshot);

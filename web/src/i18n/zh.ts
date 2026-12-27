@@ -566,6 +566,16 @@ export const zh = {
       recent: '最近', draft: '剧本草稿', ready: '已开拍', choose: '待选择改编方向', none: '未改编',
       versions: '{count} 个改编版', back: '全部原片', newSource: '拆解新原片', steps: '改编步骤',
       breakdown: '拆解与改编', cast: '选角与剧本', shoot: '开拍成片',
+      recastAllTitle: '按新模型全部重定',
+      recastAllDesc: '将用 {model} 重新生成全部 {count} 位角色定妆照并替换现有定妆照。',
+      castingProgress: '正在定妆 ({count})',
+      castPartialSummary: '已完成 {succeeded} 位角色定妆，{failed} 位失败，可在对应卡片单独重试。',
+      castFailedSummary: '全部 {failed} 位角色定妆失败，请更换模型或在卡片上重试。',
+      stageBusyModelSync: '当前画布有任务正在运行，请等任务结束后再同步新模型。',
+      draftSyncFailed: '画布设置已保存，但剧本草稿同步失败：{error}',
+      draftSaveFailed: '剧本草稿保存失败：{error}',
+      retryDraftSync: '重试同步',
+      draftSyncRetried: '剧本草稿已重新同步',
       demos: [
         {
           label: '会议室反杀总监',
@@ -579,6 +589,15 @@ export const zh = {
         },
       ],
     },
+  },
+  dockAudio: {
+    musicDuration: '配乐时长',
+    sfxDuration: '音频时长',
+    trackRoleTitle: '剪辑音轨用途',
+    trackRoleHint: '仅用于成片剪辑混音归类，切换生成能力请使用上方模式菜单',
+    trackVoiceover: '人声对白轨',
+    trackBgm: '背景音乐轨',
+    trackSfx: '场景音效轨',
   },
   voiceCompanion: voiceCompanionZh, openskydive: openskydiveZh, telemetry: zhTelemetry,
 } as const;

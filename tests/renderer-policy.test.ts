@@ -25,3 +25,14 @@ it('adds only the configured loopback ASR origin to connect-src', () => {
     assert.equal(policy(url), base);
   }
 });
+
+it('allows IPv6 loopback and HTTPS collector origins without credentials', () => {
+  const html = '<script data-otv-theme-boot>init()</script>';
+  const base = rendererPolicy(html);
+  for (const origin of ['http://[::1]:4318', 'https://collector.example']) {
+    assert.equal(rendererPolicy(html, origin + '/events'), base.replace(/connect-src [^;]+/, '$& ' + origin));
+  }
+  for (const url of ['http://evil.invalid/events', 'http://user@[::1]:4318/events', 'https://user@collector.example/events']) {
+    assert.equal(rendererPolicy(html, url), base);
+  }
+});

@@ -2,6 +2,7 @@ import { generationStep } from '../generation-tracking.ts';
 import { hasReferenceMedia, referenceProtocol } from '../../shared/video-references.ts';
 import { NodeValidationError, validationMessage } from '../../shared/node-validation.ts';
 import { detectLocalVideoEngine } from '../../shared/local-video-engine.ts';
+import { localH3Model } from './local-video-models.ts';
 import type { ModelDescriptor, ProviderConfig } from '../../shared/types.ts';
 import { validateProviderMediaInput } from '../media/validate-media.ts';
 import type { VideoEditInputs } from '../workflows/execution-provider.ts';
@@ -56,8 +57,26 @@ export interface VideoGenerationRequest {
 export function assertVideoReferenceCount(provider: ProviderConfig, mode: string | undefined, count: number) {
   if (mode !== 'reference-to-video' || count <= 1) return;
   const engine = provider.kind === 'local-video' ? detectLocalVideoEngine(provider) : undefined;
-  if (provider.kind === 'fal' || provider.kind === 'wavespeed' || engine === 'sglang' || engine === 'comfyui' || engine === 'freevideo') {
+  if (provider.kind === 'fal' || provider.kind === 'wavespeed' || engine === 'sglang') {
     throw new NodeValidationError(validationMessage('video_ref_single_image', 'en-US'), 'video_ref_single_image');
+  }
+}
+
+export function shouldCheckVideoReferences(providers: ProviderConfig[], model: string, providerId: string | undefined, count: number) {
+  if (count !== 1) return count > 1;
+  // A local graph can require multiple inputs even when the canvas supplies only one.
+  return localH3Model(model)?.modality === 'video' || model.startsWith('local/') ||
+    providers.some(provider => provider.id === providerId && provider.kind === 'local-video' && provider.enabled);
+}
+
+export async function preflightVideoReferenceCount(provider: ProviderConfig, count: number) {
+  const engine = provider.kind === 'local-video' ? detectLocalVideoEngine(provider) : undefined;
+  if (engine === 'comfyui' || engine === 'freevideo') {
+    // Dispatch checks the graph it actually uses in case the file changes after preflight.
+    const { prepareLocalVideoWorkflow } = await import('./local-video.ts');
+    await prepareLocalVideoWorkflow(count);
+  } else {
+    assertVideoReferenceCount(provider, 'reference-to-video', count);
   }
 }
 

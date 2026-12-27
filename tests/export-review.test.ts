@@ -14,8 +14,9 @@ test('review a finished MP4 and download individual source versions', async t =>
   if (!executablePath) return t.skip('Requires Chrome');
   const home = await mkdtemp(path.join(os.tmpdir(), 'opentv-review-'));
   const fixture = manageOpenDesignFixture(t, home);
-  const { ffmpeg } = await resolveMediaBinaries();
-  assert.ok(ffmpeg);
+  const binaries = await resolveMediaBinaries();
+  assert.ok(binaries.ffmpeg);
+  const ffmpeg = binaries.ffmpeg;
   fixture.setEnvironment({ HOME: home, TMPDIR: home, PATH: path.dirname(ffmpeg), OPENTV_TELEMETRY: '0' });
   const studio = await createServer({
     projectsDir: path.join(home, 'projects'), configPath: path.join(home, 'config.json'),
@@ -30,7 +31,7 @@ test('review a finished MP4 and download individual source versions', async t =>
 
   async function clip(color: string, final = false) {
     const file = path.join(home, color + '.mp4');
-    execFileSync('ffmpeg', [
+    execFileSync(ffmpeg, [
       '-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:d=6:s=180x320:r=24`,
       ...(final ? ['-i', srt, '-c:s', 'mov_text'] : []), '-c:v', 'libx264', file,
     ]);

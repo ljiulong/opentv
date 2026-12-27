@@ -301,3 +301,25 @@ test('toggling an edited official skill retains update and overwrite information
     assert.deepEqual(updated.overwriteHosts, ['agents']);
   }
 });
+
+test('readActiveGuide rejects disabled official and custom skills including stale records', async t => {
+  const { root, home, env } = await fixture(t);
+  const store = new SkillStore({ homeDir: home, env });
+  const entry = official[0]!;
+  const enabledOfficial = (await store.listEnabledSkills()).find(s => s.id === entry.id)!;
+  assert.ok((await store.readActiveGuide(enabledOfficial)).length > 0);
+  const disabledOfficial = await store.setSkillEnabled(entry.id, false);
+  assert.equal(disabledOfficial.enabled, false);
+  await assert.rejects(store.readActiveGuide(disabledOfficial), { name: 'SkillStoreError', code: 'SKILL_DISABLED', statusCode: 409 });
+  await assert.rejects(store.readActiveGuide(enabledOfficial), { name: 'SkillStoreError', code: 'SKILL_DISABLED', statusCode: 409 });
+
+  const customDir = path.join(root, 'custom-guide');
+  await mkdir(customDir, { recursive: true });
+  await writeFile(path.join(customDir, 'SKILL.md'), '# Custom Guide\n\nBody.\n');
+  const enabledCustom = await store.importCustomSkill({ sourceDir: customDir, id: 'custom-guide-check' });
+  assert.equal((await store.readActiveGuide(enabledCustom)).toString('utf8'), '# Custom Guide\n\nBody.\n');
+  const disabledCustom = await store.setSkillEnabled(enabledCustom.id, false);
+  assert.equal(disabledCustom.enabled, false);
+  await assert.rejects(store.readActiveGuide(disabledCustom), { name: 'SkillStoreError', code: 'SKILL_DISABLED', statusCode: 409 });
+  await assert.rejects(store.readActiveGuide(enabledCustom), { name: 'SkillStoreError', code: 'SKILL_DISABLED', statusCode: 409 });
+});

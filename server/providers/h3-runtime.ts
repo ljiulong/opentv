@@ -1,4 +1,5 @@
 import { BRAND } from '../../shared/brand.ts';
+import { fixedImageRatios } from '../../shared/image-ratios.ts';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -29,43 +30,31 @@ export function bundledMediaEnv(extra?: Record<string, string>) {
 
 const H3C_MAX_PIXELS = 768 * 1344;
 
+export function scaleLocalDimensions(aspectRatio: string | undefined, shortSide: number, multiple: 16 | 32) {
+  // Only scale fixed canvas ratios. Auto and unknown values keep the landscape default.
+  const ratio = aspectRatio === '2.39:1' ? aspectRatio : fixedImageRatios.find(r => r === aspectRatio) ?? '16:9';
+  const [width, height] = ratio.split(':').map(Number);
+  const scale = shortSide / Math.min(width, height);
+  const round = (n: number) => Math.max(256, Math.round(n / multiple) * multiple);
+  return { width: round(width * scale), height: round(height * scale) };
+}
+
 export function computeH3cDimensions(
   aspectRatio?: string,
   resolution?: string,
 ): { width: number; height: number } {
   const isHiRes = resolution === '720p' || resolution === '1080p';
-  const shortSide = isHiRes ? 704 : 480;
-  const round32 = (n: number) => Math.max(256, Math.round(n / 32) * 32);
-
-  let width: number;
-  let height: number;
-  switch (aspectRatio) {
-    case '9:16':
-      width = round32(shortSide);
-      height = round32((shortSide * 16) / 9);
-      break;
-    case '1:1':
-      width = round32(isHiRes ? 768 : 512);
-      height = width;
-      break;
-    case '4:3':
-      width = round32((shortSide * 4) / 3);
-      height = round32(shortSide);
-      break;
-    case '3:4':
-      width = round32(shortSide);
-      height = round32((shortSide * 4) / 3);
-      break;
-    case '16:9':
-    default:
-      width = round32((shortSide * 16) / 9);
-      height = round32(shortSide);
-      break;
+  if (aspectRatio === '1:1') {
+    const side = isHiRes ? 768 : 512;
+    return { width: side, height: side };
   }
 
-  while (width * height > H3C_MAX_PIXELS && width > 256 && height > 256) {
-    width = Math.max(256, width - 32);
-    height = Math.max(256, height - 32);
+  let shortSide = isHiRes ? 704 : 480;
+  let size = scaleLocalDimensions(aspectRatio, shortSide, 32);
+  // Keep the requested ratio as we step down to fit h3.c's pixel budget.
+  while (size.width * size.height > H3C_MAX_PIXELS && shortSide > 256) {
+    shortSide -= 32;
+    size = scaleLocalDimensions(aspectRatio, shortSide, 32);
   }
-  return { width, height };
+  return size;
 }

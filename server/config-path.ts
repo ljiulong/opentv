@@ -3,6 +3,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { API_ENV, type ApiEnvironment } from '../shared/api-environment.ts';
 
+const defaultEnv = process.env;
+
+export function resolveTestLibraryLocksDir(env?: NodeJS.ProcessEnv): string | undefined {
+  const mode = env && Object.hasOwn(env, 'OPENTV_TEST_MODE') ? env.OPENTV_TEST_MODE : defaultEnv.OPENTV_TEST_MODE;
+  if (mode !== '1') return undefined;
+  const hasExplicit = Boolean(env && Object.hasOwn(env, 'OPENTV_LIBRARY_LOCKS_DIR'));
+  const rawDir = hasExplicit ? env?.OPENTV_LIBRARY_LOCKS_DIR : defaultEnv.OPENTV_LIBRARY_LOCKS_DIR;
+  if (hasExplicit) return rawDir?.trim() || undefined;
+  if (rawDir?.trim()) return rawDir.trim();
+  const report = env && Object.hasOwn(env, 'OPENTV_BROWSER_REPORT')
+    ? env.OPENTV_BROWSER_REPORT
+    : defaultEnv.OPENTV_BROWSER_REPORT;
+  return report?.trim() ? path.join(path.dirname(path.resolve(report.trim())), 'library-locks') : undefined;
+}
+
 /**
  * Reads `.env.local` then `.env` from `cwd` using the same parsing rules as the
  * sidecar bootstrap. Earlier files win and `process.env` is never mutated.
@@ -52,7 +67,7 @@ export interface ResolveOpenTvConfigPathOptions {
 export function resolveIsolatedDesktopHome(
   desktopEnv: { candidate?: { home: string }; testChannel?: boolean } | undefined,
   homedir?: string,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = defaultEnv,
 ): string | undefined {
   if (desktopEnv?.candidate?.home) return desktopEnv.candidate.home;
   if (desktopEnv?.testChannel) {
@@ -66,7 +81,7 @@ export function resolveOpenTvConfigPath(options: ResolveOpenTvConfigPathOptions 
   if (options.candidateHome) {
     return path.join(options.candidateHome, 'config.json');
   }
-  const env = options.env ?? process.env;
+  const env = options.env ?? defaultEnv;
   let explicit = env.OPENTV_CONFIG_PATH;
   if (explicit === undefined && options.appRoot) {
     explicit = readLocalEnvValues(options.appRoot).OPENTV_CONFIG_PATH;

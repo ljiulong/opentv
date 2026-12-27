@@ -143,18 +143,94 @@ export async function consumeFirstTurn(
   return previewDirectorFunding(providers, true, requested, pi, scope, signal);
 }
 
+export type FundingQueueReconciliation = {
+  removedIds: Set<string>;
+  clearedQueueBlocked: boolean;
+};
+
+type PendingFundingCheck = {
+  controller: AbortController;
+  requestId?: string;
+  settling: boolean;
+  edits: Promise<void>;
+  reconciliation: FundingQueueReconciliation;
+};
+type PendingCancelWaiter = { requestId: string; onCancel: (autoDrain?: boolean) => void };
+
 export class DirectorFunding {
   readonly pending = new Map<string, FirstTurn>();
-  private readonly checks = new Map<string, AbortController>();
+  private readonly checks = new Map<string, PendingFundingCheck>();
+  private readonly cancelWaiters = new Map<string, Set<PendingCancelWaiter>>();
   private lifetime = new AbortController();
 
   get signal() { return this.lifetime.signal; }
 
-  cancel(key: string) {
-    this.pending.delete(key);
+  cancel(key: string, expectedRequestId?: string) {
     const check = this.checks.get(key);
-    check?.abort();
+    if (expectedRequestId !== undefined) {
+      if (!check || check.requestId !== expectedRequestId) return false;
+      this.pending.delete(key);
+      check.controller.abort();
+      return true;
+    }
+    this.pending.delete(key);
+    check?.controller.abort();
     return Boolean(check);
+  }
+
+  hasOtherPending(key: string, expectedRequestId: string) {
+    const check = this.checks.get(key);
+    return Boolean(check && !check.settling && check.requestId !== expectedRequestId);
+  }
+
+  consumeCancelHold(key: string, requestId?: string, autoDrain?: boolean): boolean {
+    const normalized = requestId?.trim();
+    if (!normalized) return false;
+    const waiters = this.cancelWaiters.get(key);
+    if (!waiters) return false;
+    let cancelled = false;
+    for (const waiter of waiters) {
+      if (waiter.requestId !== normalized) continue;
+      cancelled = true;
+      waiter.onCancel(autoDrain);
+    }
+    return cancelled;
+  }
+
+  async runWhileOtherPending<T>(
+    key: string,
+    expectedRequestId: string,
+    edit: (record: (removedIds: string[], clearedQueueBlocked: boolean) => void) => Promise<T>,
+  ): Promise<{ ran: true; value: T } | { ran: false }> {
+    const check = this.checks.get(key);
+    if (!check || check.settling || check.requestId === expectedRequestId) return { ran: false };
+    const record = (removedIds: string[], clearedQueueBlocked: boolean) => {
+      for (const id of removedIds) check.reconciliation.removedIds.add(id);
+      if (clearedQueueBlocked) check.reconciliation.clearedQueueBlocked = true;
+    };
+    const run = () => edit(record);
+    const next = check.edits.then(run, run);
+    check.edits = next.then(
+      () => undefined,
+      () => {
+        // fail-open: callers receive the rejection from `next`; keep the queue-edit barrier settled for turn A.
+      },
+    );
+    return { ran: true, value: await next };
+  }
+
+  holdCancel(key: string, requestId: string, onCancel: (autoDrain?: boolean) => void) {
+    let waiters = this.cancelWaiters.get(key);
+    if (!waiters) {
+      waiters = new Set();
+      this.cancelWaiters.set(key, waiters);
+    }
+    const waiter: PendingCancelWaiter = { requestId, onCancel };
+    waiters.add(waiter);
+    return () => {
+      waiters.delete(waiter);
+      if (waiters.size === 0 && this.cancelWaiters.get(key) === waiters) this.cancelWaiters.delete(key);
+    };
   }
 
   reset(reason: Error) {
@@ -164,19 +240,39 @@ export class DirectorFunding {
   }
 
   async consume(key: string, providers: ProviderService, requested: string, pi: boolean, scope: string | undefined,
-    turn?: AbortSignal, connection?: AbortSignal) {
-    const check = new AbortController();
-    this.checks.set(key, check);
-    const signals = [this.signal, check.signal];
+    turn?: AbortSignal, connection?: AbortSignal, requestId?: string) {
+    const controller = new AbortController();
+    const normalizedRequestId = requestId?.trim() || undefined;
+    if (this.consumeCancelHold(key, normalizedRequestId)) {
+      this.pending.delete(key);
+      controller.abort();
+      controller.signal.throwIfAborted();
+    }
+    const entry: PendingFundingCheck = {
+      controller,
+      requestId: normalizedRequestId,
+      settling: false,
+      edits: Promise.resolve(),
+      reconciliation: { removedIds: new Set(), clearedQueueBlocked: false },
+    };
+    this.checks.set(key, entry);
+    const signals = [this.signal, controller.signal];
     if (turn) signals.push(turn);
     if (connection) signals.push(connection);
     const signal = AbortSignal.any(signals);
+    let preview: Preview;
     try {
-      const preview = await consumeFirstTurn(this.pending, key, providers, requested, pi, scope, signal);
+      preview = await consumeFirstTurn(this.pending, key, providers, requested, pi, scope, signal);
       signal.throwIfAborted();
-      return preview;
     } finally {
-      this.checks.delete(key);
+      entry.settling = true;
+      try {
+        await entry.edits;
+      } finally {
+        if (this.checks.get(key) === entry) this.checks.delete(key);
+      }
     }
+    signal.throwIfAborted();
+    return { ...preview, queueReconciliation: entry.reconciliation };
   }
 }

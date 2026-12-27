@@ -2419,7 +2419,7 @@ export function deriveOpenDesignUploadKeys(
   };
 }
 
-async function uploadOpenDesignReference(
+export async function uploadOpenDesignReference(
   apiBase: string,
   token: string,
   input: string | Buffer,

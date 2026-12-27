@@ -367,10 +367,11 @@ describe('Local MiniMax H3 BYO Tela Server Suite', () => {
       model: 'local/minimax-h3-image',
       prompt: 'Change jacket to black leather',
       referenceImages: [SYNTHETIC_PNG],
-      aspectRatio: '1:1',
+      aspectRatio: '4:5',
       resolution: '720p',
     });
     assert.equal(captured.imagePath, '/v1/images/edits');
+    assert.equal(captured.imagePayload?.size, '736x896');
     assert.equal(typeof captured.imagePayload?.image, 'string');
     assert.deepEqual(editRes.outputs[0].buffer, SYNTHETIC_PNG);
 

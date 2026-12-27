@@ -1,7 +1,7 @@
 import { videoUpscaleProtocol } from '../../shared/video-upscale.ts';
 import { runwayModel, runwayVideoModel, runwayProviderId, runwayUrl, usesRunway } from '../../shared/runway.ts';
 import type { ProviderGatewayLike } from '../workflows/executor.ts';
-import { assertVideoReferenceCount, validateVideoRequest, type VideoGenerationRequest } from './video-request.ts';
+import { assertVideoReferenceCount, preflightVideoReferenceCount, shouldCheckVideoReferences, validateVideoRequest, type VideoGenerationRequest } from './video-request.ts';
 export type { VideoGenerationRequest } from './video-request.ts';
 import type { NodeModelValidationContext, WorkflowVideoInput } from '../workflows/execution-provider.ts';
 import { isSpeechRequest } from './compatible-speech.ts';
@@ -28,7 +28,7 @@ import { compatibleMediaFallback, isArkMediaModel, isArkProvider, missingArkKey,
 import { isMusicTrack, supportsCompatibleMusic } from './compatible-music.ts';
 import { compatibleSfxDefault } from './compatible-sfx.ts';
 import { accountModality, missingAccountModelMessage, requiresSpecializedModel } from '../../shared/account-models.ts';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from '../projects/project-files.ts';
 import path from 'node:path';
 import { appendTextPath } from './text-url.ts';
 import { initializeLocale } from './initial-locale.ts';
@@ -1180,7 +1180,7 @@ export class ProviderService {
     return logoutOpenDesign();
   }
 
-  async testProvider(id: string, input: ProviderTestInput = {}): Promise<ProviderTestResult> {
+  async testProvider(id: string, input: ProviderTestInput = {}, signal?: AbortSignal): Promise<ProviderTestResult> {
     const providers = await this.loadInternalProviders();
     const provider = providers.find((p) => p.id === id);
     if (!provider) return { ok: false, message: `Provider "${id}" not found.` };
@@ -1248,7 +1248,7 @@ export class ProviderService {
           ...provider,
           ...(testBaseUrl ? { baseUrl: testBaseUrl } : {}),
           ...(testApiKey !== undefined ? { apiKey: testApiKey } : {}),
-        });
+        }, undefined, signal);
       }
       const baseUrl = input.baseUrl?.trim() ?? provider.baseUrl;
       const changed = provider.kind === 'fal' ? falCatalogUrl(baseUrl) !== falCatalogUrl(provider.baseUrl) : baseUrl !== provider.baseUrl;
@@ -3072,8 +3072,7 @@ export class ProviderService {
         baseUrl: provider.baseUrl || DEFAULT_LOCAL_H3_URL,
         apiKey: provider.apiKey,
         notes: provider.notes,
-        model: model.id,
-        prompt: req.prompt,
+        model: model.id, mode: videoMode, prompt: req.prompt,
         negativePrompt: typeof req.extraParams?.negative_prompt === 'string' ? req.extraParams.negative_prompt : undefined,
         image,
         lastImage: req.lastImage,
@@ -3427,11 +3426,12 @@ export function createWorkflowProviderAdapter(service: ProviderService = getProv
         const checkVideoSpecs = modeLower !== 'upscale' && (data.durationSec !== undefined || data.resolution);
         const inputs = context.videoInputs;
         const mixed = context.referenceReview || hasReferenceMedia(inputs?.references);
-        const multipleRefs = context.mode === 'reference-to-video' && inputs && inputs.referenceImages.length > 1;
-        if (type === 'video' && (multipleRefs || mixed || (rawModel && checkVideoSpecs) || (checkCompatible &&
+        const checkRefs = context.mode === 'reference-to-video' && inputs &&
+          shouldCheckVideoReferences(providers, rawModel, data.providerId, inputs.referenceImages.length);
+        if (type === 'video' && (checkRefs || mixed || (rawModel && checkVideoSpecs) || (checkCompatible &&
             (rawModel || data.providerId || inputs?.image || inputs?.lastImage || inputs?.referenceImages.length || inputs?.video)))) {
           const { model, provider } = await resolveBinding().catch(error => videoBindingError(error, data, compatibleProviders));
-          if (multipleRefs) assertVideoReferenceCount(provider, context.mode, inputs.referenceImages.length);
+          if (checkRefs) await preflightVideoReferenceCount(provider, inputs.referenceImages.length);
           if (mixed || referenceProtocol(model.compatible?.protocol)) {
             const { preflightReferences } = await import('./reference-inputs.ts');
             await preflightReferences(model, provider, data, context, workflowPreflight, signal);

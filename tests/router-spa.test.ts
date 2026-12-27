@@ -31,9 +31,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const WEB_DIST_DIR = path.join(REPO_ROOT, 'web', 'dist');
 
-const CHROME_PATH =
-  process.env.CHROME_PATH ||
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME_PATH = resolveChromeBinary();
 
 describe('Desktop project shortcuts', () => {
   const ctrl = {
@@ -561,7 +559,7 @@ describe('OpenDesign TV History Router & SPA Fallback Tests', () => {
   });
 
   it('shows covers for templates and projects, including empty projects and missing images', async (t) => {
-    if (!existsSync(path.join(WEB_DIST_DIR, 'index.html')) || !existsSync(CHROME_PATH)) {
+    if (!existsSync(path.join(WEB_DIST_DIR, 'index.html')) || !CHROME_PATH) {
       t.skip('Requires built web/dist and local Chrome binary');
       return;
     }
@@ -1320,7 +1318,7 @@ describe('OpenDesign TV History Router & SPA Fallback Tests', () => {
 
   it('supports deep-link reload, browser back/forward, lazy chunk loading, and 404 in headless Chrome', async (t) => {
     const indexPath = path.join(WEB_DIST_DIR, 'index.html');
-    if (!existsSync(indexPath) || !existsSync(CHROME_PATH)) {
+    if (!existsSync(indexPath) || !CHROME_PATH) {
       t.skip('Requires built web/dist and local Chrome binary');
       return;
     }

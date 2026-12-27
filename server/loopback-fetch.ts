@@ -3,9 +3,10 @@ import { Readable } from 'node:stream';
 
 // Bare JSON and ZIP requests to our own sidecar. A shell may enable Node's
 // environment proxy without a NO_PROXY exception for localhost.
-export async function loopbackFetch(url: string, init: RequestInit = {}) {
+export async function loopbackFetch(url: string, init: RequestInit = {}, allowAliases = false) {
   const target = new URL(url);
-  if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1' || target.username || target.password) {
+  const local = target.hostname === '127.0.0.1' || (allowAliases && ['localhost', '[::1]'].includes(target.hostname));
+  if (target.protocol !== 'http:' || !local || target.username || target.password) {
     throw new Error('Invalid Studio loopback address');
   }
   const { body, method, signal } = init;
@@ -17,13 +18,13 @@ export async function loopbackFetch(url: string, init: RequestInit = {}) {
       agent: false, method, signal: signal ?? undefined, headers: outgoing,
     }, res => {
       const status = res.statusCode ?? 500;
-      if (status >= 300 && status < 400) {
+      if (status >= 300 && status < 400 && init.redirect !== 'manual') {
         res.destroy();
         return reject(new Error('Unexpected Studio redirect'));
       }
       const headers = new Headers();
       for (let i = 0; i < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
-      const empty = status === 204 || status === 205 || method === 'HEAD';
+      const empty = status === 204 || status === 205 || status === 304 || method === 'HEAD';
       if (empty) res.resume();
       resolve(new Response(empty ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }));
     });

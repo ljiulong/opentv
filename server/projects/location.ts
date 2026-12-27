@@ -31,13 +31,16 @@ export interface ProjectsLocation {
   configPath: string;
   revision: number;
   activeId?: string;
+  volumeId?: string;
   knownRoots: KnownProjectRoot[];
   overriddenByEnv: boolean;
+  pendingList?: string;
+  manualRecovery?: boolean;
 }
 
 interface LocationError {
   ok: false;
-  errorCode: 'invalid_env' | 'corrupt_config' | 'unsupported_version' | 'invalid_config' | 'read_error';
+  errorCode: 'invalid_env' | 'corrupt_config' | 'unsupported_version' | 'invalid_config' | 'read_error' | 'recovery_required';
   message: string;
   configPath: string;
   source: 'env' | 'config';
@@ -60,14 +63,17 @@ function validRoot(root: unknown, fields: string[]): root is ProjectRoot {
   return ['id', 'volumeId', ...fields].every(key => !(key in root) || typeof Reflect.get(root, key) === 'string');
 }
 
-function readPreference(configPath: string): ProjectsLocation | LocationError | undefined {
+export function readPreference(configPath: string, inspectPending = false): ProjectsLocation | LocationError | undefined {
   const invalid = (errorCode: LocationError['errorCode']): LocationError => ({
     ok: false, errorCode, configPath, source: 'config', message: `Cannot load projects-location.json (${errorCode}).`,
   });
   let text: string;
   try {
     const info = lstatSync(configPath, { throwIfNoEntry: false });
-    if (!info) return;
+    if (!info) {
+      if (lstatSync(configPath + '.previous', { throwIfNoEntry: false })) return invalid('recovery_required');
+      return;
+    }
     if (!info.isFile()) return invalid('read_error');
     text = readFileSync(configPath, 'utf8');
   } catch {
@@ -84,9 +90,18 @@ function readPreference(configPath: string): ProjectsLocation | LocationError | 
   if (!Number.isSafeInteger(config.revision) || config.revision < 0 ||
       !validRoot(config.active, ['updatedAt']) || !Array.isArray(config.knownRoots) ||
       !config.knownRoots.every(root => validRoot(root, ['label', 'lastUsedAt']))) return invalid('invalid_config');
+  // Only desktop recovery may inspect an unverified restart. Other writers
+  // must stay out until the main process verifies the target and tools.
+  const status = config.lastStatus as { pendingList?: unknown; manualRecovery?: boolean } | undefined;
+  if (status?.pendingList !== undefined && (!inspectPending || typeof status.pendingList !== 'string')) {
+    return invalid('recovery_required');
+  }
   return {
+    ...(status?.manualRecovery && { manualRecovery: true }),
+    ...(typeof status?.pendingList === 'string' && { pendingList: status.pendingList }),
     ok: true, source: 'config', configPath, dir: path.resolve(config.active.path), revision: config.revision,
-    ...(config.active.id && { activeId: config.active.id }), overriddenByEnv: false,
+    ...(config.active.id !== undefined && { activeId: config.active.id }), overriddenByEnv: false,
+    ...(config.active.volumeId !== undefined && { volumeId: config.active.volumeId }),
     knownRoots: config.knownRoots.map(root => ({ ...root, path: path.resolve(root.path) })),
   };
 }
@@ -115,7 +130,9 @@ export function resolveProjectsLocation(env: NodeJS.ProcessEnv, options: Locatio
     const dir = !path.isAbsolute(override) && path.win32.isAbsolute(override) && path.win32.parse(override).root.length > 1
       ? path.win32.resolve(override) : path.resolve(base, override);
     if (source === 'config') {
-      const saved = readPreference(configPath);
+      // A forwarded sidecar may bind its listener while admission stays closed.
+      // LibraryWriter still verifies the ordinary preference on every entry.
+      const saved = readPreference(configPath, env.OPENTV_DESKTOP_APP === '1' && !!env.OPENTV_PROJECTS_REVISION);
       if (saved?.ok && sameProjectRoot(saved.dir, dir)) return saved;
     }
     return { ...defaults, source, dir, overriddenByEnv: source === 'env' };
@@ -125,9 +142,17 @@ export function resolveProjectsLocation(env: NodeJS.ProcessEnv, options: Locatio
   };
 }
 
+export class ProjectsLocationError extends Error {
+  readonly code: LocationError['errorCode'];
+  constructor(result: LocationError) {
+    super(result.message);
+    this.code = result.errorCode;
+  }
+}
+
 export function requireProjectsLocation(env: NodeJS.ProcessEnv, options?: LocationOptions): ProjectsLocation {
   const result = resolveProjectsLocation(env, options);
-  if (!result.ok) throw new Error(result.message);
+  if (!result.ok) throw new ProjectsLocationError(result);
   return result;
 }
 

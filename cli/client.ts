@@ -1,5 +1,6 @@
+import { LibraryError } from '../server/projects/library-lock.ts';
 import { BRAND } from '../shared/brand.ts';
-import { liveRuntimeSession } from '../server/mcp/session.ts';
+import { isStudioEndpoint, liveRuntimeSession } from '../server/mcp/session.ts';
 import { loopbackFetch } from '../server/loopback-fetch.ts';
 import { standaloneApiPrefix } from '../shared/api-prefix.ts';
 import { readFile } from 'node:fs/promises';
@@ -14,10 +15,12 @@ import {
   createDefaultMcpDeps,
   listMcpToolCatalog,
   listMcpToolSchemas,
+  listWorkflowTemplates,
   type McpDeps,
   type McpToolCatalogEntry,
 } from '../server/mcp/tools.ts';
-import { requireProjectsLocation, sameProjectRoot } from '../server/projects/location.ts';
+import { publicSnapshot } from '../server/mcp/tool-failure.ts';
+import { ProjectsLocationError, requireProjectsLocation, sameProjectRoot } from '../server/projects/location.ts';
 import { REPO_ROOT } from '../server/paths.ts';
 import { importProjectZip } from '../server/projects/archive.ts';
 import { cancelPendingLogin, getCachedAccountUserId } from '../server/providers/opendesign.ts';
@@ -30,6 +33,7 @@ export type CliTransportMode = 'http' | 'local';
 
 export interface CliClientOptions {
   forceLocal?: boolean;
+  previewOnly?: boolean;
   serverUrl?: string;
   projectsRoot?: string;
   configPath?: string;
@@ -40,47 +44,192 @@ export interface HealthProbeResult {
   alive: boolean;
   origin: string;
   runtime: OpenTvRuntimeState | null;
+  localProjectsDir?: string;
+  projectsDir?: string;
 }
 
-export async function probeOriginHealth(origin: string, timeoutMs = 1_500, projectsRoot?: string): Promise<boolean> {
+function checkLibraryFailure(body: { code?: unknown; error?: unknown } | null) {
+  if (typeof body?.code === 'string' && /^library_[a-z0-9_]+$/.test(body.code)) {
+    const message = typeof body.error === 'string' ? body.error : `Project library unavailable (${body.code}).`;
+    throw new CliError(body.code, message);
+  }
+}
+
+async function checkLibraryResponse(response: Response) {
+  if (!response.ok) {
+    checkLibraryFailure(await response.clone().json().catch(() => null));
+  }
+  return response;
+}
+
+async function unhealthyStudio(response: Response): Promise<never> {
+  await checkLibraryResponse(response);
+  throw new CliError('STUDIO_UNHEALTHY', `Studio health check failed (HTTP ${response.status}).`);
+}
+
+// A crashed Studio may leave its port to a different HTTP service. Only
+// discovery can treat an unmarked, missing health route as an absent server.
+async function checkDiscoveredHealth(response: Response) {
+  if (response.status === 404 && !response.headers.has('X-OpenTV-Instance') && !response.headers.has('X-OpenTV-Auth')) {
+    await checkLibraryResponse(response);
+    return;
+  }
+  await unhealthyStudio(response);
+}
+
+export function ignoreNonLibraryError(error: unknown) {
+  if (error instanceof LibraryError || (error instanceof CliError && error.code.startsWith('library_'))) throw error;
+  return null;
+}
+
+// GET /api/health includes both media probes. Only hosted servers omit
+// projectsDir. Authenticated sidecars have a separate, redacted response.
+// Desktop startup bundles this file, so keep the check free of schema libraries.
+// Newer servers may add fields, but none may name another service.
+function studioHealth(body: unknown): { projectsDir?: string; pid?: number } | null {
+  if (typeof body !== 'object' || body === null || 'service' in body) return null;
+  const h = body as Record<string, unknown>;
+  const text = (value: unknown) => typeof value === 'string' && !!value.trim();
+  const { projectsDir, pid } = h;
+  if (h.ok !== true || !text(h.version)) return null;
+  if (typeof h.ffmpegAvailable !== 'boolean' || h.ffmpegAvailable !== text(h.ffmpegPath)) return null;
+  if (typeof h.ffprobeAvailable !== 'boolean' || h.ffprobeAvailable !== text(h.ffprobePath)) return null;
+  if (projectsDir !== undefined && (typeof projectsDir !== 'string' ||
+      !(path.posix.isAbsolute(projectsDir) || path.win32.isAbsolute(projectsDir)))) return null;
+  if (pid !== undefined && (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0)) return null;
+  return { projectsDir, pid };
+}
+
+async function probeJson(response: Response) {
+  // A timed-out or truncated body cannot establish Studio identity.
+  return response.json().catch(ignoreNonLibraryError);
+}
+
+// Requests to this machine never go through an environment proxy, whether the
+// address came from runtime.json, a flag or a variable.
+function sendTo(url: string, init: RequestInit) {
+  return /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(\/|$)/i.test(url)
+    ? loopbackFetch(url, init, true) : fetch(url, init);
+}
+
+async function readOriginHealth(
+  origin: string, timeoutMs = 1_500, projectsRoot?: string,
+  onUnhealthy: (response: Response) => Promise<void> = unhealthyStudio,
+) {
+  const res = await sendTo(`${origin.replace(/\/+$/, '')}/api/health`, {
+    signal: AbortSignal.timeout(timeoutMs), redirect: 'manual',
+  }).catch(() => null);
+  if (!res) return null;
+  if (!res.ok) {
+    await onUnhealthy(res);
+    return null;
+  }
+  if (res.status !== 200 || res.headers.get('X-OpenTV-Auth') === 'required') return null;
+  if (res.headers.get('Content-Type')?.toLowerCase().startsWith('text/html')) return null;
+  const body = await probeJson(res);
+  checkLibraryFailure(body);
+  const health = studioHealth(body);
+  if (!health || (projectsRoot && !sameProjectRoot(health.projectsDir, projectsRoot))) return null;
+  return health;
+}
+
+// A live PID can be reused. Confirm the listener without sending credentials,
+// a project ID or any archive bytes when health identifies neither process nor library.
+async function hasStudioConfig(origin: string) {
+  const response = await loopbackFetch(origin + standaloneApiPrefix + '/runtime-config', {
+    signal: AbortSignal.timeout(1_500), redirect: 'error',
+  }).catch(ignoreNonLibraryError);
+  if (!response) return false;
+  await checkLibraryResponse(response);
+  const config = response.ok && await probeJson(response);
+  return Array.isArray(config?.notices) && typeof config.featureFlags?.hostedSkillsCatalogEnabled === 'boolean' &&
+    typeof config.featureFlags.pricingPageEnabled === 'boolean';
+}
+
+function runtimeAlive(runtime: OpenTvRuntimeState) {
+  if (!Number.isSafeInteger(runtime.pid) || runtime.pid <= 0 || runtime.pid > 0x7fffffff) return false;
   try {
-    const send = /^http:\/\/127\.0\.0\.1:\d+$/.test(origin) ? loopbackFetch : fetch;
-    const res = await send(`${origin.replace(/\/+$/, '')}/api/health`, {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok || res.headers.get('X-OpenTV-Auth') === 'required') return false;
-    if (!projectsRoot) return true;
-    const { projectsDir } = await res.json() as { projectsDir?: string };
-    return sameProjectRoot(projectsDir, projectsRoot);
+    process.kill(runtime.pid, 0);
+    return true;
   } catch {
     return false;
   }
 }
 
+async function runtimeHealth(runtime: OpenTvRuntimeState, onUnhealthy: typeof checkDiscoveredHealth) {
+  if (runtime.apiToken || runtime.mcpToken) {
+    return await liveRuntimeSession(runtime, onUnhealthy) ? { projectsDir: runtime.projectsDir } : null;
+  }
+  if (!runtimeAlive(runtime)) return null;
+  const health = await readOriginHealth(runtime.origin, undefined, undefined, onUnhealthy);
+  if (!health || (health.pid !== undefined && health.pid !== runtime.pid)) return null;
+  if (!health.pid && !health.projectsDir && !await hasStudioConfig(runtime.origin)) return null;
+  if (!runtimeAlive(runtime)) return null;
+  if (health.projectsDir && !sameProjectRoot(health.projectsDir, runtime.projectsDir)) return null;
+  return { projectsDir: runtime.projectsDir };
+}
+
+export async function probeOriginHealth(origin: string, timeoutMs = 1_500, projectsRoot?: string): Promise<boolean> {
+  return !!await readOriginHealth(origin, timeoutMs, projectsRoot);
+}
+
+function checkOfflineLibrary(reported: string | undefined, local: string) {
+  if (!sameProjectRoot(reported, local)) {
+    throw new CliError('library_stale',
+      'The last Studio library does not match the local library. Restart Studio or use --local to select the local library.');
+  }
+}
+
 export async function detectLiveRuntime(
   options: CliClientOptions = {},
+  purpose: 'probe' | 'connect' = 'probe',
 ): Promise<HealthProbeResult | null> {
   const env = options.env ?? process.env;
   const explicitUrl = options.serverUrl?.trim() || env.OPENTV_SERVER_URL?.trim();
   const runtime = await readRuntimeState(resolveRuntimeStatePath(env)).catch(() => null);
 
-  const origin = (explicitUrl || runtime?.origin)?.replace(/\/+$/, '');
-  if (!origin) return null;
+  if (!explicitUrl && !runtime) return null;
+  const origin = (explicitUrl || runtime?.origin || '').replace(/\/+$/, '');
+  const offline = () => {
+    if (purpose === 'probe') return null;
+    if (explicitUrl) {
+      throw new CliError('STUDIO_UNAVAILABLE',
+        'Cannot connect to the requested Studio. Check the server URL or use --local to select the local library.');
+    }
+    const localProjectsDir = requireProjectsLocation(env, options).dir;
+    checkOfflineLibrary(runtime?.projectsDir, localProjectsDir);
+    return { alive: false, origin, runtime: null, localProjectsDir };
+  };
+  if (!origin || (!explicitUrl && origin !== runtime?.origin)) return offline();
+
   const matching = runtime?.origin === origin ? runtime : null;
   const location = options.projectsRoot !== undefined || !explicitUrl ? requireProjectsLocation(env, options) : undefined;
   // With no preference, keep discovering servers started with their own workspace.
   const expected = location?.source === 'default' ? undefined : location?.dir;
-  if (expected && matching && !sameProjectRoot(matching.projectsDir, expected)) return null;
-  const alive = matching?.apiToken || matching?.mcpToken
-    ? await liveRuntimeSession(matching) : await probeOriginHealth(origin, undefined, expected);
-  return alive ? { alive: true, origin, runtime: matching } : null;
+  if (expected && matching && !sameProjectRoot(matching.projectsDir, expected)) {
+    // Embedded previews return a directory mismatch hint without opening a project.
+    return options.previewOnly ? null : offline();
+  }
+  const onUnhealthy = explicitUrl ? unhealthyStudio : checkDiscoveredHealth;
+  const selected = explicitUrl && !matching?.apiToken && !matching?.mcpToken ? null : matching;
+  const health = selected
+    ? await runtimeHealth(selected, onUnhealthy)
+    : await readOriginHealth(origin, undefined, expected, onUnhealthy);
+  if (!health) return offline();
+  const projectsDir = health.projectsDir;
+  // A remote server's filesystem is not the CLI's local filesystem.
+  const localProjectsDir = isStudioEndpoint(origin + '/mcp') && projectsDir && path.isAbsolute(projectsDir)
+    ? projectsDir : undefined;
+  return { alive: true, origin, runtime: selected, localProjectsDir, projectsDir };
 }
 
 export class CliClient {
   readonly mode: CliTransportMode;
   readonly origin: string | null;
   readonly runtime: OpenTvRuntimeState | null;
+  readonly localProjectsDir?: string;
 
+  private readonly reportedDir?: string;
   private readonly options: CliClientOptions;
   private localDeps: McpDeps | null = null;
   private tracker: OpenTvTracker | null = null;
@@ -92,7 +241,11 @@ export class CliClient {
     origin: string | null,
     runtime: OpenTvRuntimeState | null,
     options: CliClientOptions,
+    localProjectsDir?: string,
+    reportedDir?: string,
   ) {
+    this.reportedDir = reportedDir;
+    this.localProjectsDir = localProjectsDir;
     this.mode = mode;
     this.origin = origin;
     this.runtime = runtime;
@@ -100,13 +253,20 @@ export class CliClient {
   }
 
   static async connect(options: CliClientOptions = {}): Promise<CliClient> {
-    if (!options.forceLocal) {
-      const live = await detectLiveRuntime(options);
-      if (live) {
-        return new CliClient('http', live.origin, live.runtime, options);
-      }
+    const studio = options.forceLocal ? null : await detectLiveRuntime(options, 'connect');
+    if (studio?.alive) {
+      return new CliClient('http', studio.origin, studio.runtime, options, studio.localProjectsDir, studio.projectsDir);
     }
-    return new CliClient('local', null, null, options);
+    return new CliClient('local', null, null, options, studio?.localProjectsDir);
+  }
+
+  get projectsDir() {
+    return this.origin ? this.reportedDir : this.getLocalDeps().projectStore.projectsRoot;
+  }
+
+  // Preferences can change between discovery and the first local tool call.
+  checkLocalLibrary(dir: string) {
+    if (this.mode === 'local' && this.localProjectsDir) checkOfflineLibrary(this.localProjectsDir, dir);
   }
 
   private getLocalDeps(): McpDeps {
@@ -120,14 +280,16 @@ export class CliClient {
       sdkName: 'tracert-mcp-stdio',
       getUserId: getCachedAccountUserId,
     });
-    this.localDeps = createDefaultMcpDeps({
+    const deps = createDefaultMcpDeps({
       env: this.options.env,
       projectsRoot: this.options.projectsRoot,
       configPath: this.options.configPath,
       tracker: this.tracker,
       transport: 'stdio',
     });
-    return this.localDeps;
+    this.checkLocalLibrary(deps.projectStore.projectsRoot);
+    this.localDeps = deps;
+    return deps;
   }
 
   listToolCatalog(): McpToolCatalogEntry[] {
@@ -145,15 +307,14 @@ export class CliClient {
   private async request(url: string, init: RequestInit = {}) {
     const headers = new Headers(init.headers);
     const runtime = this.runtime;
+    if (runtime && !await runtimeHealth(runtime, unhealthyStudio)) {
+      throw new CliError('STUDIO_INSTANCE_CHANGED', 'Studio instance changed. Reconnect before retrying.');
+    }
     if (runtime && runtime.origin === this.origin && runtime.origin === 'http://127.0.0.1:' + runtime.port) {
-      if ((runtime.apiToken || runtime.mcpToken) && !await liveRuntimeSession(runtime)) {
-        throw new CliError('STUDIO_INSTANCE_CHANGED', 'Studio instance changed. Reconnect before retrying.');
-      }
       if (url === runtime.origin + '/mcp' && runtime.mcpToken) headers.set('Authorization', 'Bearer ' + runtime.mcpToken);
       if (url.startsWith(runtime.origin + standaloneApiPrefix + '/') && runtime.apiToken) headers.set('X-OpenTV-Token', runtime.apiToken);
-      return loopbackFetch(url, { ...init, headers });
     }
-    return fetch(url, { ...init, headers, redirect: 'error' });
+    return checkLibraryResponse(await sendTo(url, { ...init, headers, redirect: 'error' }));
   }
 
   private async ensureHttpSession(): Promise<string | null> {
@@ -251,6 +412,12 @@ export class CliClient {
       }
     }
 
+    // Local templates live in the profile. Do not construct a ProjectStore
+    // just to inspect the catalog when the projects drive is disconnected.
+    if (name === 'opentv_list_templates') {
+      loadLocalEnvOnce(REPO_ROOT);
+      return JSON.parse(JSON.stringify(await listWorkflowTemplates(args.category), publicSnapshot));
+    }
     const deps = this.getLocalDeps();
     const res = await callOpenTvMcpTool(name, args, deps);
     if (res.isError) {
@@ -349,7 +516,7 @@ export class CliClient {
 
     const deps = this.getLocalDeps();
     const models: ModelDescriptor[] = await deps.providers.listModels();
-    return await reviewRun(deps.projectStore, projectId, canvasId, scope, revision, models, () => true, deps.providers);
+    return deps.projectStore.library.run(() => reviewRun(deps.projectStore, projectId, canvasId, scope, revision, models, () => true, deps.providers));
   }
 
   async importProjectArchive(
@@ -383,12 +550,12 @@ export class CliClient {
     }
 
     const deps = this.getLocalDeps();
-    return await importProjectZip(deps.projectStore, bytes, { name });
+    return deps.projectStore.library.run(() => importProjectZip(deps.projectStore, bytes, { name }));
   }
 
   async resolveProjectRootDir(projectId: string): Promise<string | undefined> {
     if (this.mode === 'http' && this.origin) {
-      const res = await this.request(`${this.origin}/api/projects/${encodeURIComponent(projectId)}`).catch(() => null);
+      const res = await this.request(`${this.origin}/api/projects/${encodeURIComponent(projectId)}`).catch(ignoreNonLibraryError);
       if (res?.ok) {
         const data = (await res.json().catch(() => null)) as { project?: { rootDir?: string } } | null;
         if (typeof data?.project?.rootDir === 'string' && data.project.rootDir) {
@@ -480,7 +647,7 @@ export function formatExitError(error: unknown): {
   }
   const message = error instanceof Error ? error.message : String(error);
   return {
-    code: 'INTERNAL_ERROR',
+    code: error instanceof LibraryError || error instanceof ProjectsLocationError ? error.code : 'INTERNAL_ERROR',
     message,
     exitCode: CLI_EXIT.ERROR,
   };
