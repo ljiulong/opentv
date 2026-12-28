@@ -2,16 +2,28 @@ import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import path from 'node:path';
 import { runCommand } from '../child-processes.ts';
-import { copyFile, link, lstat, mkdtemp, readdir, rename, rm, rmdir, unlink } from '../projects/project-files.ts';
+import { copyFile, link, lstat, mkdtemp, open, readdir, readFile, readlink, rename, rm, rmdir, symlink, unlink } from '../projects/project-files.ts';
 
 const key = 'opentv_srt_v1';
+const NO_HARDLINK_CODES = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EPERM', 'EACCES', 'EMLINK']);
+
+interface InstalledSubtitle {
+  tag?: string;
+  allowSharedLink?: boolean;
+}
+
+function buildTag(info: { dev: bigint; ino: bigint; mtimeNs: bigint }, bytes?: Buffer) {
+  const hash = createHash('sha256').update([info.dev, info.ino, info.mtimeNs, ''].join(':'));
+  if (bytes) hash.update(bytes);
+  return hash;
+}
 
 // A name alone never proves ownership. Bind the movie to these exact bytes
 // and this file, so even a replacement with identical text is left alone.
-async function fingerprint(file: string): Promise<string | undefined> {
+async function fingerprint(file: string, maxLinks = 1n): Promise<string | undefined> {
   const info = await lstat(file, { bigint: true });
-  if (!info.isFile() || info.nlink !== 1n || !info.ino) return;
-  const hash = createHash('sha256').update([info.dev, info.ino, info.mtimeNs, ''].join(':'));
+  if (!info.isFile() || info.nlink < 1n || info.nlink > maxLinks || !info.ino) return;
+  const hash = buildTag(info);
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest('hex');
 }
@@ -80,12 +92,18 @@ async function pruneStaging(stagingDir: string, keep: ReadonlySet<string>, outpu
 // Both paths refuse an occupied destination. Only a hard link keeps an
 // editor's open handle attached to the restored file.
 async function restoreSubtitle(source: string, destination: string) {
+  const info = await lstat(source);
+  if (info.isSymbolicLink()) {
+    await symlink(await readlink(source), destination);
+    await unlink(source);
+    return;
+  }
   try {
     await link(source, destination);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (!code || !['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EPERM', 'EACCES', 'EMLINK'].includes(code)) throw error;
-    if (!(await lstat(source)).isFile()) throw error;
+    if (!code || !NO_HARDLINK_CODES.has(code)) throw error;
+    if (!info.isFile()) throw error;
     await copyFile(source, destination, constants.COPYFILE_EXCL);
     await keepSubtitle(source);
     return;
@@ -93,18 +111,59 @@ async function restoreSubtitle(source: string, destination: string) {
   await unlink(source);
 }
 
-async function withdrawSubtitle(srt: string, staged: string, installedTag?: string) {
-  // Check the file after moving it, so a concurrent save cannot be removed
-  // between an ownership check and an unlink.
+// Publish exclusively so a subtitle created after backup is never clobbered.
+async function installSubtitle(
+  source: string,
+  destination: string,
+  stagedTag: string | undefined,
+  onInstalled: (owner: InstalledSubtitle) => void,
+) {
   try {
-    await rename(srt, staged);
+    await link(source, destination);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!code || !NO_HARDLINK_CODES.has(code)) throw error;
+    const bytes = await readFile(source);
+    const handle = await open(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+    let owner: InstalledSubtitle = {};
+    try {
+      await handle.writeFile(bytes);
+      const info = await handle.stat({ bigint: true });
+      if (info.isFile() && info.ino) {
+        owner = { tag: buildTag(info, bytes).digest('hex') };
+      }
+    } finally {
+      try {
+        await handle.close();
+      } finally {
+        onInstalled(owner);
+      }
+    }
+    await unlink(source);
+    return;
+  }
+  onInstalled({ tag: stagedTag, allowSharedLink: true });
+  await unlink(source);
+  onInstalled({ tag: stagedTag });
+}
+
+async function withdrawSubtitle(srt: string, withdrawPath: string, owner?: InstalledSubtitle) {
+  // Without an ownership tag we must never discard the file; leave it in place for open handles.
+  if (!owner?.tag) return;
+  // Separate withdrawPath avoids a POSIX same-inode no-op if stagedSrt is still hard-linked.
+  try {
+    await rename(srt, withdrawPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  if (!installedTag || await fingerprint(staged) !== installedTag) {
-    await restoreSubtitle(staged, srt);
+  const maxLinks = owner.allowSharedLink ? 2n : 1n;
+  if (await fingerprint(withdrawPath, maxLinks) !== owner.tag) {
+    await restoreSubtitle(withdrawPath, srt);
+    return;
   }
+  // An editor can still write through an open handle after our fingerprint check.
+  await keepSubtitle(withdrawPath);
 }
 
 // Only serialize publication. Encoding separate jobs can still run concurrently.
@@ -124,7 +183,8 @@ export async function publishStitch(
     const stagingDir = path.dirname(stagedMovie);
     const backup = path.join(stagingDir, 'previous.srt');
     const retire = !stagedSrt && srt !== outputPath && await generatedSidecar(outputPath, srt, ffprobe, signal);
-    const installedTag = stagedSrt && await fingerprint(stagedSrt);
+    const stagedTag = stagedSrt ? await fingerprint(stagedSrt) : undefined;
+    const withdrawPath = path.join(stagingDir, 'withdrawn.srt');
     let moved = false;
     if (stagedSrt || retire) {
       try {
@@ -139,23 +199,25 @@ export async function publishStitch(
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || retire) throw error;
       }
     }
-    let installed = false;
+    let installedOwner: InstalledSubtitle | undefined;
     try {
       if (retire && await fingerprint(backup) !== retire) throw new Error('Subtitles changed during export');
       if (stagedSrt) {
-        await rename(stagedSrt, srt);
-        installed = true;
+        await installSubtitle(stagedSrt, srt, stagedTag, owner => {
+          installedOwner = owner;
+        });
       }
       signal?.throwIfAborted();
       await rename(stagedMovie, outputPath);
     } catch (error) {
       try {
-        if (installed && stagedSrt) await withdrawSubtitle(srt, stagedSrt, installedTag);
+        if (installedOwner) await withdrawSubtitle(srt, withdrawPath, installedOwner);
         if (moved) await restoreSubtitle(backup, srt);
       } catch (restoreError) {
         const keep = new Set<string>();
         if (moved) keep.add(path.basename(backup));
-        if (installed && stagedSrt && path.resolve(path.dirname(stagedSrt)) === path.resolve(stagingDir)) {
+        if (installedOwner) keep.add(path.basename(withdrawPath));
+        if (stagedSrt && path.resolve(path.dirname(stagedSrt)) === path.resolve(stagingDir)) {
           keep.add(path.basename(stagedSrt));
         }
         if (keep.size > 0) await pruneStaging(stagingDir, keep, path.dirname(outputPath));
