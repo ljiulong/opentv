@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { execFile, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { constants, existsSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import fs, { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -839,9 +839,11 @@ test('clearing captions retires old subtitles without hard links while preservin
 
     const first = await replace('no-hardlink-retire', { subtitles: cues });
     assert.ok(first.srtPath);
+    assert.equal(first.sizeBytes, (await lstat(first.outputPath)).size);
     assert.match(await readFile(first.srtPath, 'utf8'), /雨停了我们走吧/);
     const second = await replace('no-hardlink-retire');
     assert.equal(second.srtPath, undefined);
+    assert.equal(second.sizeBytes, (await lstat(second.outputPath)).size);
     assert.equal(existsSync(first.srtPath), false);
 
     const edited = await replace('no-hardlink-edited', { subtitles: cues });
@@ -995,4 +997,148 @@ test('failed captioned publication preserves raw non-UTF-8 POSIX symlink target 
   assert.deepEqual(await readlink(srt, 'buffer'), rawName);
   assert.equal(await readFile(srt, 'utf8'), 'Raw bytes subtitle');
 });
+
+test('fallback partial write keeps concurrent prefix-matching save in recovery while restoring original', async t => {
+  const workDir = await mkdtemp(path.join(dir, 'prefix-save-'));
+  const staging = await mkdtemp(path.join(workDir, '.opentv-stitch-'));
+  const staged = path.join(staging, 'subtitles.srt');
+  const out = path.join(workDir, 'scene.mp4');
+  const srt = path.join(workDir, 'scene.srt');
+  const oneCue = '1\n00:00:00,250 --> 00:00:01,000\nFirst cue\n';
+  const twoCues = oneCue + '\n2\n00:00:01,500 --> 00:00:02,250\nSecond cue\n';
+  await writeFile(srt, 'Original subtitle');
+  await writeFile(staged, twoCues);
+
+  const origOpen = fs.open;
+  const mockLink = t.mock.method(fs, 'link', async () => {
+    throw Object.assign(new Error('No hard links'), { code: 'ENOTSUP' });
+  });
+  const mockOpen = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    const handle = await origOpen(...args);
+    if (args[0] === srt && typeof args[1] === 'number' && (args[1] & constants.O_CREAT)) {
+      handle.writeFile = (async (data: unknown) => {
+        const firstByte = Buffer.from(data as Uint8Array).subarray(0, 1);
+        await handle.write(firstByte, 0, 1, 0);
+        await writeFile(srt, oneCue);
+        throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+      }) as typeof handle.writeFile;
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mockLink.mock.restore();
+    mockOpen.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  await assert.rejects(publishStitch(path.join(staging, 'missing.mp4'), out, staged), { code: 'ENOSPC' });
+  await rm(staging, { recursive: true, force: true });
+  assert.equal(await readFile(srt, 'utf8'), 'Original subtitle');
+  const recoveries = readdirSync(workDir).filter(entry => entry.startsWith('.opentv-recovery-'));
+  const saved = await Promise.all(recoveries.map(async entry => {
+    const candidate = path.join(workDir, entry, 'withdrawn.srt');
+    return existsSync(candidate) ? readFile(candidate, 'utf8') : undefined;
+  }));
+  assert.ok(saved.includes(oneCue), 'Concurrent one-cue save must remain recoverable after cleanup');
+});
+
+test('low-storage remux failure releases temporary movie files before rollback copies', async t => {
+  const workDir = await mkdtemp(path.join(dir, 'low-space-remux-'));
+  const staging = await mkdtemp(path.join(workDir, '.opentv-stitch-'));
+  const stagedMovie = path.join(staging, 'final.mp4');
+  const retagged = path.join(staging, 'retagged.mp4');
+  const seg = path.join(staging, 'seg-000.mp4');
+  const staged = path.join(staging, 'subtitles.srt');
+  const out = path.join(workDir, 'scene.mp4');
+  const srt = path.join(workDir, 'scene.srt');
+  await writeFile(srt, 'Original subtitle');
+  await writeFile(staged, 'New captions');
+  await writeFile(stagedMovie, 'staged-movie-bytes');
+  await writeFile(seg, 'segment-bytes');
+
+  const fakeFfmpeg = 'fake-ffmpeg-enospc';
+  const realSpawn = childProcess.spawn;
+  const origCopyFile = fs.copyFile;
+  const mockLink = t.mock.method(fs, 'link', async () => {
+    throw Object.assign(new Error('No hard links'), { code: 'ENOTSUP' });
+  });
+  const mockSpawn = t.mock.method(childProcess, 'spawn', ((file: string, args?: readonly string[], ...rest: unknown[]) => {
+    if (file !== fakeFfmpeg) return (realSpawn as (...a: unknown[]) => ChildProcess)(file, args, ...rest);
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const child = Object.assign(new EventEmitter(), {
+      stdout, stderr, pid: undefined, exitCode: null, signalCode: null, kill: () => true,
+    }) as unknown as ChildProcess;
+    queueMicrotask(() => {
+      writeFileSync(retagged, 'partial-remux');
+      stderr.end('No space left on device');
+      stdout.end();
+      child.emit('close', 1);
+    });
+    return child;
+  }) as typeof childProcess.spawn);
+  const mockCopy = t.mock.method(fs, 'copyFile', async (src: string, dest: string, mode?: number) => {
+    if (dest === srt && (existsSync(stagedMovie) || existsSync(retagged) || existsSync(seg))) {
+      throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+    }
+    return origCopyFile(src, dest, mode);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mockLink.mock.restore();
+    mockSpawn.mock.restore();
+    mockCopy.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  let caught: unknown;
+  try {
+    await publishStitch(stagedMovie, out, staged, undefined, undefined, fakeFfmpeg);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof Error);
+  assert.equal(caught instanceof SubtitleRestoreError, false);
+  assert.equal(await readFile(srt, 'utf8'), 'Original subtitle');
+  assert.equal(existsSync(stagedMovie), false);
+  assert.equal(existsSync(retagged), false);
+  assert.equal(existsSync(seg), false);
+});
+
+test('deferred close timestamps still retire cleared subtitles without hard links',
+  { skip: missingTools }, async t => {
+    const origOpen = fs.open;
+    const linkMock = t.mock.method(fs, 'link', async () => {
+      throw Object.assign(new Error('No hard links'), { code: 'ENOTSUP' });
+    });
+    const openMock = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+      const handle = await origOpen(...args);
+      if (typeof args[0] === 'string' && args[0].endsWith('.srt') && typeof args[1] === 'number' && (args[1] & constants.O_CREAT)) {
+        const target = args[0];
+        const origClose = handle.close.bind(handle);
+        handle.close = (async () => {
+          await origClose();
+          const bumped = new Date(Date.now() + 2_000);
+          await fs.utimes(target, bumped, bumped);
+        }) as typeof handle.close;
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      linkMock.mock.restore();
+      openMock.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const first = await replace('deferred-mtime', { subtitles: cues });
+    assert.ok(first.srtPath);
+    assert.equal(first.sizeBytes, (await lstat(first.outputPath)).size);
+    const second = await replace('deferred-mtime');
+    assert.equal(second.srtPath, undefined);
+    assert.equal(second.sizeBytes, (await lstat(second.outputPath)).size);
+    assert.equal(existsSync(first.srtPath), false);
+  });
+
 

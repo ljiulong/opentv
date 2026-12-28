@@ -10,6 +10,7 @@ const NO_HARDLINK_CODES = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', '
 interface InstalledSubtitle {
   tag?: string;
   allowSharedLink?: boolean;
+  keepWithdrawn?: boolean;
 }
 
 function buildTag(info: { dev: bigint; ino: bigint; mtimeNs: bigint }, bytes?: Buffer) {
@@ -103,6 +104,45 @@ async function readHandleBytes(handle: Awaited<ReturnType<typeof open>>, size: n
   return buf.subarray(0, offset);
 }
 
+// Re-verify inode, final post-close timestamp, and bytes after closing the write handle.
+async function verifyClosedInstall(
+  destination: string,
+  expected: { dev: bigint; ino: bigint },
+  bytes: Buffer,
+): Promise<string | undefined> {
+  const linkInfo = await lstat(destination, { bigint: true });
+  if (
+    !linkInfo.isFile() ||
+    linkInfo.nlink !== 1n ||
+    linkInfo.dev !== expected.dev ||
+    linkInfo.ino !== expected.ino ||
+    linkInfo.size !== BigInt(bytes.length)
+  ) {
+    return;
+  }
+  const handle = await open(destination, constants.O_RDONLY);
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      before.dev !== expected.dev ||
+      before.ino !== expected.ino ||
+      before.size !== BigInt(bytes.length)
+    ) {
+      return;
+    }
+    const actual = bytes.length > 0 ? await readHandleBytes(handle, bytes.length) : Buffer.alloc(0);
+    const after = await handle.stat({ bigint: true });
+    if (after.mtimeNs !== before.mtimeNs || after.size !== BigInt(bytes.length) || !actual.equals(bytes)) {
+      return;
+    }
+    return buildTag(after, bytes).digest('hex');
+  } finally {
+    await handle.close();
+  }
+}
+
 // Both paths refuse an occupied destination. Only a hard link keeps an
 // editor's open handle attached to the restored file.
 async function restoreSubtitle(source: string, destination: string) {
@@ -140,10 +180,12 @@ async function installSubtitle(
     const bytes = await readFile(source);
     const handle = await open(destination, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL);
     let owner: InstalledSubtitle = {};
+    let postVerify: { dev: bigint; ino: bigint; bytes: Buffer; keepWithdrawn?: boolean } | undefined;
     try {
       await handle.writeFile(bytes);
       const info = await handle.stat({ bigint: true });
       if (info.isFile() && info.ino && info.size === BigInt(bytes.length)) {
+        postVerify = { dev: info.dev, ino: info.ino, bytes };
         owner = { tag: buildTag(info, bytes).digest('hex') };
       }
     } catch (writeError) {
@@ -158,7 +200,8 @@ async function installSubtitle(
             afterRead.size === BigInt(actual.length) &&
             bytes.subarray(0, actual.length).equals(actual)
           ) {
-            owner = { tag: buildTag(afterRead, actual).digest('hex') };
+            postVerify = { dev: afterRead.dev, ino: afterRead.ino, bytes: actual, keepWithdrawn: true };
+            owner = { tag: buildTag(afterRead, actual).digest('hex'), keepWithdrawn: true };
           }
         }
       } catch {
@@ -168,6 +211,14 @@ async function installSubtitle(
     } finally {
       try {
         await handle.close();
+        if (postVerify) {
+          try {
+            const postTag = await verifyClosedInstall(destination, postVerify, postVerify.bytes);
+            if (postTag) owner = { tag: postTag, keepWithdrawn: postVerify.keepWithdrawn };
+          } catch {
+            // fail-open: keep the pre-close tag if post-close verification cannot read the file.
+          }
+        }
       } finally {
         onInstalled(owner);
       }
@@ -193,6 +244,10 @@ async function withdrawSubtitle(srt: string, withdrawPath: string, owner?: Insta
   const maxLinks = owner.allowSharedLink ? 2n : 1n;
   if (await fingerprint(withdrawPath, maxLinks) !== owner.tag) {
     await restoreSubtitle(withdrawPath, srt);
+    return;
+  }
+  if (owner.keepWithdrawn) {
+    await keepSubtitle(withdrawPath);
   }
 }
 
@@ -200,7 +255,13 @@ async function withdrawSubtitle(srt: string, withdrawPath: string, owner?: Insta
 const publishing = new Map<string, Promise<void>>();
 
 export async function publishStitch(
-  stagedMovie: string, outputPath: string, stagedSrt: string | undefined, ffprobe?: string, signal?: AbortSignal, ffmpeg?: string,
+  stagedMovie: string,
+  outputPath: string,
+  stagedSrt: string | undefined,
+  ffprobe?: string,
+  signal?: AbortSignal,
+  ffmpeg?: string,
+  onPublishedSize?: (sizeBytes: number) => void,
 ): Promise<'keep-staging' | void> {
   const id = path.resolve(outputPath).toLowerCase();
   const pending = publishing.get(id);
@@ -246,9 +307,19 @@ export async function publishStitch(
         ], { signal, timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
         movieToPublish = retaggedMovie;
       }
+      const publishedSize = onPublishedSize ? (await lstat(movieToPublish)).size : undefined;
       signal?.throwIfAborted();
       await rename(movieToPublish, outputPath);
+      if (publishedSize !== undefined) onPublishedSize?.(publishedSize);
     } catch (error) {
+      // Free temporary movie media (including incomplete remuxes) before rollback copies.
+      const keep = new Set<string>();
+      if (moved) keep.add(path.basename(backup));
+      if (installedOwner) keep.add(path.basename(withdrawPath));
+      if (stagedSrt && path.resolve(path.dirname(stagedSrt)) === path.resolve(stagingDir)) {
+        keep.add(path.basename(stagedSrt));
+      }
+      await pruneStaging(stagingDir, keep, path.dirname(outputPath));
       const rollbackErrors: unknown[] = [];
       if (installedOwner) {
         try {
@@ -265,13 +336,6 @@ export async function publishStitch(
         }
       }
       if (rollbackErrors.length > 0) {
-        const keep = new Set<string>();
-        if (moved) keep.add(path.basename(backup));
-        if (installedOwner) keep.add(path.basename(withdrawPath));
-        if (stagedSrt && path.resolve(path.dirname(stagedSrt)) === path.resolve(stagingDir)) {
-          keep.add(path.basename(stagedSrt));
-        }
-        if (keep.size > 0) await pruneStaging(stagingDir, keep, path.dirname(outputPath));
         throw new SubtitleRestoreError([error, ...rollbackErrors], 'Could not restore subtitles from staging');
       }
       throw error;
