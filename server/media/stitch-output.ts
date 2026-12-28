@@ -28,10 +28,13 @@ async function fingerprint(file: string, maxLinks = 1n): Promise<string | undefi
   return hash.digest('hex');
 }
 
-export async function sidecarMetadata(srt?: string): Promise<string[]> {
-  const tag = srt && await fingerprint(srt);
+function metadataArgs(tag?: string): string[] {
   return tag ? ['-movflags', '+faststart+use_metadata_tags', '-metadata', key + '=' + tag]
     : ['-movflags', '+faststart', '-metadata', key + '='];
+}
+
+export async function sidecarMetadata(srt?: string): Promise<string[]> {
+  return metadataArgs(srt ? await fingerprint(srt) : undefined);
 }
 
 async function generatedSidecar(movie: string, srt: string, ffprobe?: string, signal?: AbortSignal) {
@@ -89,12 +92,23 @@ async function pruneStaging(stagingDir: string, keep: ReadonlySet<string>, outpu
   }
 }
 
+async function readHandleBytes(handle: Awaited<ReturnType<typeof open>>, size: number): Promise<Buffer> {
+  const buf = Buffer.alloc(size);
+  let offset = 0;
+  while (offset < size) {
+    const { bytesRead } = await handle.read(buf, offset, size - offset, offset);
+    if (!bytesRead) break;
+    offset += bytesRead;
+  }
+  return buf.subarray(0, offset);
+}
+
 // Both paths refuse an occupied destination. Only a hard link keeps an
 // editor's open handle attached to the restored file.
 async function restoreSubtitle(source: string, destination: string) {
   const info = await lstat(source);
   if (info.isSymbolicLink()) {
-    await symlink(await readlink(source), destination);
+    await symlink(await readlink(source, 'buffer'), destination);
     await unlink(source);
     return;
   }
@@ -124,14 +138,33 @@ async function installSubtitle(
     const code = (error as NodeJS.ErrnoException).code;
     if (!code || !NO_HARDLINK_CODES.has(code)) throw error;
     const bytes = await readFile(source);
-    const handle = await open(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+    const handle = await open(destination, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL);
     let owner: InstalledSubtitle = {};
     try {
       await handle.writeFile(bytes);
       const info = await handle.stat({ bigint: true });
-      if (info.isFile() && info.ino) {
+      if (info.isFile() && info.ino && info.size === BigInt(bytes.length)) {
         owner = { tag: buildTag(info, bytes).digest('hex') };
       }
+    } catch (writeError) {
+      try {
+        const info = await handle.stat({ bigint: true });
+        if (info.isFile() && info.ino && info.size <= BigInt(bytes.length)) {
+          const size = Number(info.size);
+          const actual = size > 0 ? await readHandleBytes(handle, size) : Buffer.alloc(0);
+          const afterRead = await handle.stat({ bigint: true });
+          if (
+            afterRead.mtimeNs === info.mtimeNs &&
+            afterRead.size === BigInt(actual.length) &&
+            bytes.subarray(0, actual.length).equals(actual)
+          ) {
+            owner = { tag: buildTag(afterRead, actual).digest('hex') };
+          }
+        }
+      } catch {
+        // fail-open: leave destination untagged if the failed descriptor cannot be verified.
+      }
+      throw writeError;
     } finally {
       try {
         await handle.close();
@@ -160,17 +193,14 @@ async function withdrawSubtitle(srt: string, withdrawPath: string, owner?: Insta
   const maxLinks = owner.allowSharedLink ? 2n : 1n;
   if (await fingerprint(withdrawPath, maxLinks) !== owner.tag) {
     await restoreSubtitle(withdrawPath, srt);
-    return;
   }
-  // An editor can still write through an open handle after our fingerprint check.
-  await keepSubtitle(withdrawPath);
 }
 
 // Only serialize publication. Encoding separate jobs can still run concurrently.
 const publishing = new Map<string, Promise<void>>();
 
 export async function publishStitch(
-  stagedMovie: string, outputPath: string, stagedSrt: string | undefined, ffprobe?: string, signal?: AbortSignal,
+  stagedMovie: string, outputPath: string, stagedSrt: string | undefined, ffprobe?: string, signal?: AbortSignal, ffmpeg?: string,
 ): Promise<'keep-staging' | void> {
   const id = path.resolve(outputPath).toLowerCase();
   const pending = publishing.get(id);
@@ -207,13 +237,34 @@ export async function publishStitch(
           installedOwner = owner;
         });
       }
+      let movieToPublish = stagedMovie;
+      if (stagedSrt && ffmpeg && installedOwner?.tag && installedOwner.tag !== stagedTag) {
+        const retaggedMovie = path.join(stagingDir, 'retagged.mp4');
+        await runCommand(ffmpeg, [
+          '-y', '-i', stagedMovie, '-map', '0', '-c', 'copy',
+          ...metadataArgs(installedOwner.tag), retaggedMovie,
+        ], { signal, timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
+        movieToPublish = retaggedMovie;
+      }
       signal?.throwIfAborted();
-      await rename(stagedMovie, outputPath);
+      await rename(movieToPublish, outputPath);
     } catch (error) {
-      try {
-        if (installedOwner) await withdrawSubtitle(srt, withdrawPath, installedOwner);
-        if (moved) await restoreSubtitle(backup, srt);
-      } catch (restoreError) {
+      const rollbackErrors: unknown[] = [];
+      if (installedOwner) {
+        try {
+          await withdrawSubtitle(srt, withdrawPath, installedOwner);
+        } catch (withdrawError) {
+          rollbackErrors.push(withdrawError);
+        }
+      }
+      if (moved) {
+        try {
+          await restoreSubtitle(backup, srt);
+        } catch (restoreError) {
+          rollbackErrors.push(restoreError);
+        }
+      }
+      if (rollbackErrors.length > 0) {
         const keep = new Set<string>();
         if (moved) keep.add(path.basename(backup));
         if (installedOwner) keep.add(path.basename(withdrawPath));
@@ -221,7 +272,7 @@ export async function publishStitch(
           keep.add(path.basename(stagedSrt));
         }
         if (keep.size > 0) await pruneStaging(stagingDir, keep, path.dirname(outputPath));
-        throw new SubtitleRestoreError([error, restoreError], 'Could not restore subtitles from staging');
+        throw new SubtitleRestoreError([error, ...rollbackErrors], 'Could not restore subtitles from staging');
       }
       throw error;
     }

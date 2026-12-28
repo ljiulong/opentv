@@ -690,18 +690,25 @@ test('rollback keeps concurrent subtitle replacement on link unlink failure and 
           }),
     ];
     if (mode === 'copy-same-bytes') {
-      const origOpen = fs.open;
-      mocks.push(t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
-        const handle = await origOpen(...args);
-        if (args[0] === srt) {
-          const origStat = handle.stat.bind(handle);
-          handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) => {
-            if (replacedIno === undefined) await replaceSrt('New captions');
-            return origStat(...statArgs);
-          }) as typeof handle.stat;
-        }
-        return handle;
-      }));
+      if (process.platform === 'win32') {
+        mocks.push(t.mock.method(fs, 'unlink', async (target: string) => {
+          if (target === stagedSrt && replacedIno === undefined) await replaceSrt('New captions');
+          return origUnlink(target);
+        }));
+      } else {
+        const origOpen = fs.open;
+        mocks.push(t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+          const handle = await origOpen(...args);
+          if (args[0] === srt) {
+            const origStat = handle.stat.bind(handle);
+            handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) => {
+              if (replacedIno === undefined) await replaceSrt('New captions');
+              return origStat(...statArgs);
+            }) as typeof handle.stat;
+          }
+          return handle;
+        }));
+      }
     }
     syncBuiltinESMExports();
     try {
@@ -722,19 +729,17 @@ test('rollback keeps concurrent subtitle replacement on link unlink failure and 
   }
 });
 
-test('rollback preserves open-handle late writes and fallback write-error concurrent edits', async t => {
-  const staging1 = await mkdtemp(path.join(dir, 'late-link-'));
+test('rollback restores original on link unlink failure and preserves fallback write-error concurrent edits', async t => {
+  const staging1 = await mkdtemp(path.join(dir, 'unlink-restore-'));
   const staged1 = path.join(staging1, 'subtitles.srt');
-  const out1 = path.join(dir, 'late-link.mp4');
+  const out1 = path.join(dir, 'unlink-restore.mp4');
   const srt1 = out1.replace(/\.mp4$/, '.srt');
   await writeFile(srt1, 'Original');
   await writeFile(staged1, 'Generated');
   const before1 = new Set(readdirSync(dir));
   const origUnlink = fs.unlink;
-  let editorHandle: Awaited<ReturnType<typeof fs.open>> | undefined;
   const mock1 = t.mock.method(fs, 'unlink', async (target: string) => {
     if (target === staged1) {
-      editorHandle = await fs.open(srt1, 'r+');
       throw Object.assign(new Error('No unlink'), { code: 'EPERM' });
     }
     return origUnlink(target);
@@ -743,14 +748,7 @@ test('rollback preserves open-handle late writes and fallback write-error concur
   try {
     await assert.rejects(publishStitch(path.join(staging1, 'missing.mp4'), out1, staged1), { code: 'EPERM' });
     assert.equal(await readFile(srt1, 'utf8'), 'Original');
-    assert.ok(editorHandle);
-    await rm(staging1, { recursive: true, force: true });
-    await editorHandle.truncate();
-    await editorHandle.write('Late edit after cleanup', 0);
-    await editorHandle.close();
-    const recovery = readdirSync(dir).find(entry => !before1.has(entry) && entry.startsWith('.opentv-recovery-'));
-    assert.ok(recovery);
-    assert.equal(await readFile(path.join(dir, recovery, 'withdrawn.srt'), 'utf8'), 'Late edit after cleanup');
+    assert.equal(readdirSync(dir).some(entry => !before1.has(entry) && entry.startsWith('.opentv-recovery-')), false);
   } finally {
     mock1.mock.restore();
     syncBuiltinESMExports();
@@ -830,3 +828,171 @@ test('captionless export under ENOSPC cleans temporary media while keeping open-
     await editor.sync();
     assert.equal(await readFile(path.join(dir, staging, 'previous.srt'), 'utf8'), 'Saved under ENOSPC');
   });
+
+test('clearing captions retires old subtitles without hard links while preserving separately edited sidecars',
+  { skip: missingTools }, async t => {
+    const linkMock = t.mock.method(fs, 'link', async () => {
+      throw Object.assign(new Error('No hard links'), { code: 'ENOTSUP' });
+    });
+    syncBuiltinESMExports();
+    t.after(() => { linkMock.mock.restore(); syncBuiltinESMExports(); });
+
+    const first = await replace('no-hardlink-retire', { subtitles: cues });
+    assert.ok(first.srtPath);
+    assert.match(await readFile(first.srtPath, 'utf8'), /雨停了我们走吧/);
+    const second = await replace('no-hardlink-retire');
+    assert.equal(second.srtPath, undefined);
+    assert.equal(existsSync(first.srtPath), false);
+
+    const edited = await replace('no-hardlink-edited', { subtitles: cues });
+    assert.ok(edited.srtPath);
+    await writeFile(edited.srtPath, 'Separately edited subtitle');
+    const third = await replace('no-hardlink-edited');
+    assert.equal(third.srtPath, undefined);
+    assert.equal(await readFile(edited.srtPath, 'utf8'), 'Separately edited subtitle');
+  });
+
+for (const scenario of [
+  { name: 'empty-with-prev', existing: true, partialBytes: 0 },
+  { name: 'partial-with-prev', existing: true, partialBytes: 5 },
+  { name: 'partial-no-prev', existing: false, partialBytes: 5 },
+]) {
+  test('fallback ENOSPC removes incomplete SRT and restores original, ' + scenario.name, async t => {
+    const staging = await mkdtemp(path.join(dir, 'enospc-fb-' + scenario.name + '-'));
+    const staged = path.join(staging, 'subtitles.srt');
+    const out = path.join(dir, 'enospc-fb-' + scenario.name + '.mp4');
+    const srt = out.replace(/\.mp4$/, '.srt');
+    if (scenario.existing) await writeFile(srt, 'Original');
+    await writeFile(staged, 'Generated captions');
+
+    const origOpen = fs.open;
+    const mockLink = t.mock.method(fs, 'link', async () => {
+      throw Object.assign(new Error('No hard links'), { code: 'ENOTSUP' });
+    });
+    const mockOpen = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+      const handle = await origOpen(...args);
+      if (args[0] === srt) {
+        handle.writeFile = (async (data: unknown) => {
+          if (scenario.partialBytes > 0) {
+            const buf = Buffer.from(data as Uint8Array).subarray(0, scenario.partialBytes);
+            await handle.write(buf, 0, buf.length, 0);
+          }
+          throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+        }) as typeof handle.writeFile;
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockLink.mock.restore();
+      mockOpen.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    await assert.rejects(publishStitch(path.join(staging, 'missing.mp4'), out, staged), { code: 'ENOSPC' });
+    if (scenario.existing) {
+      assert.equal(await readFile(srt, 'utf8'), 'Original');
+    } else {
+      assert.equal(existsSync(srt), false);
+    }
+  });
+}
+
+for (const code of ['ENOSPC', 'EIO'] as const) {
+  test(`recovery ${code} during failed publication restores original and keeps withdrawn edits recoverable`, async t => {
+    // 1) Untouched generated subtitle: recovery error never blocks restoring original beside the movie.
+    const workDir1 = await mkdtemp(path.join(dir, `rec-clean-${code}-`));
+    const staging1 = await mkdtemp(path.join(workDir1, '.opentv-stitch-'));
+    const staged1 = path.join(staging1, 'subtitles.srt');
+    const out1 = path.join(workDir1, 'scene.mp4');
+    const srt1 = path.join(workDir1, 'scene.srt');
+    await writeFile(srt1, 'Original');
+    await writeFile(staged1, 'New captions');
+
+    const origMkdtemp = fs.mkdtemp;
+    const mkdtempMock = t.mock.method(fs, 'mkdtemp', async (prefix: string, options?: Parameters<typeof fs.mkdtemp>[1]) => {
+      if (path.basename(prefix).startsWith('.opentv-recovery-')) {
+        throw Object.assign(new Error('Recovery failed'), { code });
+      }
+      return origMkdtemp(prefix, options);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { mkdtempMock.mock.restore(); syncBuiltinESMExports(); });
+
+    await assert.rejects(publishStitch(path.join(staging1, 'missing.mp4'), out1, staged1), { code: 'ENOENT' });
+    assert.equal(await readFile(srt1, 'utf8'), 'Original');
+
+    // 2) Concurrent edit on no-hardlink filesystem: recovery failure on withdrawn edit still preserves
+    // both previous.srt and withdrawn.srt in staging without replacing the concurrent edit.
+    const workDir2 = await mkdtemp(path.join(dir, `rec-edit-${code}-`));
+    const staging2 = await mkdtemp(path.join(workDir2, '.opentv-stitch-'));
+    const staged2 = path.join(staging2, 'subtitles.srt');
+    const missingMovie2 = path.join(staging2, 'missing.mp4');
+    const out2 = path.join(workDir2, 'scene.mp4');
+    const srt2 = path.join(workDir2, 'scene.srt');
+    await writeFile(srt2, 'Original');
+    await writeFile(staged2, 'New captions');
+    await writeFile(path.join(staging2, 'seg-000.mp4'), 'segment-media');
+
+    let editor: Awaited<ReturnType<typeof fs.open>> | undefined;
+    t.after(() => editor?.close());
+    const origRename = fs.rename;
+    const linkMock = t.mock.method(fs, 'link', async () => {
+      throw Object.assign(new Error('No hard links'), { code: 'ENOTSUP' });
+    });
+    const renameMock = t.mock.method(fs, 'rename', async (from: string, to: string) => {
+      if (from === missingMovie2 && to === out2) {
+        editor = await fs.open(srt2, 'r+');
+        await editor.truncate();
+        await editor.write('Concurrent edit', 0);
+        await editor.sync();
+      }
+      return origRename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      linkMock.mock.restore();
+      renameMock.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    await assert.rejects(publishStitch(missingMovie2, out2, staged2), SubtitleRestoreError);
+    assert.ok(editor);
+    assert.equal(await readFile(srt2, 'utf8'), 'Concurrent edit');
+    assert.equal(await readFile(path.join(staging2, 'previous.srt'), 'utf8'), 'Original');
+    assert.deepEqual(readdirSync(staging2).sort(), ['previous.srt', 'withdrawn.srt']);
+    await editor.truncate();
+    await editor.write('Late edit after recovery error', 0);
+    await editor.sync();
+    assert.equal(await readFile(path.join(staging2, 'withdrawn.srt'), 'utf8'), 'Late edit after recovery error');
+  });
+}
+
+test('failed captioned publication preserves raw non-UTF-8 POSIX symlink target bytes', async t => {
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return t.skip('Requires POSIX raw byte filenames');
+  }
+  const workDir = await mkdtemp(path.join(dir, 'raw-symlink-'));
+  const rawName = Buffer.from([0x61, 0xff, 0x62]);
+  const targetPath = Buffer.concat([Buffer.from(workDir + '/'), rawName]);
+  try {
+    await writeFile(targetPath, 'Raw bytes subtitle');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EINVAL' || code === 'EILSEQ') return t.skip('Filesystem rejects non-UTF-8 filenames');
+    throw error;
+  }
+  const srt = path.join(workDir, 'scene.srt');
+  await symlink(rawName, srt);
+  const staging = await mkdtemp(path.join(workDir, '.opentv-stitch-'));
+  const staged = path.join(staging, 'subtitles.srt');
+  await writeFile(staged, 'New captions');
+
+  await assert.rejects(
+    publishStitch(path.join(staging, 'missing.mp4'), path.join(workDir, 'scene.mp4'), staged),
+    { code: 'ENOENT' },
+  );
+  assert.deepEqual(await readlink(srt, 'buffer'), rawName);
+  assert.equal(await readFile(srt, 'utf8'), 'Raw bytes subtitle');
+});
+

@@ -937,7 +937,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
     ]);
 
     const finalProbe = await probeMedia(stagedMovie, options.signal);
-    const publication = await publishStitch(stagedMovie, options.outputPath, savedSrtPath ? srtPath : undefined, ffprobe, options.signal);
+    const publication = await publishStitch(stagedMovie, options.outputPath, savedSrtPath ? srtPath : undefined, ffprobe, options.signal, ffmpeg);
     keepBackup = publication === 'keep-staging';
     return {
       outputPath: options.outputPath,
